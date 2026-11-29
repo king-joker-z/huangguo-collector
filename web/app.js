@@ -72,6 +72,7 @@
     scanRuns: [],
     covers: { state: 'idle' },
     lastCoverState: 'idle',
+    lastTranslateState: 'idle',
     lastScanState: 'idle',
     failureDismissed: false,
     quality: localStorage.getItem('hg_quality') || 'hevc',
@@ -425,6 +426,7 @@
       updateSidebarCounts();
       updateScanBanner(data.scan);
       updateCoverBanner(data.covers);
+      updateTranslateBanner(data.translate);
       updateFailureBanner(data.summary);
       if (state.route.name === 'downloads') updateTaskRows(data.tasks || []);
       if (state.route.name === 'drama' && state.detail) {
@@ -457,6 +459,30 @@
     const done = Number(covers.done) || 0;
     $('#cover-counter').textContent = total ? `${done} / ${total} 集` : '';
     $('#cover-fill').style.width = total ? `${Math.min(100, (done / total) * 100).toFixed(1)}%` : '3%';
+  }
+
+  // 批量翻译进度条：任务跑起来时显示 done/total，结束后弹出结果
+  function updateTranslateBanner(job) {
+    const banner = $('#translate-banner');
+    if (!banner) return;
+    const running = job && job.state === 'running';
+    if (!running) {
+      banner.classList.add('hidden');
+      if (state.lastTranslateState === 'running' && job) {
+        toast(job.message || '翻译完成', job.state === 'error' ? 'err' : 'ok');
+        if (state.route.name === 'creators') renderCreatorsView();
+        if (state.route.name === 'library' || state.route.name === 'module') loadLibrary();
+      }
+      state.lastTranslateState = job ? job.state : 'idle';
+      return;
+    }
+    state.lastTranslateState = 'running';
+    banner.classList.remove('hidden');
+    $('#translate-message').textContent = job.message || '正在翻译…';
+    const total = Number(job.total) || 0;
+    const done = Number(job.done) || 0;
+    $('#translate-counter').textContent = total ? `${done} / ${total}` : '';
+    $('#translate-fill').style.width = total ? `${Math.min(100, (done / total) * 100).toFixed(1)}%` : '3%';
   }
 
   function updateFailureBanner(summary) {
@@ -1721,6 +1747,7 @@
               </select>
               <div class="help">译名写入 NFO 的 &lt;title&gt;，&lt;originaltitle&gt; 保留站点原文。</div>
             </div>
+            <div class="switch-row"><div><div class="label">译名同步本地文件</div><div class="desc">改名目录/视频，重建 NFO 与海报（下载根内生效）</div></div><button class="switch ${s.translate_sync_local !== '0' ? 'on' : ''}" data-switch="translate_sync_local"></button></div>
             <button class="btn sm" data-action="translate-all">翻译全部标题</button>
           </div>
           <div class="panel">
@@ -1732,7 +1759,8 @@
               <div class="health-item"><span>媒体库占用</span><b>${fmtBytes((state.stats && state.stats.storage_bytes) || 0)}</b></div>
               <div class="health-item"><span>服务版本</span><b>${h(health.version || '1.11.1')}</b></div>
             </div>
-            <div style="display:flex;gap:6px;margin-top:10px">
+            <div style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
+              <button class="btn sm" data-action="view-logs">查看运行日志</button>
               ${state.group === 'film'
                 ? '<span class="hint" style="align-self:center">欧美站连接测试在上方「欧美影视站点」面板</span>'
                 : `<button class="btn sm" data-action="site-check" data-source="huangguo">测试黄果</button>
@@ -1742,9 +1770,9 @@
           </div>
           <div class="panel" style="margin-top:14px">
             <h2>媒体维护</h2>
-            <p class="hint">重建会用当前规则重新生成已下载内容的 NFO 与海报（电影：横版 poster + 与视频同名的 NFO）。</p>
+            <p class="hint">按当前命名规则重建已下载内容的目录/视频文件名、NFO 与海报（改译名后用它把本地文件同步成中文名）。</p>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button class="btn sm pri" data-action="nfo-rebuild">一键重建 NFO / 海报（已下载）</button>
+              <button class="btn sm pri" data-action="nfo-rebuild">重建 NFO/海报 + 同步改名（已下载）</button>
               <button class="btn sm" data-action="all-covers">补全全部已下载集封面</button>
             </div>
             <div class="hint" id="nfo-rebuild-status"></div>
@@ -2311,16 +2339,15 @@
   }
 
   // ------------------------------------------------------------------ actions
-  // 批量翻译是后台线程：这里轮询到结束，把真实结果（含失败原因）提示出来
+  // 批量翻译在后台线程跑：轮询期间把进度推给顶部横幅，结束后由横幅弹出结果
   async function watchTranslateJob() {
     for (let i = 0; i < 300; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 1500));
+      await new Promise((resolve) => setTimeout(resolve, 1000));
       let job = null;
       try { job = (await api(gurl('/translate'))).translate; } catch (_) { return; }
-      if (!job || job.state !== 'running') {
-        if (job) toast(job.message || '翻译完成', job.state === 'error' ? 'err' : 'ok');
-        return;
-      }
+      if (!job) return;
+      updateTranslateBanner(job);
+      if (job.state !== 'running') return;
     }
   }
 
@@ -2479,9 +2506,7 @@
             body: { group: 'film', creator_ids: [id] },
           });
           toast(res.message || '已开始翻译', 'ok');
-          watchTranslateJob().then(() => {
-            if (state.route.name === 'creators') renderCreatorsView();
-          });
+          if ((res.translate || {}).total) { state.lastTranslateState = 'running'; watchTranslateJob(); }
         } catch (err) { toast(err.message, 'err'); }
         finally { el.disabled = false; }
         break;
@@ -2491,9 +2516,7 @@
         try {
           const res = await api(gurl('/translate'), { method: 'POST', body: { group: 'film' } });
           toast(res.message || '已开始翻译', 'ok');
-          watchTranslateJob().then(() => {
-            if (state.route.name === 'creators') renderCreatorsView();
-          });
+          if ((res.translate || {}).total) { state.lastTranslateState = 'running'; watchTranslateJob(); }
         } catch (err) { toast(err.message, 'err'); }
         finally { el.disabled = false; }
         break;
@@ -2765,9 +2788,33 @@
         try {
           const res = await api(gurl('/translate'), { method: 'POST', body: { group: state.group } });
           toast(res.message || '翻译任务已开始', 'ok');
-          if ((res.translate || {}).total) watchTranslateJob();
+          if ((res.translate || {}).total) { state.lastTranslateState = 'running'; watchTranslateJob(); }
         } catch (err) { toast(err.message, 'err'); }
         finally { el.disabled = false; }
+        break;
+      }
+      case 'view-logs': {
+        try {
+          const res = await api('/logs/tail?lines=300');
+          const rows = res.lines || [];
+          const modal = openModal(`
+            ${modalHead('运行日志')}
+            <div class="mbody">
+              <div class="help" style="margin-bottom:8px">${h(res.path || '')} · 最近 ${rows.length} 行</div>
+              <pre id="log-tail" style="max-height:60vh;overflow:auto;background:rgba(0,0,0,.28);border:1px solid var(--line);border-radius:8px;padding:10px;margin:0;font-size:12px;line-height:1.65;white-space:pre-wrap;word-break:break-all">${h(rows.join('\n') || '（还没有日志）')}</pre>
+            </div>
+            <div class="mfoot">
+              <button class="btn ghost" data-close>关闭</button>
+              <button class="btn" id="log-refresh">刷新</button>
+            </div>`);
+          const load = async () => {
+            try {
+              const fresh = await api('/logs/tail?lines=300');
+              modal.q('#log-tail').textContent = (fresh.lines || []).join('\n') || '（还没有日志）';
+            } catch (err) { toast(err.message, 'err'); }
+          };
+          modal.q('#log-refresh').addEventListener('click', load);
+        } catch (err) { toast(err.message, 'err'); }
         break;
       }
       case 'translate-drama': {

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
@@ -16,6 +17,8 @@ from .config import USER_AGENT, module_group
 from .db import Database, now_str
 from .groupctx import reset_group, set_group
 from .settings import Settings
+
+logger = logging.getLogger(__name__)
 
 # 免费翻译接口按优先级依次尝试：
 # 1) clients5/dict-chrome-ex：当前可用、限流宽松，返回 [[译文, 源语言], ...]
@@ -203,29 +206,38 @@ class Translator:
                     )
                 except requests.RequestException as exc:
                     last_error = f"{url} 连接失败: {exc}"
+                    logger.warning("翻译接口连接失败 %s：%s", url, exc)
                     continue
                 if response.status_code == 429:
                     # Google 对高频/可疑 IP 返回 “Sorry...”，冷却后不再反复重试
+                    newly_cooling = url not in self._cooldown
                     self._cooldown[url] = time.monotonic() + ENDPOINT_COOLDOWN_SECONDS
                     last_error = f"{url} 被限流 HTTP 429"
+                    if newly_cooling:
+                        logger.warning("翻译接口被限流 %s，%d 秒内跳过该端点",
+                                       url, ENDPOINT_COOLDOWN_SECONDS)
                     continue
                 if response.status_code >= 400:
                     last_error = f"{url} HTTP {response.status_code}"
+                    logger.warning("翻译接口返回 %s：%s", response.status_code, url)
                     continue
                 try:
                     payload: Any = response.json()
                 except ValueError:
                     last_error = f"{url} 返回非 JSON"
+                    logger.warning("翻译接口返回非 JSON：%s", url)
                     continue
                 text = (
                     self._join_pairs(payload) if kind == "pairs"
                     else self._join_segments(payload)
                 )
                 if text:
+                    logger.debug("翻译命中端点 %s：%s -> %s", kind, source[:40], text[:40])
                     return text
                 last_error = f"{url} 返回空结果"
             if attempt == 0:
                 time.sleep(1.2)
+        logger.error("翻译全部端点失败：%s（原文 %s）", last_error, source[:60])
         raise TranslateError(f"翻译失败：{last_error}")
 
     @staticmethod
@@ -277,8 +289,50 @@ class Translator:
         translated = self.translate(original, lang)
         if translated and translated != original:
             self.db.set_title_zh(drama_id, translated)
+            self.sync_local_titles(drama_id, group)
             return translated
         return ""
+
+    def sync_local_titles(self, drama_id: int, group: str = "") -> None:
+        """译名落库后同步本地：目录/视频改名，NFO 与海报按新名重建。
+
+        开关 ``translate_sync_local`` 关闭时跳过；正在下载的任务也不动，
+        避免改名打断写入。
+        """
+        try:
+            detail = self.db.get_drama_detail(drama_id)
+        except Exception as exc:
+            logger.warning("本地同步读取详情失败 id=%s：%s", drama_id, exc)
+            return
+        if not detail:
+            return
+        group = group or module_group(str(detail.get("module") or ""))
+        if not self.settings.get_bool("translate_sync_local", True, group=group):
+            return
+        if detail.get("tasks"):
+            logger.info("本地同步跳过 id=%s：下载任务进行中", drama_id)
+            return
+        episodes = detail.get("episodes") or []
+        if not any(ep.get("state") == "done" for ep in episodes):
+            return
+        from . import nfo  # 延迟导入：nfo 不依赖 translate，避免互相 import
+        try:
+            updates = nfo.sync_local(self.settings, detail, episodes)
+        except Exception as exc:
+            logger.warning("本地同步失败 id=%s：%s", drama_id, exc)
+            return
+        for item in updates:
+            try:
+                self.db.set_episode_state(
+                    drama_id, int(item["ep"]), "done",
+                    str(item["path"]), int(item["size"] or 0),
+                )
+            except Exception:
+                continue
+        if updates:
+            logger.info(
+                "本地文件已同步 id=%s：%d 个视频改名，NFO/海报已重建", drama_id, len(updates)
+            )
 
     def maybe_translate_drama(self, drama_id: int) -> str:
         """扫描流程调用：开关打开时静默翻译，失败不影响采集。"""
@@ -369,6 +423,8 @@ class TitleTranslateManager:
         feedback = f"开始翻译 {len(rows)} 个标题"
         if skipped_zh:
             feedback += f"，{skipped_zh} 个已是中文已跳过"
+        logger.info("翻译任务开始：待译 %d 个（跳过中文 %d 个）group=%s creators=%s",
+                    len(rows), skipped_zh, group or "-", creator_keys or "-")
         return True, feedback
 
     def _run(self, rows: list[dict]) -> None:
@@ -383,12 +439,17 @@ class TitleTranslateManager:
                 except Exception as exc:
                     failed += 1
                     last_error = str(exc)
+                    logger.warning("翻译失败 id=%s：%s", row["id"], exc)
                 else:
                     # 返回空串 = 无需改动（已是简体中文，或接口判定混排标题不需要改写）
                     if value:
                         translated += 1
+                        logger.info("翻译成功 %d/%d id=%s：%s -> %s",
+                                    index, len(rows), row["id"],
+                                    str(row.get("title") or "")[:40], str(value)[:40])
                     else:
                         skipped += 1
+                        logger.info("翻译跳过 %d/%d id=%s（无需改动）", index, len(rows), row["id"])
                 finally:
                     if token is not None:
                         reset_group(token)
@@ -399,7 +460,7 @@ class TitleTranslateManager:
                         skipped=skipped,
                         failed=failed,
                         last_error=last_error,
-                        message=f"翻译标题 {index}/{len(rows)}",
+                        message=f"翻译标题 {index}/{len(rows)}（成功 {translated} · 失败 {failed}）",
                     )
             with self.lock:
                 message = f"完成：翻译 {translated} 个，跳过 {skipped} 个，失败 {failed} 个"
@@ -410,7 +471,9 @@ class TitleTranslateManager:
                     message=message,
                     finished_at=now_str(),
                 )
+            logger.info("翻译任务结束：%s", message)
         except Exception as exc:
+            logger.exception("翻译任务异常")
             with self.lock:
                 self.job.update(
                     state="error",

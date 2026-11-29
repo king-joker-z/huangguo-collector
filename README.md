@@ -40,6 +40,17 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 1.11.8 译名同步本地 + 运行日志
+
+- 翻译标题后自动同步本地：按新译名重命名剧集/电影目录、视频文件、缩略图，并重建 NFO/poster/fanart。
+- 目录/文件改名限制在下载根目录内；视频被播放器占用时只跳过该集，不影响其他集。
+- 下载任务进行中的剧集跳过本地改名，避免打断写入。
+- 设置页新增「译名同步本地文件」开关，可关闭自动改名。
+- 「一键重建 NFO / 海报」现在复用同一套改名逻辑，译名和演员目录会一起校正。
+- 新增运行日志：`data/logs/app.log` 按天滚动保留 7 天；设置页可「查看运行日志」并刷新。
+- 翻译任务新增顶部进度条和成功/失败计数；失败原因写入日志。
+- 89 个单测全部通过。
+
 ## 1.11.7 翻译链路加固与按演员翻译
 
 - 免费 Google 翻译改为多端点优先级：`clients5/dict-chrome-ex` 优先，失败再回退 `gtx` / `translate.google.com`。
@@ -547,12 +558,12 @@ huangguo-collector/
 
 镜像已发布到 Docker Hub（`linux/amd64`，适配 Z4 Pro）：
 
-- **镜像**：`jokermelove/huangguo-collector:1.11.7`（另有 `latest`）
+- **镜像**：`jokermelove/huangguo-collector:1.11.8`（另有 `latest`）
 - **GitHub**：<https://github.com/king-joker-z/huangguo-collector>
 - **Actions**：推送到 `main` 自动构建并推送 Docker Hub，也可在 Actions 页手动 `Run workflow`
 
 ```sh
-docker pull jokermelove/huangguo-collector:1.11.7
+docker pull jokermelove/huangguo-collector:1.11.8
 ```
 
 ### 方式 A：极空间直接拉取镜像（推荐）
@@ -578,7 +589,7 @@ docker compose -f docker-compose.zspace.yml up -d
 本机有 Docker 时：
 
 ```sh
-docker build --platform linux/amd64 -t jokermelove/huangguo-collector:1.11.7 .
+docker build --platform linux/amd64 -t jokermelove/huangguo-collector:1.11.8 .
 # 或
 docker compose up -d --build
 ```
@@ -624,6 +635,7 @@ docker exec huangguo-collector df -h /data /downloads
 ## 13. 免责声明
 
 本项目只做本地采集与媒体库整理，不托管、不分发任何内容。请自行确认内容合法性、年龄限制与站点服务条款；因使用产生的任何后果由使用者承担。
+
 
 
 

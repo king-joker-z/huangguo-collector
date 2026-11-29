@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>黄果媒体库 · Huangguo Library</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/style.css?v=1.11.7">
+  <link rel="stylesheet" href="/static/style.css?v=1.11.8">
 </head>
 <body>
   <header class="topbar">
@@ -73,7 +73,7 @@
           <div class="storage-bar"><span id="storage-fill"></span></div>
           <div class="storage-bottom"><span id="storage-free">磁盘剩余 --</span><span id="storage-eps">0 集</span></div>
         </div>
-        <div class="side-version"><span class="dot online" id="health-dot"></span><span id="health-text">v1.11.7 · 本地服务</span></div>
+        <div class="side-version"><span class="dot online" id="health-dot"></span><span id="health-text">v1.11.8 · 本地服务</span></div>
       </div>
     </aside>
 
@@ -91,6 +91,12 @@
         <div class="scan-progress"><span id="cover-fill"></span></div>
         <div class="scan-counter" id="cover-counter">0 / 0</div>
       </div>
+      <div class="scan-banner cover-banner hidden" id="translate-banner">
+        <div class="scan-pulse"></div>
+        <div class="scan-text"><b>正在翻译标题</b><span id="translate-message">准备中…</span></div>
+        <div class="scan-progress"><span id="translate-fill"></span></div>
+        <div class="scan-counter" id="translate-counter">0 / 0</div>
+      </div>
       <div class="failure-banner hidden" id="failure-banner">
         <span class="failure-icon">!</span>
         <span>有 <b id="failure-count">0</b> 个下载失败</span>
@@ -107,9 +113,10 @@
   <div id="modal-root"></div>
 
   <script src="/static/hls.min.js"></script>
-  <script src="/static/app.js?v=1.11.7"></script>
+  <script src="/static/app.js?v=1.11.8"></script>
 </body>
 </html>
+
 
 
 

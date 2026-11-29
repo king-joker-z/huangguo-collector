@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -21,6 +22,8 @@ from .config import (
     module_media_type,
 )
 from .settings import Settings
+
+logger = logging.getLogger(__name__)
 
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED = {
@@ -529,3 +532,121 @@ def prepare_show(settings: Settings, drama: dict, episodes: list[dict]) -> Path:
     write_art(settings, drama)
     write_show_nfo(settings, drama, episodes)
     return folder
+
+
+# ------------------------------------------------------------------ 本地改名同步
+def _same_path(left: Path, right: Path) -> bool:
+    try:
+        return left.resolve() == right.resolve()
+    except OSError:
+        return False
+
+
+def _inside(child: Path, parent: Path) -> bool:
+    """child 是否在 parent 目录内部（含相等）。"""
+    try:
+        child_r = child.resolve()
+        parent_r = parent.resolve()
+    except OSError:
+        return True
+    return child_r == parent_r or parent_r in child_r.parents
+
+
+def _move_dir(old: Path, new: Path) -> None:
+    """把旧目录整体搬进新目录；目标已存在时按文件合并（同名文件保留新目录的）。"""
+    if not old.exists() or _same_path(old, new):
+        return
+    try:
+        if not new.exists():
+            new.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(old), str(new))
+            return
+        for item in list(old.iterdir()):
+            target = new / item.name
+            if item.is_dir():
+                _move_dir(item, target)
+                continue
+            if target.exists():
+                logger.warning("同步改名：目标已存在，跳过 %s", target)
+                continue
+            shutil.move(str(item), str(target))
+        old.rmdir()
+    except OSError as exc:
+        logger.warning("同步改名失败 %s → %s：%s", old, new, exc)
+
+
+def relayout_title(settings: Settings, drama: dict, episodes: list[dict]) -> list[dict]:
+    """按当前标题（含译名）把已下载的目录与文件改名到位。
+
+    覆盖三件事：剧集/电影目录改名（含演员目录结构）、视频文件按新基名改名、
+    旧基名的 NFO 清理、缩略图跟随改名。刮削文件由调用方重建。
+
+    返回 ``[{"ep": 集号, "path": 新视频绝对路径, "size": 字节}]``，
+    调用方需回写数据库的 ``episodes.file_path``。
+    """
+    done = [
+        ep for ep in episodes
+        if ep.get("state") == "done" and str(ep.get("file_path") or "")
+    ]
+    if not done:
+        return []
+    target_folder = show_folder(settings, drama)
+    sources = {int(ep.get("ep") or 0): Path(str(ep["file_path"])) for ep in done}
+    first = next(iter(sources.values()))
+    old_folder = first.parent if is_movie(drama) else first.parent.parent
+    root = settings.root_for(module_group(str(drama.get("module") or "")))
+    if not _inside(old_folder, root) or _same_path(old_folder, root):
+        logger.warning(
+            "同步改名：旧目录不在下载根内，跳过 id=%s（%s）", drama.get("id"), old_folder
+        )
+        return []
+    if not _same_path(target_folder, old_folder) and _inside(target_folder, old_folder):
+        logger.warning("同步改名：新目录位于旧目录内部，跳过 id=%s", drama.get("id"))
+        return []
+    _move_dir(old_folder, target_folder)
+    target_folder.mkdir(parents=True, exist_ok=True)
+    updates: list[dict] = []
+    for ep, old in sources.items():
+        try:
+            target = episode_path(settings, drama, ep)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            candidate = target.parent / old.name
+            if candidate.exists() and not _same_path(candidate, target):
+                if target.exists():
+                    candidate.unlink(missing_ok=True)
+                else:
+                    candidate.rename(target)
+            old_stem = Path(old.name).stem
+            # 缩略图跟着新基名走，避免丢图；NFO 直接删掉由调用方按新名重写
+            thumb_old = target.parent / f"{old_stem}-thumb.jpg"
+            thumb_new = target.parent / f"{target.stem}-thumb.jpg"
+            if thumb_old.exists() and not _same_path(thumb_old, thumb_new) and not thumb_new.exists():
+                thumb_old.rename(thumb_new)
+            (target.parent / f"{old_stem}.nfo").unlink(missing_ok=True)
+            if target.exists():
+                updates.append({
+                    "ep": ep,
+                    "path": str(target),
+                    "size": target.stat().st_size,
+                })
+        except OSError as exc:
+            # 视频被播放器占用 / 权限不足时只跳过这一集，不影响其他集
+            logger.warning("同步改名失败 id=%s ep=%s：%s", drama.get("id"), ep, exc)
+    return updates
+
+
+def sync_local(settings: Settings, drama: dict, episodes: list[dict]) -> list[dict]:
+    """译名变化后同步本地：目录/文件改名 + 重建海报与 NFO。
+
+    返回同 :func:`relayout_title`，供调用方回写分集路径；没有可迁移内容时返回 ``[]``。
+    """
+    updates = relayout_title(settings, drama, episodes)
+    if not updates:
+        return []
+    write_art(settings, drama, force=True)
+    write_show_nfo(settings, drama, episodes)
+    for episode in episodes:
+        if episode.get("state") == "done":
+            write_episode_nfo(settings, drama, episode)
+    return updates
+

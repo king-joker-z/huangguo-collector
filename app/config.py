@@ -1,4 +1,4 @@
-﻿"""全局路径与默认配置。"""
+"""全局路径与默认配置。"""
 from __future__ import annotations
 
 import os
@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "1.11.7"
+VERSION = "1.11.8"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -141,6 +141,7 @@ DEFAULT_SETTINGS = {
     "folder_template": "{module}/{title} ({year})",
     "hls_proxy": "1",
     "translate_titles": "0",      # 英文标题自动翻译开关
+    "translate_sync_local": "1",  # 译名变化后同步本地目录/文件名与 NFO
     "translate_target": "zh-CN",  # 目标语言
     "ph_base": "",                # 欧美影视站点根地址，如 https://www.pornhub.com
     "ph_max_pages": "0",          # 每个博主单次采集的翻页上限，0 = 全部

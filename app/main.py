@@ -9,9 +9,11 @@ from fastapi.staticfiles import StaticFiles
 
 from .api import router
 from .config import AVATARS_DIR, COVERS_DIR, VERSION, WEB_DIR, ensure_dirs
+from .logsetup import setup_logging
 from .runtime import downloads, scheduler
 
 ensure_dirs()
+setup_logging()
 
 
 @asynccontextmanager
