@@ -74,6 +74,13 @@ def needs_script_conversion(text: str, lang: str) -> bool:
     return is_traditional_text(text) != target_traditional
 
 
+def _is_rate_limit(error: str) -> bool:
+    """失败原因是否属于「接口被限流 / 网络不通」这类会连累后续请求的情况。"""
+    text = str(error or "")
+    markers = ("429", "限流", "冷却", "连接失败", "Timeout", "timed out", "ConnectionError")
+    return any(marker in text for marker in markers)
+
+
 class Translator:
     def __init__(self, db: Database, settings: Settings) -> None:
         self.db = db
@@ -101,6 +108,11 @@ class Translator:
     @property
     def target(self) -> str:
         return (self.settings.get("translate_target") or "zh-CN").strip() or "zh-CN"
+
+    def reset_cooldown(self) -> None:
+        """用户手动重试失败项时清掉端点冷却，避免立刻又全部判失败。"""
+        with self._lock:
+            self._cooldown.clear()
 
     def target_for(self, group: str = "") -> str:
         raw = self.settings.get("translate_target", "zh-CN", group=group)
@@ -393,6 +405,7 @@ class TitleTranslateManager:
             "translated": 0,
             "skipped": 0,
             "failed": 0,
+            "failed_ids": [],
             "message": "",
             "last_error": "",
             "started_at": "",
@@ -413,6 +426,9 @@ class TitleTranslateManager:
                 drama_ids, group=group, creator_keys=creator_keys
             )
             skipped_zh = 0
+            if drama_ids:
+                # 指定 id（包括「重试失败项」）时，先清掉端点冷却再跑
+                self.translator.reset_cooldown()
             if force and drama_ids:
                 rows = [dict(row) for row in self.db.query(
                     f"SELECT id,title FROM dramas WHERE id IN ({','.join('?' for _ in drama_ids)})",
@@ -456,26 +472,35 @@ class TitleTranslateManager:
     def _run(self, rows: list[dict]) -> None:
         translated = failed = skipped = 0
         last_error = ""
+        failed_ids: list[int] = []
+        aborted = 0
+        rate_limit_streak = 0
         try:
             for index, row in enumerate(rows, start=1):
-                drama = self.db.get_drama(int(row["id"]))
+                drama_id = int(row["id"])
+                drama = self.db.get_drama(drama_id)
                 token = set_group(module_group(str(drama["module"] or ""))) if drama else None
                 try:
-                    value = self.translator.translate_drama(int(row["id"]), force=True)
+                    value = self.translator.translate_drama(drama_id, force=True)
                 except Exception as exc:
                     failed += 1
+                    failed_ids.append(drama_id)
                     last_error = str(exc)
-                    logger.warning("翻译失败 id=%s：%s", row["id"], exc)
+                    logger.warning("翻译失败 id=%s：%s", drama_id, exc)
+                    # 端点被限流或网络不通时，后面几乎必然全失败：连续 3 次就提前停，
+                    # 把剩下的记进待重试，避免整批都刷成失败
+                    rate_limit_streak = rate_limit_streak + 1 if _is_rate_limit(last_error) else 0
                 else:
+                    rate_limit_streak = 0
                     # 返回空串 = 无需改动（已是简体中文，或接口判定混排标题不需要改写）
                     if value:
                         translated += 1
                         logger.info("翻译成功 %d/%d id=%s：%s -> %s",
-                                    index, len(rows), row["id"],
+                                    index, len(rows), drama_id,
                                     str(row.get("title") or "")[:40], str(value)[:40])
                     else:
                         skipped += 1
-                        logger.info("翻译跳过 %d/%d id=%s（无需改动）", index, len(rows), row["id"])
+                        logger.info("翻译跳过 %d/%d id=%s（无需改动）", index, len(rows), drama_id)
                 finally:
                     if token is not None:
                         reset_group(token)
@@ -485,11 +510,31 @@ class TitleTranslateManager:
                         translated=translated,
                         skipped=skipped,
                         failed=failed,
+                        failed_ids=list(failed_ids),
                         last_error=last_error,
                         message=f"翻译标题 {index}/{len(rows)}（成功 {translated} · 失败 {failed}）",
                     )
+                if rate_limit_streak >= 3 and index < len(rows):
+                    rest = [int(item["id"]) for item in rows[index:]]
+                    aborted = len(rest)
+                    failed += aborted
+                    failed_ids.extend(rest)
+                    logger.warning(
+                        "翻译接口连续 %d 次限流/不可用，提前停止：剩余 %d 个留待重试",
+                        rate_limit_streak, aborted,
+                    )
+                    with self.lock:
+                        self.job.update(failed=failed, failed_ids=list(failed_ids))
+                    break
+                if index < len(rows):
+                    time.sleep(0.4)  # 轻限速，降低被 Google 判为异常流量的概率
             with self.lock:
                 message = f"完成：翻译 {translated} 个，跳过 {skipped} 个，失败 {failed} 个"
+                if aborted:
+                    message = (
+                        f"接口被限流，已提前停止：处理 {len(rows) - aborted}/{len(rows)}，"
+                        f"成功 {translated} 个，{failed} 个待重试"
+                    )
                 if failed and last_error:
                     message += f"（原因：{last_error[:160]}）"
                 self.job.update(

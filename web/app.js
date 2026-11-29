@@ -461,13 +461,53 @@
     $('#cover-fill').style.width = total ? `${Math.min(100, (done / total) * 100).toFixed(1)}%` : '3%';
   }
 
-  // 批量翻译进度条：任务跑起来时显示 done/total，结束后弹出结果
+  // 批量翻译进度条：任务跑起来时显示 done/total，失败时留在屏幕上给「重试失败项」
   function updateTranslateBanner(job) {
     const banner = $('#translate-banner');
     if (!banner) return;
+    const retry = $('#translate-retry');
+    const dismiss = $('#translate-dismiss');
     const running = job && job.state === 'running';
     if (!running) {
+      const failedIds = ((job && job.failed_ids) || []).map(Number).filter(Boolean);
+      if (failedIds.length) {
+        // 有失败项：保留横幅，提示原因并允许只重试这些
+        banner.classList.remove('hidden');
+        $('#translate-message').textContent = job.message || `失败 ${failedIds.length} 个`;
+        $('#translate-counter').textContent = `${failedIds.length} 个待重试`;
+        $('#translate-fill').style.width = '100%';
+        if (retry) {
+          retry.classList.remove('hidden');
+          retry.textContent = `重试失败 ${failedIds.length} 个`;
+          retry.disabled = false;
+          retry.onclick = async () => {
+            retry.disabled = true;
+            try {
+              const res = await api(gurl('/translate'), { method: 'POST', body: { ids: failedIds, group: state.group } });
+              toast(res.message || '重试已开始', 'ok');
+              state.lastTranslateState = 'running';
+              watchTranslateJob();
+            } catch (err) {
+              toast(err.message, 'err');
+              retry.disabled = false;
+            }
+          };
+        }
+        if (dismiss) {
+          dismiss.classList.remove('hidden');
+          dismiss.onclick = () => banner.classList.add('hidden');
+        }
+        if (state.lastTranslateState === 'running' && job) {
+          toast(job.message || '翻译完成', 'err');
+          if (state.route.name === 'creators') renderCreatorsView();
+          if (state.route.name === 'library' || state.route.name === 'module') loadLibrary();
+        }
+        state.lastTranslateState = job ? job.state : 'idle';
+        return;
+      }
       banner.classList.add('hidden');
+      if (retry) retry.classList.add('hidden');
+      if (dismiss) dismiss.classList.add('hidden');
       if (state.lastTranslateState === 'running' && job) {
         toast(job.message || '翻译完成', job.state === 'error' ? 'err' : 'ok');
         if (state.route.name === 'creators') renderCreatorsView();
@@ -478,6 +518,8 @@
     }
     state.lastTranslateState = 'running';
     banner.classList.remove('hidden');
+    if (retry) retry.classList.add('hidden');
+    if (dismiss) dismiss.classList.add('hidden');
     $('#translate-message').textContent = job.message || '正在翻译…';
     const total = Number(job.total) || 0;
     const done = Number(job.done) || 0;
