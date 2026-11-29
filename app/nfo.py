@@ -633,6 +633,47 @@ def relayout_title(settings: Settings, drama: dict, episodes: list[dict]) -> lis
     return updates
 
 
+def local_name_state(settings: Settings, drama: dict, episodes: list[dict]) -> dict | None:
+    """检查本地目录/文件是否已经跟随当前（译）标题。
+
+    返回 ``None`` 表示已同步或无需同步；否则返回差异描述，供「只同步未改名的条目」使用。
+    """
+    done = [
+        ep for ep in episodes
+        if ep.get("state") == "done" and str(ep.get("file_path") or "")
+    ]
+    if not done:
+        return None
+    target_folder = show_folder(settings, drama)
+    root = settings.root_for(module_group(str(drama.get("module") or "")))
+    first = Path(str(done[0]["file_path"]))
+    old_folder = first.parent if is_movie(drama) else first.parent.parent
+    if not _inside(old_folder, root) or _same_path(old_folder, root):
+        return None
+    if not _same_path(old_folder, target_folder):
+        return {
+            "id": drama.get("id"),
+            "title": media_title(drama),
+            "kind": "folder",
+            "actual": str(old_folder),
+            "expected": str(target_folder),
+        }
+    for episode in done:
+        number = int(episode.get("ep") or 0)
+        actual = Path(str(episode["file_path"]))
+        expected = episode_path(settings, drama, number)
+        if not _same_path(actual, expected) and actual.name != expected.name:
+            return {
+                "id": drama.get("id"),
+                "title": media_title(drama),
+                "kind": "file",
+                "ep": number,
+                "actual": str(actual),
+                "expected": str(expected),
+            }
+    return None
+
+
 def sync_local(settings: Settings, drama: dict, episodes: list[dict]) -> list[dict]:
     """译名变化后同步本地：目录/文件改名 + 重建海报与 NFO。
 

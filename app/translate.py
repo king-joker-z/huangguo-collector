@@ -180,7 +180,7 @@ class Translator:
             piece = str(piece or "").strip()
             if not piece or piece == run:
                 continue
-            if piece in result:
+            if piece in result or self._zh_key(piece) in self._zh_key(result):
                 # 站点标题本来就是「英文 + 中文」混排，中文已经有了同一句译文：
                 # 直接把英文片段删掉，避免译名里出现重复的两遍
                 result = result.replace(run, "", 1)
@@ -188,7 +188,26 @@ class Translator:
                 continue
             result = result.replace(run, piece, 1)
             changed = True
-        return re.sub(r"\s+", " ", result).strip() if changed else ""
+        return self._collapse_duplicate(re.sub(r"\s+", " ", result).strip()) if changed else ""
+
+    @staticmethod
+    def _zh_key(text: str) -> str:
+        """比较中文译文用：忽略「的/地/得/之」这类虚词差异。"""
+        return re.sub(r"[的地得之\s]", "", str(text or ""))
+
+    def _collapse_duplicate(self, text: str) -> str:
+        """标题被翻译成「同一句重复两遍」时压回一遍。"""
+        value = str(text or "").strip()
+        length = len(value)
+        if length < 8:
+            return value
+        for cut in range(4, length - 3):
+            head, tail = value[:cut].strip(), value[cut:].strip()
+            if not head or not tail:
+                continue
+            if self._zh_key(head) == self._zh_key(tail):
+                return head
+        return value
 
     def _request_text(self, source: str, lang: str, proxies) -> str:
         """按优先级请求翻译接口，返回译文；全部失败时抛出带原因的 TranslateError。"""

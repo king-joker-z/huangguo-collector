@@ -137,6 +137,19 @@ class LatinSegmentTests(unittest.TestCase):
             )
         self.assertEqual(value, "健身房的有氧打桩机")
 
+    def test_duplicated_translation_is_collapsed(self):
+        """接口把同一句翻两遍（含虚词差异）时压回一遍。"""
+        self.assertEqual(
+            self.translator._collapse_duplicate("健身房有氧打桩机健身房的有氧打桩机"),
+            "健身房有氧打桩机",
+        )
+
+    def test_collapse_keeps_normal_title(self):
+        self.assertEqual(
+            self.translator._collapse_duplicate("激情后入满满的冲击力"),
+            "激情后入满满的冲击力",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
