@@ -1,14 +1,15 @@
-#!/bin/sh
+﻿#!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-IMAGE="${IMAGE:-jokermelove/huangguo-collector:1.11.9}"
-TAR="${TAR:-huangguo-collector-1.11.9.tar}"
+IMAGE="${IMAGE:-jokermelove/huangguo-collector:1.11.10}"
+TAR="${TAR:-huangguo-collector-1.11.10.tar}"
 
 echo "Building $IMAGE ..."
 docker build --platform linux/amd64 -t "$IMAGE" .
 echo "Saving $TAR ..."
 docker save "$IMAGE" -o "$TAR"
 echo "Done. Import on NAS: docker load -i $TAR"
+
 
 
 

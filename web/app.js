@@ -735,7 +735,7 @@
           <div class="bar"><i style="width:${progress}%"></i></div><span>${done}/${total || '?'} 集</span>
         </div>
         <div class="acts">
-          <button class="dl ${item.has_update ? 'update' : ''} ${complete ? 'done' : ''}" data-action="quick-download" data-id="${item.id}" data-scope="${scope}" ${complete ? 'disabled' : ''}>${dlLabel}</button>
+          <button class="dl ${item.has_update && !complete ? 'update' : ''}" data-action="${complete ? 'quick-redownload' : 'quick-download'}" data-id="${item.id}" data-scope="${complete ? 'all' : scope}" title="${complete ? '重新下载并覆盖已有文件' : ''}">${complete ? '重新下载' : dlLabel}</button>
           <button class="icon" data-action="open-detail" data-id="${item.id}" title="详情">ⓘ</button>
           <button class="icon sub ${item.subscribed ? 'on' : ''}" data-action="toggle-subscription" data-id="${item.id}" title="${item.subscribed ? '取消订阅' : '订阅追更'}">◉</button>
           <button class="icon" data-action="quick-watch" data-id="${item.id}" title="观看">▶</button>
@@ -779,6 +779,7 @@
     bar.innerHTML = `<span class="n">已选 <b>${state.selected.size}</b> 项</span><span class="divider"></span>
       <button class="btn sm pri" data-action="batch-download">下载整部</button>
       <button class="btn sm" data-action="batch-download-new">只下更新</button>
+      <button class="btn sm" data-action="batch-redownload">重下整部</button>
       <button class="btn sm ${allSubscribed ? 'sub-on' : ''}" data-action="batch-subscribe" data-mode="${allSubscribed ? 'unsubscribe' : 'subscribe'}">${allSubscribed ? '取消订阅' : '批量订阅'}</button>
       <button class="btn sm" data-action="batch-tag">加标签</button>
       <button class="btn sm" data-action="batch-scan">同步详情</button>
@@ -920,8 +921,9 @@
           <div class="detail-plot clamped" id="detail-plot">${h(d.description || (moduleMediaType(d.module) === 'movie' ? d.title : '') || '暂无简介')}</div>
           <button class="detail-plot-toggle" data-action="detail-plot">展开简介</button>
           <div class="detail-actions">
-            <button class="btn pri" data-action="detail-download-all" ${complete ? 'disabled' : ''}>${complete ? '已下载完成' : (done > 0 ? `继续下载 · 缺 ${missing} 集` : `下载全集${total ? ` · ${total} 集` : ''}`)}</button>
+            <button class="btn pri" data-action="${complete ? 'detail-redownload' : 'detail-download-all'}">${complete ? '重新下载整部' : (done > 0 ? `继续下载 · 缺 ${missing} 集` : `下载全集${total ? ` · ${total} 集` : ''}`)}</button>
             <button class="btn" data-action="detail-download-new" ${missing ? '' : 'disabled'}>下载新增${missing ? ` · ${missing} 集` : ''}</button>
+            <button class="btn ghost" data-action="detail-redownload-selected">重下选中</button>
             <button class="btn" data-action="detail-watch">▶ 观看</button>
             <button class="btn ${d.subscribed ? 'sub-on' : ''}" data-action="detail-subscribe">${d.subscribed ? '◉ 已订阅' : '◉ 订阅追更'}</button>
             <button class="btn" data-action="detail-scan">同步详情</button>
@@ -2118,7 +2120,7 @@
     });
   }
 
-  async function openDownloadDialog(ids, scope = 'all', eps = []) {
+  async function openDownloadDialog(ids, scope = 'all', eps = [], force = false) {
     ids = ids.map(Number).filter(Boolean);
     if (!ids.length) return;
     let detail = null;
@@ -2132,12 +2134,12 @@
           detail = (await api(`/dramas/${ids[0]}/scan`, { method: 'POST' })).drama;
         }
         let list = detail.episodes || [];
-        list = list.filter((e) => e.state !== 'done');
+        if (!force) list = list.filter((e) => e.state !== 'done');
         if (scope === 'eps') list = list.filter((e) => eps.includes(e.ep));
         count = list.length;
         duration = list.reduce((sum, e) => sum + (Number(e.duration) || 0), 0) || count * 480;
         title = detail.title;
-        if (!count) { toast('没有需要下载的分集', 'err'); return; }
+        if (!count) { toast(force ? '没有可重下的分集' : '没有需要下载的分集', 'err'); return; }
       } catch (err) { toast(err.message, 'err'); return; }
     } else {
       for (const id of ids) {
@@ -2145,7 +2147,7 @@
         if (item) {
           const total = item.total_ep || 0;
           const done = item.done_ep || 0;
-          count += total > 0 ? Math.max(0, total - done) : 1;
+          count += force ? Math.max(1, total) : (total > 0 ? Math.max(0, total - done) : 1);
         } else {
           count += 6;
         }
@@ -2172,9 +2174,10 @@
           </label>`).join('')}
         </div>
         ${free && estimate.hevc > free ? `<div class="scan-note" style="margin-top:12px;border-color:rgba(255,92,122,.35);color:#ff9b9e">磁盘剩余 ${fmtBytes(free)}，当前体积可能放不下，请先清理空间。</div>` : ''}
+        ${force ? `<div class="scan-note" style="margin-top:12px;border-color:rgba(255,180,92,.4);color:#ffc47a">重新下载：会覆盖同名的已下载文件，完成后重写该集的 NFO 与缩略图。</div>` : ''}
         <div class="scan-note" style="margin-top:12px">后台下载，可在「下载队列」看进度；完成后自动写入 NFO/海报。</div>
       </div>
-      <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="dl-confirm">开始下载</button></div>
+      <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="dl-confirm">${force ? '开始重新下载' : '开始下载'}</button></div>
     `);
     modal.q('#dl-confirm').addEventListener('click', async () => {
       const quality = modal.q('input[name="dl-quality"]:checked').value;
@@ -2184,9 +2187,9 @@
       try {
         let res;
         if (ids.length === 1) {
-          res = await api(`/dramas/${ids[0]}/download`, { method: 'POST', body: { scope, eps, quality } });
+          res = await api(`/dramas/${ids[0]}/download`, { method: 'POST', body: { scope, eps, quality, force } });
         } else {
-          res = await api('/dramas/batch', { method: 'POST', body: { ids, action: scope === 'new' ? 'download_new' : 'download', quality, group: state.group } });
+          res = await api('/dramas/batch', { method: 'POST', body: { ids, action: scope === 'new' ? 'download_new' : 'download', quality, group: state.group, force } });
         }
         modal.close();
         toast(res.message || '已加入下载队列', 'ok');
@@ -2458,7 +2461,16 @@
         break;
       }
       case 'quick-download': openDownloadDialog([id], el.dataset.scope || 'all'); break;
+      case 'quick-redownload': openDownloadDialog([id], 'all', [], true); break;
+      case 'detail-redownload': openDownloadDialog([state.detail.id], 'all', [], true); break;
+      case 'detail-redownload-selected': {
+        const eps = [...state.epSelected];
+        if (!eps.length) { toast('先选中要重下的分集', 'err'); break; }
+        openDownloadDialog([state.detail.id], 'eps', eps, true);
+        break;
+      }
       case 'batch-download': openDownloadDialog([...state.selected], 'all'); break;
+      case 'batch-redownload': openDownloadDialog([...state.selected], 'all', [], true); break;
       case 'batch-download-new': openDownloadDialog([...state.selected], 'new'); break;
       case 'batch-subscribe': openBatchSubscribeDialog([...state.selected], el.dataset.mode || 'subscribe'); break;
       case 'batch-tag': openTagDialog([...state.selected]); break;
