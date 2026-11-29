@@ -178,10 +178,17 @@ class Translator:
             except TranslateError:
                 continue
             piece = str(piece or "").strip()
-            if piece and piece != run:
-                result = result.replace(run, piece, 1)
+            if not piece or piece == run:
+                continue
+            if piece in result:
+                # 站点标题本来就是「英文 + 中文」混排，中文已经有了同一句译文：
+                # 直接把英文片段删掉，避免译名里出现重复的两遍
+                result = result.replace(run, "", 1)
                 changed = True
-        return result if changed else ""
+                continue
+            result = result.replace(run, piece, 1)
+            changed = True
+        return re.sub(r"\s+", " ", result).strip() if changed else ""
 
     def _request_text(self, source: str, lang: str, proxies) -> str:
         """按优先级请求翻译接口，返回译文；全部失败时抛出带原因的 TranslateError。"""

@@ -111,5 +111,32 @@ class TranslateDramaTests(unittest.TestCase):
         self.assertEqual(session.get.call_count, calls)
 
 
+class LatinSegmentTests(unittest.TestCase):
+    def setUp(self):
+        from app.db import Database
+        from app.settings import Settings
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self.tmp.name) / "test.db")
+        self.translator = Translator(self.db, Settings(self.db))
+
+    def tearDown(self):
+        self.db.conn.close()
+        self.tmp.cleanup()
+
+    def test_english_run_is_replaced(self):
+        with mock.patch.object(Translator, "_request_text", return_value="金发女郎"):
+            value = self.translator._translate_latin_segments("Amateur Blonde 视频", "zh-CN", None)
+        self.assertEqual(value, "金发女郎 视频")
+
+    def test_existing_same_translation_drops_english(self):
+        """站点标题本身是「英文+中文」且中文=译文时，不应拼成重复两遍。"""
+        with mock.patch.object(Translator, "_request_text", return_value="健身房的有氧打桩机"):
+            value = self.translator._translate_latin_segments(
+                "Cardio Pile Driver at the Gym健身房的有氧打桩机", "zh-CN", None
+            )
+        self.assertEqual(value, "健身房的有氧打桩机")
+
+
 if __name__ == "__main__":
     unittest.main()

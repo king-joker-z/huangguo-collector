@@ -160,72 +160,45 @@ def episode_thumb_path(settings: Settings, drama: dict, ep: int) -> Path:
     return season_folder(settings, drama) / (episode_basename(drama, ep) + "-thumb.jpg")
 
 
-def _fallback_thumb(drama: dict, target: Path) -> bool:
+def _poster_source(settings: Settings, drama: dict) -> Path | None:
+    """海报图来源：优先目录里已有的 poster.jpg，其次站点封面。"""
+    folder = show_folder(settings, drama)
+    poster = folder / "poster.jpg"
+    if poster.exists():
+        return poster
     cover = Path(str(drama.get("cover_path") or ""))
     if not cover.exists() and drama.get("site_id"):
         candidate = COVERS_DIR / f"{drama['site_id']}.jpg"
         if candidate.exists():
             cover = candidate
-    if not cover.exists():
-        return False
-    try:
-        image = Image.open(cover).convert("RGB")
-        ratio = max(640 / image.width, 360 / image.height)
-        resized = image.resize((int(image.width * ratio) + 1, int(image.height * ratio) + 1), Image.LANCZOS)
-        left = (resized.width - 640) // 2
-        top = (resized.height - 360) // 2
-        canvas = resized.crop((left, top, left + 640, top + 360))
-        canvas = canvas.filter(ImageFilter.GaussianBlur(18))
-        canvas = canvas.point(lambda value: int(value * 0.7))
-        fit = image.copy()
-        fit.thumbnail((640, 360), Image.LANCZOS)
-        canvas.paste(fit, ((640 - fit.width) // 2, (360 - fit.height) // 2))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        canvas.save(target, "JPEG", quality=85, optimize=True)
-        return True
-    except Exception:
-        return False
+    return cover if cover.exists() else None
 
 
 def generate_episode_thumb(settings: Settings, drama: dict, episode: dict,
                            video_path: str | None = None) -> str:
-    """从视频抽一帧生成 16:9 集封面，失败时退回剧集海报。"""
+    """集封面统一改用剧集海报（与 poster.jpg 同一张图），不再抽帧、不再做模糊底。"""
     site_id = str(drama.get("site_id") or "")
     number = int(episode.get("ep") or 0)
     if not site_id or not number:
         return ""
-    target = EPISODE_COVERS_DIR / f"{site_id}_{number}.jpg"
-    video = Path(video_path or episode.get("file_path") or "")
-    if not target.exists() or target.stat().st_size < 1024:
-        ffmpeg = shutil.which("ffmpeg")
-        if ffmpeg and video.exists():
-            duration = int(episode.get("duration") or 0)
-            seek = min(15, max(2, int(duration * 0.1))) if duration else 3
-            creationflags = 0x08000000 if os.name == "nt" else 0
-            try:
-                subprocess.run(
-                    [
-                        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                        "-ss", str(seek), "-i", str(video),
-                        "-frames:v", "1", "-vf", "scale=640:-2",
-                        "-q:v", "3", "-update", "1", str(target),
-                    ],
-                    capture_output=True,
-                    timeout=90,
-                    creationflags=creationflags,
-                )
-            except Exception:
-                pass
-        if not target.exists() or target.stat().st_size < 1024:
-            if not _fallback_thumb(drama, target):
-                return ""
-    media_thumb = episode_thumb_path(settings, drama, number)
-    try:
-        media_thumb.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(target, media_thumb)
-    except OSError:
-        return str(target)
-    return str(target)
+    poster = _poster_source(settings, drama)
+    if not poster:
+        return ""
+    if not poster.name == "poster.jpg":
+        # 海报还没生成：先按规则生成 poster.jpg，缩略图才能和海报保持一致
+        write_art(settings, drama)
+        poster = _poster_source(settings, drama)
+        if not poster:
+            return ""
+    art = EPISODE_COVERS_DIR / f"{site_id}_{number}.jpg"
+    thumb = episode_thumb_path(settings, drama, number)
+    for path in (art, thumb):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(poster, path)
+        except OSError:
+            return ""
+    return str(art)
 
 
 def _tags(drama: dict) -> list[str]:
@@ -459,8 +432,9 @@ def write_art(settings: Settings, drama: dict, force: bool = False) -> None:
     """生成 poster.jpg / fanart.jpg。
 
     - 电影模块（欧美影视）：poster 保留站点原始横版封面（16:9），
-      Emby 电影库支持横版海报；fanart 为 16:9 模糊背景。
+      Emby 电影库支持横版海报。
     - 剧集模块：竖版直接复制；横版转 2:3（电视剧库海报惯例）。
+    - fanart 与 poster 同一张图（直接复制），不再做模糊背景。
     - ``force=True`` 时无视已有文件强制重建（一键重建历史条目用）。
     """
     folder = show_folder(settings, drama)
@@ -498,30 +472,15 @@ def write_art(settings: Settings, drama: dict, force: bool = False) -> None:
                 pass
     if not force and not settings.get_bool("write_fanart", True, group=module_group(str(drama.get("module") or ""))):
         return
-    if force:
-        fanart = folder / "fanart.jpg"
-        try:
-            fanart.unlink(missing_ok=True)
-        except OSError:
-            pass
     fanart = folder / "fanart.jpg"
-    if fanart.exists():
+    if fanart.exists() and not force:
         return
+    # fanart 直接用 poster 同一张图（电影横版封面 / 剧集 2:3 海报都照抄）
     try:
-        image = Image.open(cover).convert("RGB")
-        ratio = max(1920 / image.width, 1080 / image.height)
-        resized = image.resize((int(image.width * ratio) + 1, int(image.height * ratio) + 1), Image.LANCZOS)
-        left = (resized.width - 1920) // 2
-        top = (resized.height - 1080) // 2
-        canvas = resized.crop((left, top, left + 1920, top + 1080))
-        canvas = canvas.filter(ImageFilter.GaussianBlur(26))
-        canvas = canvas.point(lambda value: int(value * 0.55))
-        canvas.save(fanart, "JPEG", quality=86, optimize=True)
-    except Exception:
-        try:
-            shutil.copyfile(cover, fanart)
-        except OSError:
-            pass
+        source = poster if poster.exists() else cover
+        shutil.copyfile(source, fanart)
+    except OSError:
+        pass
 
 
 def prepare_show(settings: Settings, drama: dict, episodes: list[dict]) -> Path:
@@ -532,6 +491,45 @@ def prepare_show(settings: Settings, drama: dict, episodes: list[dict]) -> Path:
     write_art(settings, drama)
     write_show_nfo(settings, drama, episodes)
     return folder
+
+
+def refresh_fanart_thumb(settings: Settings, drama: dict, episodes: list[dict]) -> int:
+    """只重刷 fanart.jpg 与每集 thumb，统一用 poster.jpg 同一张图。
+
+    NFO、poster 等其它文件一概不动；返回写入的图片数量。
+    """
+    folder = show_folder(settings, drama)
+    poster = folder / "poster.jpg"
+    if not poster.exists():
+        return 0
+    written = 0
+    group = module_group(str(drama.get("module") or ""))
+    if settings.get_bool("write_fanart", True, group=group):
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(poster, folder / "fanart.jpg")
+            written += 1
+        except OSError:
+            pass
+    site_id = str(drama.get("site_id") or "")
+    for episode in episodes:
+        if episode.get("state") != "done":
+            continue
+        number = int(episode.get("ep") or 0)
+        if not number:
+            continue
+        targets = [episode_thumb_path(settings, drama, number)]
+        if site_id:
+            targets.append(EPISODE_COVERS_DIR / f"{site_id}_{number}.jpg")
+        for path in targets:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(poster, path)
+                written += 1
+            except OSError:
+                continue
+    return written
+
 
 
 # ------------------------------------------------------------------ 本地改名同步

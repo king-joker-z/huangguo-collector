@@ -1773,9 +1773,11 @@
             <p class="hint">按当前命名规则重建已下载内容的目录/视频文件名、NFO 与海报（改译名后用它把本地文件同步成中文名）。</p>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button class="btn sm pri" data-action="nfo-rebuild">重建 NFO/海报 + 同步改名（已下载）</button>
+              <button class="btn sm" data-action="art-refresh">刷新 fanart/thumb（同 poster）</button>
               <button class="btn sm" data-action="all-covers">补全全部已下载集封面</button>
             </div>
             <div class="hint" id="nfo-rebuild-status"></div>
+            <div class="hint" id="art-refresh-status"></div>
           </div>
           <div class="panel" style="margin-top:14px;color:var(--dim);font-size:11px;line-height:1.8">
             本地采集器，仅用于个人媒体库整理。请遵守站点条款与当地法律法规，不要公开传播下载内容。
@@ -2773,6 +2775,31 @@
                 clearInterval(poll);
                 el.disabled = false;
                 toast(st.message || '重建完成', st.state === 'error' ? 'err' : 'ok');
+              }
+            } catch (_) { clearInterval(poll); el.disabled = false; }
+          }, 2000);
+        } catch (err) {
+          if (status) status.textContent = err.message;
+          toast(err.message, 'err');
+          el.disabled = false;
+        }
+        break;
+      }
+      case 'art-refresh': {
+        el.disabled = true;
+        const status = $('#art-refresh-status');
+        if (status) status.textContent = '正在准备刷新…';
+        try {
+          const res = await api(gurl('/art/refresh'), { method: 'POST', body: { group: state.group } });
+          toast(res.message || '刷新已开始', 'ok');
+          const poll = setInterval(async () => {
+            try {
+              const st = (await api(gurl('/art/refresh'))).art;
+              if (status) status.textContent = st.message || '';
+              if (st.state !== 'running') {
+                clearInterval(poll);
+                el.disabled = false;
+                toast(st.message || '刷新完成', st.state === 'error' ? 'err' : 'ok');
               }
             } catch (_) { clearInterval(poll); el.disabled = false; }
           }, 2000);

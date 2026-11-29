@@ -23,7 +23,7 @@
 - 定时任务：每天/每周指定时间自动全量扫库（最新 + 热播 + 精选 / 野果探索 / 演员订阅）
 - 订阅追更：订阅的剧在扫库发现新集后自动下载，可单独设置画质；欧美影视按演员订阅自动下载新片
 - 下载目录、目录模板可通过设置页或环境变量指定
-- 集封面：下载完成自动从视频抽帧生成 Jellyfin `-thumb.jpg`，支持单剧/批量/全部补全
+- 集封面：下载完成自动用剧集海报生成 Jellyfin `-thumb.jpg`，支持单剧/批量/全部补全
 - 内置 HLS 观看代理，不下载也可以先在网页里看
 
 ## 界面
@@ -39,6 +39,15 @@
 - **详情页**：封面、评分、题材、简介、下载进度、体积估算、分集网格、NFO 操作；桌面 3 栏，窄屏自动折叠。
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
+
+## 1.11.9 fanart/thumb 统一用 poster + 一键刷新图片
+
+- fanart.jpg 不再做「模糊背景 + 居中」合成，直接复制 poster.jpg（同一张图）。
+- 集缩略图（`<视频名>-thumb.jpg` 与网页集封面）同样改为复制 poster.jpg，不再抽帧、不再模糊。
+- 媒体维护新增「刷新 fanart/thumb（同 poster）」按钮：只重写本地已下载条目的 fanart 与缩略图，
+  不触碰 NFO、poster 等已有文件，带进度提示。
+- 中英混排标题补翻时，如果标题里已经有同一句中文，会去掉英文片段，避免译名重复两遍。
+- 95 个单测通过。
 
 ## 1.11.8 译名同步本地 + 运行日志
 
@@ -558,12 +567,12 @@ huangguo-collector/
 
 镜像已发布到 Docker Hub（`linux/amd64`，适配 Z4 Pro）：
 
-- **镜像**：`jokermelove/huangguo-collector:1.11.8`（另有 `latest`）
+- **镜像**：`jokermelove/huangguo-collector:1.11.9`（另有 `latest`）
 - **GitHub**：<https://github.com/king-joker-z/huangguo-collector>
 - **Actions**：推送到 `main` 自动构建并推送 Docker Hub，也可在 Actions 页手动 `Run workflow`
 
 ```sh
-docker pull jokermelove/huangguo-collector:1.11.8
+docker pull jokermelove/huangguo-collector:1.11.9
 ```
 
 ### 方式 A：极空间直接拉取镜像（推荐）
@@ -589,7 +598,7 @@ docker compose -f docker-compose.zspace.yml up -d
 本机有 Docker 时：
 
 ```sh
-docker build --platform linux/amd64 -t jokermelove/huangguo-collector:1.11.8 .
+docker build --platform linux/amd64 -t jokermelove/huangguo-collector:1.11.9 .
 # 或
 docker compose up -d --build
 ```
