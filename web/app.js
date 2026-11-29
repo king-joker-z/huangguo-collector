@@ -1207,6 +1207,7 @@
           <div class="right">
             <button class="btn sm" data-action="creator-download-all">下载全部未完成</button>
             <button class="btn sm" data-action="open-scan">扫描全部博主</button>
+            ${Number(res.translate_pending) ? `<button class="btn sm" data-action="creator-translate-all">翻译待译 ${res.translate_pending}</button>` : ''}
             <button class="btn" data-action="video-add">＋ 单个影片</button>
             <button class="btn pri" data-action="creator-add">＋ 添加博主</button>
           </div></div>
@@ -1243,6 +1244,7 @@
           <div class="creator-name">${h(item.name || item.creator_key || '博主')}
             ${item.enabled ? '' : '<span class="badge">已停用</span>'}
             <span class="badge ${item.auto_download ? 'amber' : ''}">${item.auto_download ? '自动下载' : '仅采集'}</span>
+            ${Number(item.translate_pending) ? `<span class="badge">待译 ${item.translate_pending}</span>` : ''}
           </div>
           <div class="creator-url" title="${h(item.page_url || '')}">${h(item.page_url || item.creator_key || '')}</div>
         </div>
@@ -1264,6 +1266,7 @@
         <label class="creator-auto"><input type="checkbox" data-creator-auto data-id="${item.id}" ${item.auto_download ? 'checked' : ''}> 自动下载新片</label>
         <div class="creator-actions">
           <button class="btn sm pri" data-action="creator-scan" data-id="${item.id}">立即采集</button>
+          <button class="btn sm" data-action="creator-translate" data-id="${item.id}" ${Number(item.translate_pending) ? '' : 'disabled title="该演员的标题都已是中文"'}>翻译标题${Number(item.translate_pending) ? ` (${item.translate_pending})` : ''}</button>
           <button class="btn sm" data-action="creator-refresh" data-id="${item.id}">刷新资料</button>
           <button class="btn sm ghost" data-action="creator-toggle" data-id="${item.id}">${item.enabled ? '停用' : '启用'}</button>
           <button class="btn sm ghost" data-action="creator-delete" data-id="${item.id}">删除</button>
@@ -2308,6 +2311,19 @@
   }
 
   // ------------------------------------------------------------------ actions
+  // 批量翻译是后台线程：这里轮询到结束，把真实结果（含失败原因）提示出来
+  async function watchTranslateJob() {
+    for (let i = 0; i < 300; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      let job = null;
+      try { job = (await api(gurl('/translate'))).translate; } catch (_) { return; }
+      if (!job || job.state !== 'running') {
+        if (job) toast(job.message || '翻译完成', job.state === 'error' ? 'err' : 'ok');
+        return;
+      }
+    }
+  }
+
   async function handleAction(el) {
     const action = el.dataset.action;
     const id = Number(el.dataset.id || 0);
@@ -2451,6 +2467,33 @@
           const res = await api(gurl(`/creator-subs/${id}/refresh`), { method: 'POST' });
           toast(res.message || '已刷新', 'ok');
           renderCreatorsView();
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'creator-translate': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl('/translate'), {
+            method: 'POST',
+            body: { group: 'film', creator_ids: [id] },
+          });
+          toast(res.message || '已开始翻译', 'ok');
+          watchTranslateJob().then(() => {
+            if (state.route.name === 'creators') renderCreatorsView();
+          });
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'creator-translate-all': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl('/translate'), { method: 'POST', body: { group: 'film' } });
+          toast(res.message || '已开始翻译', 'ok');
+          watchTranslateJob().then(() => {
+            if (state.route.name === 'creators') renderCreatorsView();
+          });
         } catch (err) { toast(err.message, 'err'); }
         finally { el.disabled = false; }
         break;
@@ -2722,6 +2765,7 @@
         try {
           const res = await api(gurl('/translate'), { method: 'POST', body: { group: state.group } });
           toast(res.message || '翻译任务已开始', 'ok');
+          if ((res.translate || {}).total) watchTranslateJob();
         } catch (err) { toast(err.message, 'err'); }
         finally { el.disabled = false; }
         break;

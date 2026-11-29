@@ -682,11 +682,25 @@ def subscriptions_auto(payload: dict = Body(...)):
 @router.get("/creator-subs")
 def creator_subs(group: str = ""):
     items = creators.list()
+    # 每位演员名下还有多少标题真正需要翻译（纯中文标题不计入）
+    lang = translator.target_for("film")
+    for item in items:
+        key = str(item.get("creator_key") or "")
+        rows = db.query(
+            "SELECT title FROM dramas WHERE source='ph' AND creator_key=? "
+            "AND COALESCE(title_zh,'')=''",
+            (key,),
+        ) if key else []
+        item["translate_pending"] = sum(
+            1 for row in rows
+            if translator.title_needs_translation(str(row["title"] or ""), lang)
+        )
     return ok(
         items=items,
         total=len(items),
         enabled=sum(1 for item in items if item.get("enabled")),
         auto=sum(1 for item in items if item.get("auto_download")),
+        translate_pending=sum(int(item.get("translate_pending") or 0) for item in items),
         base=str((scrapers.get("ph").site_base if scrapers.get("ph") else "") or ""),
         group=group,
     )
@@ -1341,8 +1355,17 @@ def translate_titles(payload: dict | None = Body(None)):
     payload = payload or {}
     ids = [int(i) for i in (payload.get("ids") or [])]
     group = str(payload.get("group") or "")
+    creator_keys: list[str] = []
+    for creator_id in payload.get("creator_ids") or []:
+        row = db.get_creator_sub(int(creator_id))
+        key = str((row or {}).get("creator_key") or "").strip()
+        if key:
+            creator_keys.append(key)
+    if "creator_key" in payload and str(payload.get("creator_key") or "").strip():
+        creator_keys.append(str(payload["creator_key"]).strip())
     started, message = title_translate.start(
-        ids or None, force=bool(payload.get("force")), group=group
+        ids or None, force=bool(payload.get("force")), group=group,
+        creator_keys=creator_keys,
     )
     if not started:
         fail(message, 409)

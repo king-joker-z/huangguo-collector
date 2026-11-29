@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from typing import Any
 
 import requests
@@ -16,8 +17,20 @@ from .db import Database, now_str
 from .groupctx import reset_group, set_group
 from .settings import Settings
 
-GOOGLE_ENDPOINT = "https://translate.googleapis.com/translate_a/single"
+# 免费翻译接口按优先级依次尝试：
+# 1) clients5/dict-chrome-ex：当前可用、限流宽松，返回 [[译文, 源语言], ...]
+# 2) gtx/translate_a/single：老接口，常被 Google 以 429 拦截（返回 “Sorry...”）
+GOOGLE_CLIENTS5 = "https://clients5.google.com/translate_a/t"
+GOOGLE_GTX_ENDPOINTS = (
+    "https://translate.googleapis.com/translate_a/single",
+    "https://translate.google.com/translate_a/single",
+)
+# 端点被 429 后按这个秒数暂时跳过，避免每次都撞墙浪费时间
+ENDPOINT_COOLDOWN_SECONDS = 600
 CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+# 中文标题里夹着的英文片段（如「中文字 Amateur Blonde」），单独拎出来翻译
+LATIN_RUN_RE = re.compile(r"[A-Za-z][A-Za-z0-9'’\-\. ]{2,}")
+LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
 
 
 class TranslateError(RuntimeError):
@@ -64,6 +77,7 @@ class Translator:
         self.settings = settings
         self._session: requests.Session | None = None
         self._lock = threading.Lock()
+        self._cooldown: dict[str, float] = {}
 
     # ------------------------------------------------------------------ http
     def _http(self) -> requests.Session:
@@ -96,40 +110,138 @@ class Translator:
             return ""
         lang = (target or self.target).strip() or "zh-CN"
         cached = self.db.get_translation(source, lang)
-        if cached:
+        # 缓存里如果只是原文（早期接口把「无改动」也存了），视为没有缓存，重新尝试
+        if cached and cached != source:
             return cached
-        if lang.lower().startswith("zh") and cjk_ratio(source) > 0.35:
-            # 已是目标字形（简体→zh-CN / 繁体→zh-TW）才跳过；
-            # 繁体标题要继续走 Google 转成简体。
-            if not needs_script_conversion(source, lang):
-                return source
-
-        params = {
-            "client": "gtx",
-            "sl": "auto",
-            "tl": lang,
-            "dt": "t",
-            "q": source,
-        }
+        zh_target = lang.lower().startswith("zh")
         proxy = self.settings.get("proxy").strip()
         proxies = {"http": proxy, "https": proxy} if proxy else None
-        try:
-            response = self._http().get(
-                GOOGLE_ENDPOINT, params=params, timeout=20, proxies=proxies
-            )
-        except requests.RequestException as exc:
-            raise TranslateError(f"翻译请求失败: {exc}") from exc
-        if response.status_code >= 400:
-            raise TranslateError(f"翻译接口 HTTP {response.status_code}")
-        try:
-            payload: Any = response.json()
-        except ValueError as exc:
-            raise TranslateError("翻译接口返回非 JSON") from exc
-        translated = self._join_segments(payload)
+
+        if zh_target and cjk_ratio(source) > 0.35 and not needs_script_conversion(source, lang):
+            # 整句已是目标字形（简体→zh-CN / 繁体→zh-TW）：中英混排标题只补翻英文片段，
+            # 纯中文标题不发请求。
+            translated = self._translate_latin_segments(source, lang, proxies)
+            if translated and translated != source:
+                self.db.save_translation(source, lang, translated)
+                return translated
+            return source
+
+        translated = self._request_text(source, lang, proxies)
         if not translated:
             raise TranslateError("翻译结果为空")
-        self.db.save_translation(source, lang, translated)
+        if zh_target and translated == source:
+            # 接口认为整句无需改写（混排标题常见）：再按英文片段补翻一次
+            partial = self._translate_latin_segments(source, lang, proxies)
+            if partial and partial != source:
+                translated = partial
+        if translated != source:
+            # 无改动的结果不入缓存，避免以后永远命中「原文」而不再补翻
+            self.db.save_translation(source, lang, translated)
         return translated
+
+    def _latin_runs(self, text: str) -> list[str]:
+        runs: list[str] = []
+        for match in LATIN_RUN_RE.finditer(text):
+            run = match.group(0).strip()
+            if len(LATIN_LETTER_RE.findall(run)) >= 3:
+                runs.append(run)
+        return runs
+
+    def title_needs_translation(self, text: str, lang: str = "") -> bool:
+        """标题是否真的需要翻译：英文、简繁不一致、或中文里夹着英文片段。
+
+        纯简体中文标题返回 False —— 批量翻译不应把它们算进待翻译数量。
+        """
+        original = str(text or "").strip()
+        if not original:
+            return False
+        target = (lang or self.target).strip() or "zh-CN"
+        if not target.lower().startswith("zh"):
+            return True
+        if needs_script_conversion(original, target):
+            return True
+        return bool(self._latin_runs(original))
+
+    def _translate_latin_segments(self, text: str, lang: str, proxies) -> str:
+        """把中文标题里的英文片段逐个翻译后拼回；任一片段失败则保留原文。"""
+        runs = self._latin_runs(text)
+        if not runs:
+            return ""
+        result = text
+        changed = False
+        for run in runs:
+            try:
+                piece = self._request_text(run, lang, proxies)
+            except TranslateError:
+                continue
+            piece = str(piece or "").strip()
+            if piece and piece != run:
+                result = result.replace(run, piece, 1)
+                changed = True
+        return result if changed else ""
+
+    def _request_text(self, source: str, lang: str, proxies) -> str:
+        """按优先级请求翻译接口，返回译文；全部失败时抛出带原因的 TranslateError。"""
+        strategies: list[tuple[str, str]] = []
+        now = time.monotonic()
+        if now >= self._cooldown.get(GOOGLE_CLIENTS5, 0.0):
+            strategies.append(("pairs", GOOGLE_CLIENTS5))
+        for url in GOOGLE_GTX_ENDPOINTS:
+            if now >= self._cooldown.get(url, 0.0):
+                strategies.append(("gtx", url))
+        last_error = "翻译接口全部不可用"
+        for attempt in range(2):
+            for kind, url in strategies:
+                params = (
+                    {"client": "dict-chrome-ex", "sl": "auto", "tl": lang, "q": source}
+                    if kind == "pairs"
+                    else {"client": "gtx", "sl": "auto", "tl": lang, "dt": "t", "q": source}
+                )
+                try:
+                    response = self._http().get(
+                        url, params=params, timeout=20, proxies=proxies
+                    )
+                except requests.RequestException as exc:
+                    last_error = f"{url} 连接失败: {exc}"
+                    continue
+                if response.status_code == 429:
+                    # Google 对高频/可疑 IP 返回 “Sorry...”，冷却后不再反复重试
+                    self._cooldown[url] = time.monotonic() + ENDPOINT_COOLDOWN_SECONDS
+                    last_error = f"{url} 被限流 HTTP 429"
+                    continue
+                if response.status_code >= 400:
+                    last_error = f"{url} HTTP {response.status_code}"
+                    continue
+                try:
+                    payload: Any = response.json()
+                except ValueError:
+                    last_error = f"{url} 返回非 JSON"
+                    continue
+                text = (
+                    self._join_pairs(payload) if kind == "pairs"
+                    else self._join_segments(payload)
+                )
+                if text:
+                    return text
+                last_error = f"{url} 返回空结果"
+            if attempt == 0:
+                time.sleep(1.2)
+        raise TranslateError(f"翻译失败：{last_error}")
+
+    @staticmethod
+    def _join_pairs(payload: Any) -> str:
+        """clients5 响应：[[译文, 源语言], ...]，也可能直接是字符串。"""
+        if isinstance(payload, str):
+            return payload.strip()
+        if not isinstance(payload, list):
+            return ""
+        parts: list[str] = []
+        for item in payload:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, list) and item and isinstance(item[0], str):
+                parts.append(item[0])
+        return "".join(parts).strip()
 
     @staticmethod
     def _join_segments(payload: Any) -> str:
@@ -158,8 +270,9 @@ class Translator:
         group = module_group(str(row["module"] or ""))
         lang = self.target_for(group)
         if cjk_ratio(original) > 0.35 and lang.lower().startswith("zh"):
-            # 已是目标字形的中文标题无需翻译；繁体→简体继续走转换
-            if not needs_script_conversion(original, lang):
+            # 已是目标字形的中文标题无需翻译；繁体→简体、中英混排（有英文片段）
+            # 仍然要走翻译
+            if not needs_script_conversion(original, lang) and not self._latin_runs(original):
                 return ""
         translated = self.translate(original, lang)
         if translated and translated != original:
@@ -201,6 +314,7 @@ class TitleTranslateManager:
             "skipped": 0,
             "failed": 0,
             "message": "",
+            "last_error": "",
             "started_at": "",
             "finished_at": "",
         }
@@ -210,22 +324,41 @@ class TitleTranslateManager:
             return dict(self.job)
 
     def start(self, drama_ids: list[int] | None = None, force: bool = False,
-              group: str = "") -> tuple[bool, str]:
+              group: str = "", creator_keys: list[str] | None = None
+              ) -> tuple[bool, str]:
         with self.lock:
             if self.job.get("state") == "running":
                 return False, "翻译任务正在进行中"
-            rows = self.db.dramas_needing_translation(drama_ids, group=group)
+            rows = self.db.dramas_needing_translation(
+                drama_ids, group=group, creator_keys=creator_keys
+            )
+            skipped_zh = 0
             if force and drama_ids:
                 rows = [dict(row) for row in self.db.query(
                     f"SELECT id,title FROM dramas WHERE id IN ({','.join('?' for _ in drama_ids)})",
                     drama_ids,
                 )]
+            else:
+                # 只保留真正需要翻译的标题：纯中文（简体/目标字形）不进入任务
+                picked = []
+                for row in rows:
+                    lang = self.translator.target_for(
+                        module_group(str(row.get("module") or ""))
+                    )
+                    if self.translator.title_needs_translation(str(row.get("title") or ""), lang):
+                        picked.append(row)
+                    else:
+                        skipped_zh += 1
+                rows = picked
             self.job = self._idle()
+            message = f"准备翻译 {len(rows)} 个标题"
+            if skipped_zh:
+                message += f"（{skipped_zh} 个已是中文，自动跳过）"
             self.job.update(
                 {
                     "state": "running",
                     "total": len(rows),
-                    "message": f"准备翻译 {len(rows)} 个标题",
+                    "message": message,
                     "started_at": now_str(),
                 }
             )
@@ -233,24 +366,29 @@ class TitleTranslateManager:
                 target=self._run, args=(rows,), name="title-translate", daemon=True
             )
             self.thread.start()
-        return True, f"开始翻译 {len(rows)} 个标题"
+        feedback = f"开始翻译 {len(rows)} 个标题"
+        if skipped_zh:
+            feedback += f"，{skipped_zh} 个已是中文已跳过"
+        return True, feedback
 
     def _run(self, rows: list[dict]) -> None:
         translated = failed = skipped = 0
+        last_error = ""
         try:
             for index, row in enumerate(rows, start=1):
                 drama = self.db.get_drama(int(row["id"]))
                 token = set_group(module_group(str(drama["module"] or ""))) if drama else None
                 try:
                     value = self.translator.translate_drama(int(row["id"]), force=True)
+                except Exception as exc:
+                    failed += 1
+                    last_error = str(exc)
+                else:
+                    # 返回空串 = 无需改动（已是简体中文，或接口判定混排标题不需要改写）
                     if value:
                         translated += 1
-                    elif cjk_ratio(str(row.get("title") or "")) > 0.35:
-                        skipped += 1
                     else:
-                        failed += 1
-                except Exception:
-                    failed += 1
+                        skipped += 1
                 finally:
                     if token is not None:
                         reset_group(token)
@@ -260,12 +398,16 @@ class TitleTranslateManager:
                         translated=translated,
                         skipped=skipped,
                         failed=failed,
+                        last_error=last_error,
                         message=f"翻译标题 {index}/{len(rows)}",
                     )
             with self.lock:
+                message = f"完成：翻译 {translated} 个，跳过 {skipped} 个，失败 {failed} 个"
+                if failed and last_error:
+                    message += f"（原因：{last_error[:160]}）"
                 self.job.update(
                     state="done",
-                    message=f"完成：翻译 {translated} 个，跳过 {skipped} 个，失败 {failed} 个",
+                    message=message,
                     finished_at=now_str(),
                 )
         except Exception as exc:

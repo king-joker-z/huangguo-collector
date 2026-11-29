@@ -840,13 +840,20 @@ class Database:
         )
 
     def dramas_needing_translation(self, ids: list[int] | None = None,
-                                   group: str = "") -> list[dict]:
+                                   group: str = "",
+                                   creator_keys: list[str] | None = None) -> list[dict]:
+        """还没译名的影片。可按分区、也可按演员订阅（creator_key）限定范围。"""
         table = self._scope_table(group)
-        sql = f"SELECT d.id,d.title FROM {table} d WHERE COALESCE(d.title_zh,'')=''"
+        sql = (f"SELECT d.id,d.title,d.module,d.creator_key FROM {table} d "
+               "WHERE COALESCE(d.title_zh,'')=''")
         params: list[Any] = []
         if ids:
             sql += f" AND d.id IN ({','.join('?' for _ in ids)})"
             params.extend(ids)
+        keys = [str(k) for k in (creator_keys or []) if k]
+        if keys:
+            sql += f" AND d.creator_key IN ({','.join('?' for _ in keys)})"
+            params.extend(keys)
         sql += " ORDER BY d.id"
         return [dict(row) for row in self.query(sql, params)]
 

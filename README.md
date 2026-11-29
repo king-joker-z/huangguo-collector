@@ -1,4 +1,4 @@
-﻿# 黄果采集器 · Huangguo Collector
+# 黄果采集器 · Huangguo Collector
 
 面向 `huangguoai.com`（黄果短剧）、`yeguodj.com`（野果短剧）与欧美影视博主页站点（Pornhub 风格，地址在设置页填写）的本地采集 + 媒体库管理工具。黄果按原创 / 短剧 / 漫剧三个模块采集，野果按探索分类全量采集；两站同名剧自动保留集数更多的版本；欧美影视按「演员订阅」采集博主的全部影片并刮削为 Emby 电影。提供：
 
@@ -40,6 +40,17 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 1.11.7 翻译链路加固与按演员翻译
+
+- 免费 Google 翻译改为多端点优先级：`clients5/dict-chrome-ex` 优先，失败再回退 `gtx` / `translate.google.com`。
+- 端点被 429 后冷却 10 分钟再试，避免每次批量翻译都反复撞限流。
+- 中文标题里夹带的英文片段单独补翻（如「中文字 Amateur Blonde」），不再整句跳过。
+- 接口返回「原文 = 译文」时不再写入缓存，避免以后永远命中原文。
+- 演员订阅页显示每位演员「待译 N」数量，只统计真正需要翻译的标题（纯简体中文不计入）。
+- 支持单个演员「翻译标题」和「翻译待译 N」批量入口。
+- 翻译是后台任务，前端轮询到结束后提示真实结果和失败原因。
+- 85 个单测全部通过。
+
 ## 1.11.6 翻页滑动窗口全量采集
 
 - **修复欧美影视只采 10 页的问题**：站点翻页条是滑动窗口，博主主页第 1 页只露出前 10 页左右的链接（17 页的博主也只显示到 10），此前总页数只从第 1 页解析，导致翻页多的博主被截断。
@@ -49,7 +60,7 @@
 - 修复对全部分区生效（短剧 / 漫剧 / 野果的全量翻页站点不受影响——首页即展示全部页码时行为不变）。
 - 85 个单测全部通过。
 
-## 1.11.6 单个影片下载 + 自动下载时长过滤
+## 1.11.5 单个影片下载 + 自动下载时长过滤
 
 - **单个视频下载（欧美影视）**：演员订阅页新增「＋ 单个影片」，粘贴视频详情页链接（含 `viewkey=`）即可只入库并下载这一部影片，不需要订阅整个博主；已入库时会直接复用现有条目。
 - 添加后弹出画质选择对话框（HEVC / H264 / 720P），与媒体库卡片「下载影片」走同一条下载链路，自动刮削为 Emby 电影。
@@ -536,12 +547,12 @@ huangguo-collector/
 
 镜像已发布到 Docker Hub（`linux/amd64`，适配 Z4 Pro）：
 
-- **镜像**：`jokermelove/huangguo-collector:1.11.6`（另有 `latest`）
+- **镜像**：`jokermelove/huangguo-collector:1.11.7`（另有 `latest`）
 - **GitHub**：<https://github.com/king-joker-z/huangguo-collector>
 - **Actions**：推送到 `main` 自动构建并推送 Docker Hub，也可在 Actions 页手动 `Run workflow`
 
 ```sh
-docker pull jokermelove/huangguo-collector:1.11.6
+docker pull jokermelove/huangguo-collector:1.11.7
 ```
 
 ### 方式 A：极空间直接拉取镜像（推荐）
@@ -567,7 +578,7 @@ docker compose -f docker-compose.zspace.yml up -d
 本机有 Docker 时：
 
 ```sh
-docker build --platform linux/amd64 -t jokermelove/huangguo-collector:1.11.6 .
+docker build --platform linux/amd64 -t jokermelove/huangguo-collector:1.11.7 .
 # 或
 docker compose up -d --build
 ```
@@ -613,6 +624,7 @@ docker exec huangguo-collector df -h /data /downloads
 ## 13. 免责声明
 
 本项目只做本地采集与媒体库整理，不托管、不分发任何内容。请自行确认内容合法性、年龄限制与站点服务条款；因使用产生的任何后果由使用者承担。
+
 
 
 
