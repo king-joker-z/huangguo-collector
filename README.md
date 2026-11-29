@@ -40,7 +40,16 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
-## 1.11.5 单个影片下载 + 自动下载时长过滤
+## 1.11.6 翻页滑动窗口全量采集
+
+- **修复欧美影视只采 10 页的问题**：站点翻页条是滑动窗口，博主主页第 1 页只露出前 10 页左右的链接（17 页的博主也只显示到 10），此前总页数只从第 1 页解析，导致翻页多的博主被截断。
+- 扫描改为**边采集边扩展**：每一页自己解析出的总页数（含「下一页」箭头的 page 参数）比当前计划多时，自动延长采集范围，直到真实末页；进度条总页数同步更新。
+- 越过末页后部分站点会把页码钳制回末页（卡片全是重复）：此时终止翻页，不会无限采集。
+- 订阅的「采集页数」上限与设置里的「每个博主单次采集的翻页上限」在动态扩展下依然生效；扫描选项 `max_pages` 同样继续约束。
+- 修复对全部分区生效（短剧 / 漫剧 / 野果的全量翻页站点不受影响——首页即展示全部页码时行为不变）。
+- 85 个单测全部通过。
+
+## 1.11.6 单个影片下载 + 自动下载时长过滤
 
 - **单个视频下载（欧美影视）**：演员订阅页新增「＋ 单个影片」，粘贴视频详情页链接（含 `viewkey=`）即可只入库并下载这一部影片，不需要订阅整个博主；已入库时会直接复用现有条目。
 - 添加后弹出画质选择对话框（HEVC / H264 / 720P），与媒体库卡片「下载影片」走同一条下载链路，自动刮削为 Emby 电影。
@@ -527,12 +536,12 @@ huangguo-collector/
 
 镜像已发布到 Docker Hub（`linux/amd64`，适配 Z4 Pro）：
 
-- **镜像**：`jokermelove/huangguo-collector:1.11.5`（另有 `latest`）
+- **镜像**：`jokermelove/huangguo-collector:1.11.6`（另有 `latest`）
 - **GitHub**：<https://github.com/king-joker-z/huangguo-collector>
 - **Actions**：推送到 `main` 自动构建并推送 Docker Hub，也可在 Actions 页手动 `Run workflow`
 
 ```sh
-docker pull jokermelove/huangguo-collector:1.11.5
+docker pull jokermelove/huangguo-collector:1.11.6
 ```
 
 ### 方式 A：极空间直接拉取镜像（推荐）
@@ -558,7 +567,7 @@ docker compose -f docker-compose.zspace.yml up -d
 本机有 Docker 时：
 
 ```sh
-docker build --platform linux/amd64 -t jokermelove/huangguo-collector:1.11.5 .
+docker build --platform linux/amd64 -t jokermelove/huangguo-collector:1.11.6 .
 # 或
 docker compose up -d --build
 ```
@@ -604,6 +613,8 @@ docker exec huangguo-collector df -h /data /downloads
 ## 13. 免责声明
 
 本项目只做本地采集与媒体库整理，不托管、不分发任何内容。请自行确认内容合法性、年龄限制与站点服务条款；因使用产生的任何后果由使用者承担。
+
+
 
 
 

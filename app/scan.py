@@ -192,19 +192,43 @@ class ScanManager:
                 done_pages = 0
                 for tab, tab_label, pages in tab_pages:
                     tab_new = 0
-                    for page in range(1, pages + 1):
+                    # 站点翻页多为滑动窗口：首页只露出前若干页的链接（17 页
+                    # 的博主首页也只显示到第 10 页），总页数从首页拿不全。
+                    # 边采集边用当前页解析出的总页数扩展范围，走到真实末页。
+                    tab_seen: set[str] = set()
+                    page = 1
+                    while page <= pages:
                         if self.cancel_event.is_set():
                             break
                         self._update(
                             message=f"「{label} · {tab_label}」{page}/{pages} 页"
                         )
                         try:
-                            cards, _ = scraper.fetch_listing_page(module, page, tab)
+                            cards, live_pages = scraper.fetch_listing_page(module, page, tab)
                         except ScrapeError as exc:
                             self._error(f"{label} {tab_label} 第{page}页: {exc}")
                             done_pages += 1
                             self._update(done_pages=done_pages)
+                            page += 1
                             continue
+                        # 只有出现新卡片的页才扩展范围：越过末页后部分站点会把
+                        # 页码钳制回末页（卡片全是重复），据此终止翻页。
+                        fresh = any(
+                            str(card.get("site_id") or "") not in tab_seen
+                            for card in cards
+                        )
+                        tab_seen.update(
+                            str(card["site_id"]) for card in cards if card.get("site_id")
+                        )
+                        if fresh and live_pages and int(live_pages) > pages:
+                            target = int(live_pages)
+                            if max_pages:
+                                target = min(target, int(max_pages))
+                            extra = target - pages
+                            if extra > 0:
+                                pages = target
+                                with self.lock:
+                                    self.job["pages"] += extra
                         for card in cards:
                             try:
                                 drama_id, is_new, has_update = self.db.upsert_card(card)
@@ -228,6 +252,7 @@ class ScanManager:
                                 detail_ids.append(drama_id)
                         done_pages += 1
                         self._update(done_pages=done_pages)
+                        page += 1
                     if not self.cancel_event.is_set():
                         self._mark_tab_scanned(scraper, module, tab, tab_new)
                     if self.cancel_event.is_set():

@@ -6,7 +6,8 @@
   - ``#getAvatar`` 是博主头像（img 或 background-image）；
   - 视频卡在 ``ul > li`` 里：``li/div/div[1]/a`` 是封面+详情页链接，
     ``li/div/div[2]/div[2]/span/a`` 是标题；
-  - 翻页在 section 底部（``?page=N``），需要遍历全部页。
+  - 翻页在 section 底部（``?page=N``），是滑动窗口：首页只露出前 10 页左右
+  的链接，总页数要边翻边用「下一页」箭头/窗口页码扩展，直到真实末页。
 - 视频详情页：
   - 标签在视频区域下方的标签块里；
   - 下载地址藏在播放区域（``flashvars`` / ``mediaDefinitions``）：
@@ -362,7 +363,12 @@ class PhScraper:
                     card["creator_key"] = creator_key
                 if creator_name and not card.get("author"):
                     card["author"] = creator_name
-        return cards, self.parse_pages(html)
+        # 返回的页数同样受订阅/设置上限约束：扫描会边走边用它扩展翻页范围
+        pages = self.parse_pages(html)
+        cap = self._page_cap(sub)
+        if cap > 0:
+            pages = min(pages, cap)
+        return cards, max(1, pages)
 
     @staticmethod
     def parse_pages(html: str) -> int:

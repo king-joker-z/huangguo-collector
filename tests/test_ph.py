@@ -7,6 +7,7 @@ fixture 按用户提供的页面结构构造：
 """
 import io
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -663,6 +664,162 @@ class ScanFlowTests(PhBase):
         self.assertTrue(
             any("没有可采集的列表" in err for err in self.scan.status()["errors"])
         )
+
+    # --------------------------------------------- 滑动窗口翻页（真实站点行为）
+    @staticmethod
+    def _window_pager(first: int, last: int, next_page: int | None = None) -> str:
+        """构造翻页条：编号页链接 + 可选「下一页」箭头（带 page 参数）。"""
+        links = "".join(
+            f'<li><a href="?page={n}">{n}</a></li>' for n in range(first, last + 1)
+        )
+        if next_page:
+            links += f'<li class="page_next"><a href="?page={next_page}">&gt;</a></li>'
+        return f"<ul>{links}</ul>"
+
+    def _window_listing(self, viewkey: str, first: int, last: int,
+                        next_page: int | None = None) -> str:
+        """一页博主页：单个视频卡 + 滑动窗口翻页条。"""
+        return f"""<!doctype html>
+<html><head><title>Jane Doe's videos - ExampleSite</title></head><body>
+  <div id="outer"><div id="mid"><div id="inner">
+  <section>
+    <div class="head"><div><div>
+      <div id="getAvatar"><img src="https://ei.phncdn.com/avatars/jane_main.jpg" alt="Jane Doe"></div>
+      <h1 class="username">Jane Doe</h1>
+    </div></div></div>
+    <div class="content"><div>
+      <div class="grid"><div>
+        <ul id="mostRecentVideosSection">
+          <li><div class="videoBox">
+            <div class="thumb"><div><a href="/view_video.php?viewkey={viewkey}">
+              <img data-thumb_url="https://ei.phncdn.com/videos/{viewkey}/original.jpg" alt="Video {viewkey}">
+            </a></div></div>
+            <div class="details"><div class="meta"><div><span>
+              <a href="/view_video.php?viewkey={viewkey}">Video {viewkey}</a>
+            </span></div></div></div>
+            <var class="duration">12:34</var>
+          </div></li>
+        </ul>
+      </div></div>
+      <div class="pager"><div class="center"><div class="pagination">
+        {self._window_pager(first, last, next_page)}
+      </div></div></div>
+    </div>
+  </section>
+  </div></div></div>
+</body></html>"""
+
+    def _use_listing_pages(self, listing: dict[int, str]) -> list[str]:
+        """按 ``?page=N`` 返回对应列表页 HTML，并记录所有抓取过的 URL。"""
+        fetched: list[str] = []
+        original = self._page
+
+        def page_for(url: str) -> str:
+            fetched.append(url)
+            if "viewkey=" in url:
+                return original(url)
+            match = re.search(r"[?&]page=(\d+)", url)
+            num = int(match.group(1)) if match else 1
+            return listing.get(num, "")
+
+        self._page = page_for
+        return fetched
+
+    @staticmethod
+    def _list_pages_walked(fetched: list[str]) -> list[int]:
+        """把抓取记录里博主页列表 URL 换成页码（首页无 page 参数记 1）。"""
+        walked = []
+        for url in fetched:
+            if "/videos" not in url:
+                continue
+            match = re.search(r"[?&]page=(\d+)", url)
+            walked.append(int(match.group(1)) if match else 1)
+        return walked
+
+    def test_scan_walks_sliding_window_to_real_last_page(self):
+        """首页翻页窗口只露 3 页、实际 4 页：扫描必须扩展到真实末页。
+
+        对应线上问题：17 页的博主首页只显示 1~10 页链接，旧逻辑只采 10 页。
+        """
+        listing = {
+            1: self._window_listing("phP1", 1, 3, next_page=2),
+            2: self._window_listing("phP2", 1, 4, next_page=3),
+            3: self._window_listing("phP3", 2, 4, next_page=4),
+            4: self._window_listing("phP4", 2, 4),
+        }
+        fetched = self._use_listing_pages(listing)
+        started, _ = self.scan.start(["ph_creator"], details=True, tab="sub:1")
+        self.assertTrue(started)
+        self.scan.thread.join(15)
+        status = self.scan.status()
+        self.assertEqual(status["state"], "done")
+
+        # page_count 预取第 1 页一次 + 实际走 1~4 页
+        self.assertEqual(self._list_pages_walked(fetched), [1, 1, 2, 3, 4])
+        # 初始 3 页 + 第 2 页发现第 4 页 → 进度总页数扩展为 4
+        self.assertEqual(status["pages"], 4)
+        films = self.db.list_dramas(group="film")
+        self.assertEqual(films["total"], 4)
+
+    def test_scan_stops_when_site_clamps_past_end(self):
+        """越过末页后站点把页码钳制回末页（卡片全是重复）：不得无限翻页。"""
+        listing = {
+            1: self._window_listing("phP1", 1, 2, next_page=2),
+            2: self._window_listing("phP2", 1, 3, next_page=3),
+            # 第 3 页返回的是第 2 页的内容（钳制），且翻页条还带着下一页箭头
+            3: self._window_listing("phP2", 1, 3, next_page=4),
+        }
+        fetched = self._use_listing_pages(listing)
+        started, _ = self.scan.start(["ph_creator"], details=True, tab="sub:1")
+        self.assertTrue(started)
+        self.scan.thread.join(15)
+        status = self.scan.status()
+        self.assertEqual(status["state"], "done")
+
+        # 第 3 页卡片全是重复 → 不再扩展，翻页在第 3 页后终止
+        self.assertEqual(self._list_pages_walked(fetched), [1, 1, 2, 3])
+        films = self.db.list_dramas(group="film")
+        self.assertEqual(films["total"], 2)
+
+    def test_scan_respects_creator_page_cap_with_extension(self):
+        """订阅的采集页数上限在动态扩展下依然生效。"""
+        listing = {
+            1: self._window_listing("phP1", 1, 3, next_page=2),
+            2: self._window_listing("phP2", 1, 4, next_page=3),
+            3: self._window_listing("phP3", 2, 4, next_page=4),
+            4: self._window_listing("phP4", 2, 4),
+        }
+        fetched = self._use_listing_pages(listing)
+        self.manager.update(1, max_pages=2)
+        self.scraper._creator_cache.clear()
+        started, _ = self.scan.start(["ph_creator"], details=True, tab="sub:1")
+        self.assertTrue(started)
+        self.scan.thread.join(15)
+        self.assertEqual(self.scan.status()["state"], "done")
+
+        # 只走 2 页，窗口里露出的第 3、4 页不再被扩展
+        self.assertEqual(self._list_pages_walked(fetched), [1, 1, 2])
+        films = self.db.list_dramas(group="film")
+        self.assertEqual(films["total"], 2)
+
+    def test_listing_page_count_respects_caps(self):
+        """fetch_listing_page 返回的页数要套用订阅/设置上限。"""
+        cards, pages = self.scraper.fetch_listing_page("ph_creator", 1, "sub:1")
+        self.assertEqual(len(cards), 2)
+        self.assertEqual(pages, 3)  # fixture 翻页共 3 页，无上限
+
+        self.manager.update(1, max_pages=2)
+        self.scraper._creator_cache.clear()
+        _, pages = self.scraper.fetch_listing_page("ph_creator", 1, "sub:1")
+        self.assertEqual(pages, 2)
+        self.assertEqual(self.scraper.page_count("ph_creator", "sub:1"), 2)
+
+        self.manager.update(1, max_pages=0)
+        self.scraper._creator_cache.clear()
+        self.settings.update({"ph_max_pages": "1"}, group="film")
+        _, pages = self.scraper.fetch_listing_page("ph_creator", 1, "sub:1")
+        self.assertEqual(pages, 1)
+        self.settings.update({"ph_max_pages": "0"}, group="film")
 
 
 class MovieScrapeTests(PhBase):
