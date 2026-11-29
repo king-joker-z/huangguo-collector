@@ -40,12 +40,8 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
-## 1.11.10 重新下载已完成分集 + 一键同步本地译名
+## 1.11.11 本地译名增量同步 + 翻译失败重试
 
-- 卡片「重新下载」、详情页「重新下载整部 / 重下选中」、批量条「重下整部」。
-- 重新下载使用强制模式，已完成分集也会重新入队。
-- 确认弹窗明确提示会覆盖同名文件；旧文件保留到新文件下载成功后替换。
-- 完成后重写该集 NFO 与缩略图。
 - 媒体维护新增「同步本地译名（只处理未同步的）」：先扫描数据库已是中文标题、
   但本地目录/文件名还是旧名的条目，只对这些做改名 + 重建 NFO/海报，
   不再需要全量重建。接口 `GET /api/local/sync/pending` 可先预览命中条目。
@@ -54,6 +50,14 @@
   手动重试会先清掉端点冷却。连续 3 次命中限流/连接失败即提前停止，
   把剩余条目原样留作待重试，不再整批刷失败；条目之间加 0.4s 间隔降低被限流概率。
 - 105 个单测通过。
+
+## 1.11.10 重新下载已完成分集
+
+- 卡片「重新下载」、详情页「重新下载整部 / 重下选中」、批量条「重下整部」。
+- 重新下载使用强制模式，已完成分集也会重新入队。
+- 确认弹窗明确提示会覆盖同名文件；旧文件保留到新文件下载成功后替换。
+- 完成后重写该集 NFO 与缩略图。
+- 98 个单测通过。
 
 ## 1.11.9 fanart/thumb 统一用 poster + 一键刷新图片
 
@@ -582,12 +586,12 @@ huangguo-collector/
 
 镜像已发布到 Docker Hub（`linux/amd64`，适配 Z4 Pro）：
 
-- **镜像**：`jokermelove/huangguo-collector:1.11.10`（另有 `latest`）
+- **镜像**：`jokermelove/huangguo-collector:1.11.11`（另有 `latest`）
 - **GitHub**：<https://github.com/king-joker-z/huangguo-collector>
 - **Actions**：推送到 `main` 自动构建并推送 Docker Hub，也可在 Actions 页手动 `Run workflow`
 
 ```sh
-docker pull jokermelove/huangguo-collector:1.11.10
+docker pull jokermelove/huangguo-collector:1.11.11
 ```
 
 ### 方式 A：极空间直接拉取镜像（推荐）
@@ -613,7 +617,7 @@ docker compose -f docker-compose.zspace.yml up -d
 本机有 Docker 时：
 
 ```sh
-docker build --platform linux/amd64 -t jokermelove/huangguo-collector:1.11.10 .
+docker build --platform linux/amd64 -t jokermelove/huangguo-collector:1.11.11 .
 # 或
 docker compose up -d --build
 ```
@@ -659,6 +663,7 @@ docker exec huangguo-collector df -h /data /downloads
 ## 13. 免责声明
 
 本项目只做本地采集与媒体库整理，不托管、不分发任何内容。请自行确认内容合法性、年龄限制与站点服务条款；因使用产生的任何后果由使用者承担。
+
 
 
 
