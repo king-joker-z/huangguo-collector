@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import re
 import threading
 import time
@@ -38,6 +39,7 @@ from ..scraper import HttpClient, ScrapeError
 SITE_PREFIX = "ph_"
 SOURCE_KEY = "ph"
 GROUP_KEY = "film"
+logger = logging.getLogger(__name__)
 
 # 视频 ID：Pornhub 风格 viewkey（view_video.php?viewkey=xxx）
 VIEWKEY_RE = re.compile(r"viewkey=([A-Za-z0-9_-]+)")
@@ -353,6 +355,9 @@ class PhScraper:
         if self._blocked(html):
             raise ScrapeError(f"博主页可能被 Cloudflare 拦截（第 {page} 页）")
         cards = self.parse_listing(html, module, page_url=url)
+        # 记录每页解析量，方便排查「页面有很多视频但只入库几条」的解析问题
+        logger.info("博主页 %s 第%d页：解析 %d 条（HTML %d 字节）",
+                    tab, page, len(cards), len(html))
         sub = self.creator_for_tab(tab)
         if sub:
             creator_key = str(sub.get("creator_key") or "")

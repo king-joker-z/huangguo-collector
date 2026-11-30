@@ -774,6 +774,49 @@ def creator_sub_scan(creator_id: int):
     return ok(scan=scan.status(), message=f"开始采集「{item.get('name') or item.get('creator_key')}」")
 
 
+@router.get("/creator-subs/{creator_id}/probe")
+def creator_sub_probe(creator_id: int, page: int = Query(1)):
+    """抓一页博主页并返回解析统计，用于排查「视频很多但只入库几条」。"""
+    item = db.get_creator_sub(creator_id)
+    if not item:
+        fail("演员订阅不存在", 404)
+    adapter = scrapers.get("ph")
+    if adapter is None:
+        fail("欧美影视采集器未就绪", 500)
+    tab = f"sub:{int(creator_id)}"
+    token = set_group("film")
+    try:
+        import re
+
+        from bs4 import BeautifulSoup
+
+        url = adapter.list_url(tab, int(page))
+        html = adapter._get_text(url)  # noqa: SLF001 诊断用，直接看原始页面
+        soup = BeautifulSoup(html, "lxml")
+        all_viewkeys = {
+            m.group(1) for a in soup.find_all("a", href=True)
+            if (m := re.search(r"viewkey=([A-Za-z0-9_-]+)", a.get("href", "")))
+        }
+        scope = adapter._scope_main_list(soup)  # noqa: SLF001
+        scope_viewkeys = adapter._viewkey_count(scope)
+        cards = adapter.parse_listing(html, "ph_creator", page_url=url)
+        pages = adapter.parse_pages(html)
+    except ScrapeError as exc:
+        fail(str(exc), 502)
+    finally:
+        reset_group(token)
+    return ok(
+        url=url,
+        html_bytes=len(html),
+        page_viewkeys=len(all_viewkeys),
+        main_list_viewkeys=scope_viewkeys,
+        parsed=len(cards),
+        pages=pages,
+        titles=[str(card.get("title") or "")[:40] for card in cards[:12]],
+        message=f"第{page}页：整页 {len(all_viewkeys)} 个视频链接，主列表 {scope_viewkeys} 个，解析 {len(cards)} 条",
+    )
+
+
 @router.post("/creator-subs/download")
 def creator_subs_download(payload: dict = None):
     """把演员订阅博主的全部未下载影片加入队列（跳过低于最短时长的影片）。"""
@@ -1593,6 +1636,24 @@ def translate_one(drama_id: int):
     if not value:
         return ok(title_zh="", message="该标题无需翻译")
     return ok(title_zh=value, drama=db.get_drama_detail(drama_id), message="标题已翻译")
+
+
+@router.post("/translate/test")
+def translate_test(payload: dict | None = Body(None)):
+    """设置页「测试翻译源」：走一遍完整链路，告诉用户当前哪个源能出译文。"""
+    text = str((payload or {}).get("text") or "Amateur Blonde Video").strip()
+    token = set_group("film")
+    try:
+        value = translator.translate(text)
+    except Exception as exc:
+        return ok(available=False, value="", error=str(exc)[:400])
+    finally:
+        reset_group(token)
+    return ok(
+        available=bool(value),
+        value=value or "",
+        error="" if value else "没有返回译文（标题可能已被判定为无需翻译）",
+    )
 
 
 # -------------------------------------------------------------------- playback

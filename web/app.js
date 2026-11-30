@@ -544,7 +544,7 @@
         const msg = scan.state === 'done' ? '采集完成' : scan.state === 'error' ? '采集异常' : '采集已停止';
         toast(`${msg}：${scan.message || ''}`, scan.state === 'error' ? 'err' : 'ok');
         loadStats().then(() => {
-          if (['library', 'module', 'updates', 'subscriptions', 'schedules', 'creators'].includes(state.route.name)) render();
+          if (['library', 'module', 'updates', 'subscriptions', 'schedules', 'creators'].includes(state.route.name)) render({ keepScroll: true });
         });
       }
       state.lastScanState = scan ? scan.state : 'idle';
@@ -1062,7 +1062,10 @@
     const token = ++renderToken;
     $('#view').innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
     try {
-      const [tasksRes, historyRes] = await Promise.all([api(gurl('/tasks?state=all&limit=400')), api(gurl('/history'))]);
+      const [tasksRes, historyRes] = await Promise.all([
+        api(gurl('/tasks?state=downloading,queued,failed&limit=500')),
+        api(gurl('/history')),
+      ]);
       if (token !== renderToken) return;
       state.tasks = tasksRes.tasks || [];
       state.history = historyRes.items || [];
@@ -1072,17 +1075,34 @@
     }
   }
 
+  function summaryNumbers(s) {
+    return {
+      downloading: Number(s && s.downloading) || 0,
+      queued: Number(s && s.queued) || 0,
+      done: Number(s && s.done) || 0,
+      failed: Number(s && s.failed) || 0,
+    };
+  }
+
+  function updateSummaryCounts(s) {
+    const nums = summaryNumbers(s);
+    const set = (id, value) => { const el = document.getElementById(id); if (el) el.textContent = value; };
+    set('sum-downloading', nums.downloading);
+    set('sum-queued', nums.queued);
+    set('sum-done', nums.done);
+    set('sum-failed', nums.failed);
+    set('sum-workers', (s && s.workers) || 0);
+    const paused = !!(s && s.paused);
+    set('sum-state', paused ? '已暂停' : '运行中');
+    const stateEl = document.getElementById('sum-state');
+    if (stateEl) stateEl.className = paused ? 'warn' : 'ok';
+  }
+
   function renderDownloads() {
     const tasks = state.tasks;
     const active = tasks.filter((t) => t.state === 'downloading' || t.state === 'queued');
     const failed = tasks.filter((t) => t.state === 'failed');
-    const summary = {
-      ...(state.activity.summary || {}),
-      downloading: tasks.filter((t) => t.state === 'downloading').length,
-      queued: tasks.filter((t) => t.state === 'queued').length,
-      done: tasks.filter((t) => t.state === 'done').length,
-      failed: failed.length,
-    };
+    const summary = { ...(state.activity.summary || {}) };
     $('#view').innerHTML = `
       <div class="page-head"><h1>下载队列</h1><p>实时进度、失败重试与历史</p>
         <div class="right">
@@ -1091,12 +1111,12 @@
           <button class="btn sm ghost" data-action="tasks-clear">清除已完成</button>
         </div></div>
       <div class="summary-row">
-        <span class="${summary.paused ? 'warn' : 'ok'}">${summary.paused ? '已暂停' : '运行中'}</span>
-        <span class="warn">下载中 <b>${summary.downloading || 0}</b></span>
-        <span>排队 <b>${summary.queued || 0}</b></span>
-        <span class="ok">完成 <b>${summary.done || 0}</b></span>
-        <span class="${summary.failed ? 'accent' : ''}">失败 <b>${summary.failed || 0}</b></span>
-        <span>并发 <b>${summary.workers || 0}</b> 路</span>
+        <span class="${summary.paused ? 'warn' : 'ok'}" id="sum-state">${summary.paused ? '已暂停' : '运行中'}</span>
+        <span class="warn">下载中 <b id="sum-downloading">${summary.downloading || 0}</b></span>
+        <span>排队 <b id="sum-queued">${summary.queued || 0}</b></span>
+        <span class="ok">完成 <b id="sum-done">${summary.done || 0}</b></span>
+        <span class="${summary.failed ? 'accent' : ''}">失败 <b id="sum-failed">${summary.failed || 0}</b></span>
+        <span>并发 <b id="sum-workers">${summary.workers || 0}</b> 路</span>
       </div>
       <div id="downloads-live">${sectionActive(active)}${sectionFailed(failed)}</div>
       <div class="section-title">最近完成 <span class="count">${state.history.length} 条</span></div>
@@ -1146,8 +1166,17 @@
   function updateTaskRows(tasks) {
     const live = $('#downloads-live');
     if (!live) return;
-    const renderedActive = (state.tasks || []).filter((t) => t.state === 'downloading' || t.state === 'queued').length;
-    if (tasks.length !== renderedActive) { renderDownloadsView(); return; }
+    const activeNow = (state.tasks || []).filter((t) => t.state === 'downloading' || t.state === 'queued');
+    // 只在队列成员变化时重画「队列」区，绝不重画整页：避免超过 400 条时每轮轮询都闪一下
+    const sameSet = activeNow.length === tasks.length
+      && tasks.every((t) => activeNow.some((old) => String(old.id) === String(t.id)));
+    if (!sameSet) {
+      const failed = (state.tasks || []).filter((t) => t.state === 'failed');
+      state.tasks = [...tasks, ...failed];
+      live.innerHTML = sectionActive(tasks) + sectionFailed(failed);
+      updateSummaryCounts(state.activity.summary);
+      return;
+    }
     tasks.forEach((task) => {
       const row = document.querySelector(`.task[data-task-id="${task.id}"]`);
       if (!row) return;
@@ -1159,6 +1188,7 @@
       if (sizes[0]) sizes[0].textContent = fmtBytes(task.size || 0);
       if (sizes[1]) sizes[1].textContent = task.speed ? fmtBytes(task.speed) + '/s' : '';
     });
+    updateSummaryCounts(state.activity.summary);
   }
 
   // ------------------------------------------------------------------ updates
@@ -1338,6 +1368,7 @@
           <button class="btn sm pri" data-action="creator-scan" data-id="${item.id}">立即采集</button>
           <button class="btn sm" data-action="creator-translate" data-id="${item.id}" ${Number(item.translate_pending) ? '' : 'disabled title="该演员的标题都已是中文"'}>翻译标题${Number(item.translate_pending) ? ` (${item.translate_pending})` : ''}</button>
           <button class="btn sm" data-action="creator-refresh" data-id="${item.id}">刷新资料</button>
+          <button class="btn sm ghost" data-action="creator-probe" data-id="${item.id}" title="抓一页博主页，看解析到多少条">解析诊断</button>
           <button class="btn sm ghost" data-action="creator-toggle" data-id="${item.id}">${item.enabled ? '停用' : '启用'}</button>
           <button class="btn sm ghost" data-action="creator-delete" data-id="${item.id}">删除</button>
         </div>
@@ -1798,6 +1829,10 @@
               <input type="text" data-setting="translate_llm_model" value="${h(s.translate_llm_model || '')}" placeholder="模型名，如 deepseek-chat">
               <input type="password" data-setting="translate_llm_key" value="${h(s.translate_llm_key || '')}" placeholder="OpenAI 兼容接口 Key">
               <div class="help">顺序：Google → LibreTranslate → OpenAI 兼容接口 → MyMemory。填任意一个即可绕开 Google 封锁；LibreTranslate 可在 NAS 上 docker 跑一个，不依赖外网。</div>
+              <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+                <button class="btn sm" data-action="translate-test">测试翻译源</button>
+                <span class="help" id="translate-test-result" style="margin:0"></span>
+              </div>
             </div>
             <div class="switch-row"><div><div class="label">译名同步本地文件</div><div class="desc">改名目录/视频，重建 NFO 与海报（下载根内生效）</div></div><button class="switch ${s.translate_sync_local !== '0' ? 'on' : ''}" data-switch="translate_sync_local"></button></div>
             <button class="btn sm" data-action="translate-all">翻译全部标题</button>
@@ -2554,6 +2589,31 @@
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
+      case 'creator-probe': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl(`/creator-subs/${id}/probe?page=1`));
+          const modal = openModal(`
+            ${modalHead('博主页解析诊断')}
+            <div class="mbody">
+              <div class="scan-note" style="margin-bottom:10px">${h(res.message || '')}</div>
+              <div class="hint" style="word-break:break-all">${h(res.url || '')}</div>
+              <div class="hint">HTML ${res.html_bytes || 0} 字节 · 总页数 ${res.pages || 1}</div>
+              <div class="field" style="margin-top:10px"><label>前几条解析结果</label>
+                <div class="hint">${(res.titles || []).map((t) => h(t)).join('<br>') || '（没有解析到卡片）'}</div>
+              </div>
+            </div>
+            <div class="mfoot"><button class="btn pri" data-close>知道了</button></div>
+          `);
+          if (Number(res.parsed) < Number(res.page_viewkeys)) {
+            toast(`只解析到 ${res.parsed}/${res.page_viewkeys} 条，解析规则需要调整`, 'err');
+          } else {
+            toast(`第 1 页解析到 ${res.parsed} 条`, 'ok');
+          }
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
       case 'creator-refresh': {
         el.disabled = true;
         try {
@@ -2879,6 +2939,20 @@
           toast(err.message, 'err');
           el.disabled = false;
         }
+        break;
+      }
+      case 'translate-test': {
+        el.disabled = true;
+        const out = $('#translate-test-result');
+        if (out) out.textContent = '测试中…（最长约 20 秒）';
+        try {
+          const res = await api(gurl('/translate/test'), { method: 'POST', body: {} });
+          if (out) out.textContent = res.available ? `可用：${res.value}` : `不可用：${res.error || '未知原因'}`;
+          toast(res.available ? '翻译源可用' : '翻译源不可用', res.available ? 'ok' : 'err');
+        } catch (err) {
+          if (out) out.textContent = `失败：${err.message}`;
+          toast(err.message, 'err');
+        } finally { el.disabled = false; }
         break;
       }
       case 'art-refresh': {
@@ -3322,7 +3396,7 @@
   // -------------------------------------------------------------------- boot
   let renderToken = 0;
 
-  async function render() {
+  async function render(opts = {}) {
     updateDocumentTitle();
     updateHeader();
     const r = state.route;
@@ -3359,7 +3433,8 @@
       await renderSettingsView();
     }
     updateSidebarCounts();
-    window.scrollTo({ top: 0 });
+    // 后台扫描/下载结束后的自动刷新不跳回顶部，避免用户正在浏览时被“闪一下”
+    if (!opts.keepScroll) window.scrollTo({ top: 0 });
   }
 
   async function boot() {
@@ -3377,7 +3452,28 @@
     renderSidebar();
     await render();
     refreshActivity();
-    setInterval(refreshActivity, 1600);
+    pollLoop();
+  }
+
+  // 轮询节奏：有任务时 1.5s，空闲时 4s；页面在后台或上一轮没回来就跳过，减少无谓刷屏
+  let pollBusy = false;
+  async function pollLoop() {
+    if (!pollBusy) {
+      pollBusy = true;
+      try {
+        if (!document.hidden) await refreshActivity();
+      } catch (_) {
+      } finally {
+        pollBusy = false;
+      }
+    }
+    const activity = state.activity || {};
+    const tasks = activity.summary || {};
+    const busy = !!(tasks.downloading || tasks.queued)
+      || ((activity.scan || {}).state === 'running')
+      || ((activity.covers || {}).state === 'running')
+      || ((activity.translate || {}).state === 'running');
+    setTimeout(pollLoop, busy ? 1500 : 4000);
   }
 
   boot();

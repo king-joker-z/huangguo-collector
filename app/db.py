@@ -1418,7 +1418,8 @@ class Database:
         elif status == "partial":
             where.append("x.done_ep>0 AND x.done_ep<x.total_ep")
         elif status == "none":
-            where.append("x.done_ep=0")
+            # 「未下载」只算真正没动过的：排除正在下载/排队的，二者要分开看
+            where.append("x.done_ep=0 AND COALESCE(x.active_tasks,0)=0")
         elif status == "update":
             where.append("x.has_update=1")
         elif status == "downloading":
