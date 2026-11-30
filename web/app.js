@@ -1791,6 +1791,14 @@
               </select>
               <div class="help">译名写入 NFO 的 &lt;title&gt;，&lt;originaltitle&gt; 保留站点原文。</div>
             </div>
+            <div class="field" style="margin-top:10px"><label>备用翻译源（Google 被墙/被封时用）</label>
+              <input type="text" data-setting="translate_libre_url" value="${h(s.translate_libre_url || '')}" placeholder="LibreTranslate 地址，如 http://192.168.1.2:5000">
+              <input type="text" data-setting="translate_libre_key" value="${h(s.translate_libre_key || '')}" placeholder="LibreTranslate API Key（可选）">
+              <input type="text" data-setting="translate_llm_base" value="${h(s.translate_llm_base || '')}" placeholder="OpenAI 兼容地址，如 https://api.deepseek.com/v1">
+              <input type="text" data-setting="translate_llm_model" value="${h(s.translate_llm_model || '')}" placeholder="模型名，如 deepseek-chat">
+              <input type="password" data-setting="translate_llm_key" value="${h(s.translate_llm_key || '')}" placeholder="OpenAI 兼容接口 Key">
+              <div class="help">顺序：Google → LibreTranslate → OpenAI 兼容接口 → MyMemory。填任意一个即可绕开 Google 封锁；LibreTranslate 可在 NAS 上 docker 跑一个，不依赖外网。</div>
+            </div>
             <div class="switch-row"><div><div class="label">译名同步本地文件</div><div class="desc">改名目录/视频，重建 NFO 与海报（下载根内生效）</div></div><button class="switch ${s.translate_sync_local !== '0' ? 'on' : ''}" data-switch="translate_sync_local"></button></div>
             <button class="btn sm" data-action="translate-all">翻译全部标题</button>
           </div>

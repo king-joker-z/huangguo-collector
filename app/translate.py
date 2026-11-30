@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import html
 import logging
 import re
 import threading
@@ -30,6 +31,8 @@ GOOGLE_GTX_ENDPOINTS = (
 )
 # 端点被 429 后按这个秒数暂时跳过，避免每次都撞墙浪费时间
 ENDPOINT_COOLDOWN_SECONDS = 600
+# Google 出口 IP 被封时的兜底源（无需 key，但配额很小，作最后一道保险）
+MYMEMORY_URL = "https://api.mymemory.translated.net/get"
 CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 # 中文标题里夹着的英文片段（如「中文字 Amateur Blonde」），单独拎出来翻译
 LATIN_RUN_RE = re.compile(r"[A-Za-z][A-Za-z0-9'’\-\. ]{2,}")
@@ -240,11 +243,19 @@ class Translator:
                 )
                 try:
                     response = self._http().get(
-                        url, params=params, timeout=20, proxies=proxies
+                        url, params=params, timeout=20, proxies=proxies,
+                        allow_redirects=False,
                     )
                 except requests.RequestException as exc:
                     last_error = f"{url} 连接失败: {exc}"
                     logger.warning("翻译接口连接失败 %s：%s", url, exc)
+                    continue
+                location = str((getattr(response, "headers", None) or {}).get("location") or "")
+                if response.status_code in (301, 302, 303, 307, 308) and "/sorry/" in location:
+                    # Google 把可疑 IP 重定向到验证码页：整个端点直接冷却，别再跟着跳转
+                    self._cooldown[url] = time.monotonic() + ENDPOINT_COOLDOWN_SECONDS
+                    last_error = f"{url} 被 Google 验证码页拦截（出口 IP 被封）"
+                    logger.warning("翻译端点被 Google 反爬拦截：%s", url)
                     continue
                 if response.status_code == 429:
                     # Google 对高频/可疑 IP 返回 “Sorry...”，冷却后不再反复重试
@@ -275,8 +286,136 @@ class Translator:
                 last_error = f"{url} 返回空结果"
             if attempt == 0:
                 time.sleep(1.2)
+        # Google 全部端点不可用时，依次尝试可自建的备用源
+        fallback_text, fallback_error = self._request_fallback(source, lang, proxies)
+        if fallback_text:
+            return fallback_text
+        if fallback_error:
+            last_error = f"{last_error}；备用源也不可用：{fallback_error}"
+        elif not (
+            str(self.settings.get("translate_libre_url") or "").strip()
+            or str(self.settings.get("translate_llm_base") or "").strip()
+            or str(self.settings.get("proxy") or "").strip()
+        ):
+            last_error += "；可在「设置 → 翻译接口」配置 LibreTranslate / OpenAI 兼容接口，或填 HTTP 代理"
         logger.error("翻译全部端点失败：%s（原文 %s）", last_error, source[:60])
         raise TranslateError(f"翻译失败：{last_error}")
+
+    # ------------------------------------------------------- fallback providers
+    def _request_fallback(self, source: str, lang: str, proxies) -> tuple[str, str]:
+        """Google 走不通时用备用源：LibreTranslate → LLM → MyMemory。"""
+        errors: list[str] = []
+        for name, handler in (
+            ("libre", self._fallback_libre),
+            ("llm", self._fallback_llm),
+            ("mymemory", self._fallback_mymemory),
+        ):
+            try:
+                text = handler(source, lang, proxies)
+            except TranslateError as exc:
+                errors.append(str(exc))
+                continue
+            except Exception as exc:  # 备用源异常不影响主链路报错
+                errors.append(f"{name}: {exc}")
+                continue
+            if text and text != source:
+                logger.info("翻译改用备用源 %s：%s -> %s", name, source[:40], text[:40])
+                return text, ""
+            if text == source:
+                errors.append(f"{name}: 译文与原文相同")
+        return "", "；".join(errors[:3])
+
+    def _source_lang(self, source: str, lang: str) -> str:
+        if cjk_ratio(source) > 0.35:
+            return "zh-TW" if is_traditional_text(source) else "zh-CN"
+        return "en"
+
+    def _fallback_libre(self, source: str, lang: str, proxies) -> str:
+        base = str(self.settings.get("translate_libre_url") or "").strip().rstrip("/")
+        if not base:
+            raise TranslateError("LibreTranslate 未配置")
+        body = {
+            "q": source,
+            "source": "auto",
+            "format": "text",
+            "target": "zt" if lang.lower().startswith("zh-tw") else "zh",
+        }
+        key = str(self.settings.get("translate_libre_key") or "").strip()
+        if key:
+            body["api_key"] = key
+        try:
+            response = self._http().post(f"{base}/translate", json=body, timeout=25, proxies=proxies)
+        except requests.RequestException as exc:
+            raise TranslateError(f"LibreTranslate 连接失败: {exc}") from exc
+        if response.status_code >= 400:
+            raise TranslateError(f"LibreTranslate HTTP {response.status_code}")
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise TranslateError("LibreTranslate 返回非 JSON") from exc
+        return str(data.get("translatedText") or "").strip()
+
+    def _fallback_llm(self, source: str, lang: str, proxies) -> str:
+        base = str(self.settings.get("translate_llm_base") or "").strip().rstrip("/")
+        key = str(self.settings.get("translate_llm_key") or "").strip()
+        model = str(self.settings.get("translate_llm_model") or "").strip() or "gpt-4o-mini"
+        if not base or not key:
+            raise TranslateError("OpenAI 兼容接口未配置")
+        url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        target_label = "繁体中文" if lang.lower().startswith("zh-tw") else "简体中文"
+        payload = {
+            "model": model,
+            "temperature": 0,
+            "max_tokens": 200,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": f"你是影视标题本地化工具。把用户给的标题翻译成{target_label}，"
+                               "只输出译文，不要引号、不要解释、不要保留原文。",
+                },
+                {"role": "user", "content": source},
+            ],
+        }
+        try:
+            response = self._http().post(
+                url, json=payload,
+                headers={"Authorization": f"Bearer {key}"},
+                timeout=40, proxies=proxies,
+            )
+        except requests.RequestException as exc:
+            raise TranslateError(f"LLM 接口连接失败: {exc}") from exc
+        if response.status_code >= 400:
+            raise TranslateError(f"LLM 接口 HTTP {response.status_code}")
+        try:
+            data = response.json()
+            text = str(data["choices"][0]["message"]["content"])
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise TranslateError("LLM 接口返回格式异常") from exc
+        return text.strip().strip('"“”').strip()
+
+    def _fallback_mymemory(self, source: str, lang: str, proxies) -> str:
+        if str(self.settings.get("translate_mymemory") or "1") == "0":
+            raise TranslateError("MyMemory 已关闭")
+        params = {
+            "q": source,
+            "langpair": f"{self._source_lang(source, lang)}|{lang}",
+        }
+        try:
+            response = self._http().get(MYMEMORY_URL, params=params, timeout=25, proxies=proxies)
+        except requests.RequestException as exc:
+            raise TranslateError(f"MyMemory 连接失败: {exc}") from exc
+        if response.status_code == 429:
+            raise TranslateError("MyMemory 被限流 HTTP 429")
+        if response.status_code >= 400:
+            raise TranslateError(f"MyMemory HTTP {response.status_code}")
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise TranslateError("MyMemory 返回非 JSON") from exc
+        if int(data.get("responseStatus") or 0) != 200:
+            raise TranslateError(f"MyMemory {data.get('responseDetails') or '返回异常'}")
+        raw = str((data.get("responseData") or {}).get("translatedText") or "")
+        return html.unescape(raw).strip()
 
     @staticmethod
     def _join_pairs(payload: Any) -> str:

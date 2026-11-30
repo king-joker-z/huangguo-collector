@@ -1,4 +1,4 @@
-﻿"""全局路径与默认配置。"""
+"""全局路径与默认配置。"""
 from __future__ import annotations
 
 import os
@@ -143,6 +143,13 @@ DEFAULT_SETTINGS = {
     "translate_titles": "0",      # 英文标题自动翻译开关
     "translate_sync_local": "1",  # 译名变化后同步本地目录/文件名与 NFO
     "translate_target": "zh-CN",  # 目标语言
+    # Google 被墙/被封时的备用翻译源（任配其一即可）
+    "translate_libre_url": "",    # LibreTranslate 地址，如 http://192.168.1.2:5000
+    "translate_libre_key": "",    # LibreTranslate API Key（可选）
+    "translate_llm_base": "",     # OpenAI 兼容接口地址，如 https://api.deepseek.com/v1
+    "translate_llm_key": "",      # OpenAI 兼容接口 Key
+    "translate_llm_model": "",    # 模型名，如 deepseek-chat
+    "translate_mymemory": "1",    # 无需 key 的 MyMemory 兜底（配额很小）
     "ph_base": "",                # 欧美影视站点根地址，如 https://www.pornhub.com
     "ph_max_pages": "0",          # 每个博主单次采集的翻页上限，0 = 全部
     "ph_min_duration": "1",       # 欧美影视自动下载最短时长（分钟），0 = 不过滤

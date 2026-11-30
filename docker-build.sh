@@ -1,4 +1,4 @@
-﻿#!/bin/sh
+#!/bin/sh
 set -eu
 cd "$(dirname "$0")"
 IMAGE="${IMAGE:-jokermelove/huangguo-collector:1.11.11}"
