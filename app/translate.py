@@ -40,7 +40,17 @@ LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
 
 
 class TranslateError(RuntimeError):
-    pass
+    """翻译失败。kind 区分原因，决定批量任务是否该提前停：
+
+    - ``rate_limit``：限流 / 封 IP / 网络不通，会连累后续条目；
+    - ``config``：备用源没配置（LibreTranslate / OpenAI 兼容接口）；
+    - ``no_change``：接口把原文原样返回，等于没翻，不算失败；
+    - ``other``：返回格式异常、空结果等。
+    """
+
+    def __init__(self, message: str, kind: str = "other"):
+        super().__init__(message)
+        self.kind = kind
 
 
 def cjk_ratio(text: str) -> float:
@@ -75,13 +85,6 @@ def needs_script_conversion(text: str, lang: str) -> bool:
         return False
     target_traditional = lang_lower in ("zh-tw", "zh-hant")
     return is_traditional_text(text) != target_traditional
-
-
-def _is_rate_limit(error: str) -> bool:
-    """失败原因是否属于「接口被限流 / 网络不通」这类会连累后续请求的情况。"""
-    text = str(error or "")
-    markers = ("429", "限流", "冷却", "连接失败", "Timeout", "timed out", "ConnectionError")
-    return any(marker in text for marker in markers)
 
 
 class Translator:
@@ -233,7 +236,11 @@ class Translator:
         for url in GOOGLE_GTX_ENDPOINTS:
             if now >= self._cooldown.get(url, 0.0):
                 strategies.append(("gtx", url))
-        last_error = "翻译接口全部不可用"
+        last_error = (
+            "Google 翻译端点均在冷却中（此前被限流/封 IP）"
+            if not strategies else "翻译接口全部不可用"
+        )
+        google_kinds: list[str] = []
         for attempt in range(2):
             for kind, url in strategies:
                 params = (
@@ -248,6 +255,7 @@ class Translator:
                     )
                 except requests.RequestException as exc:
                     last_error = f"{url} 连接失败: {exc}"
+                    google_kinds.append("rate_limit")
                     logger.warning("翻译接口连接失败 %s：%s", url, exc)
                     continue
                 location = str((getattr(response, "headers", None) or {}).get("location") or "")
@@ -255,6 +263,7 @@ class Translator:
                     # Google 把可疑 IP 重定向到验证码页：整个端点直接冷却，别再跟着跳转
                     self._cooldown[url] = time.monotonic() + ENDPOINT_COOLDOWN_SECONDS
                     last_error = f"{url} 被 Google 验证码页拦截（出口 IP 被封）"
+                    google_kinds.append("rate_limit")
                     logger.warning("翻译端点被 Google 反爬拦截：%s", url)
                     continue
                 if response.status_code == 429:
@@ -262,18 +271,21 @@ class Translator:
                     newly_cooling = url not in self._cooldown
                     self._cooldown[url] = time.monotonic() + ENDPOINT_COOLDOWN_SECONDS
                     last_error = f"{url} 被限流 HTTP 429"
+                    google_kinds.append("rate_limit")
                     if newly_cooling:
                         logger.warning("翻译接口被限流 %s，%d 秒内跳过该端点",
                                        url, ENDPOINT_COOLDOWN_SECONDS)
                     continue
                 if response.status_code >= 400:
                     last_error = f"{url} HTTP {response.status_code}"
+                    google_kinds.append("other")
                     logger.warning("翻译接口返回 %s：%s", response.status_code, url)
                     continue
                 try:
                     payload: Any = response.json()
                 except ValueError:
                     last_error = f"{url} 返回非 JSON"
+                    google_kinds.append("other")
                     logger.warning("翻译接口返回非 JSON：%s", url)
                     continue
                 text = (
@@ -284,12 +296,23 @@ class Translator:
                     logger.debug("翻译命中端点 %s：%s -> %s", kind, source[:40], text[:40])
                     return text
                 last_error = f"{url} 返回空结果"
+                google_kinds.append("other")
             if attempt == 0:
                 time.sleep(1.2)
         # Google 全部端点不可用时，依次尝试可自建的备用源
-        fallback_text, fallback_error = self._request_fallback(source, lang, proxies)
+        fallback_text, fallback_error, fallback_kind = self._request_fallback(source, lang, proxies)
         if fallback_text:
             return fallback_text
+        error_kinds = google_kinds + ([fallback_kind] if fallback_kind else [])
+        if "rate_limit" in error_kinds:
+            fail_kind = "rate_limit"
+        elif "no_change" in error_kinds:
+            # 有源确实答了（哪怕答的是原文）比「另一个源没配置」更能说明问题
+            fail_kind = "no_change"
+        elif "config" in error_kinds:
+            fail_kind = "config"
+        else:
+            fail_kind = "other"
         if fallback_error:
             last_error = f"{last_error}；备用源也不可用：{fallback_error}"
         elif not (
@@ -299,12 +322,17 @@ class Translator:
         ):
             last_error += "；可在「设置 → 翻译接口」配置 LibreTranslate / OpenAI 兼容接口，或填 HTTP 代理"
         logger.error("翻译全部端点失败：%s（原文 %s）", last_error, source[:60])
-        raise TranslateError(f"翻译失败：{last_error}")
+        raise TranslateError(f"翻译失败：{last_error}", fail_kind)
 
     # ------------------------------------------------------- fallback providers
-    def _request_fallback(self, source: str, lang: str, proxies) -> tuple[str, str]:
-        """Google 走不通时用备用源：LibreTranslate → LLM → MyMemory。"""
+    def _request_fallback(self, source: str, lang: str, proxies) -> tuple[str, str, str]:
+        """Google 走不通时用备用源：LibreTranslate → LLM → MyMemory。
+
+        返回 ``(译文, 汇总错误, 失败类型)``；失败类型用于区分「没配置」和
+        「被限流」，避免把配置问题误判成限流而整批提前停。
+        """
         errors: list[str] = []
+        kinds: list[str] = []
         for name, handler in (
             ("libre", self._fallback_libre),
             ("llm", self._fallback_llm),
@@ -314,16 +342,53 @@ class Translator:
                 text = handler(source, lang, proxies)
             except TranslateError as exc:
                 errors.append(str(exc))
+                kinds.append(getattr(exc, "kind", "other"))
                 continue
             except Exception as exc:  # 备用源异常不影响主链路报错
                 errors.append(f"{name}: {exc}")
+                kinds.append("other")
                 continue
             if text and text != source:
                 logger.info("翻译改用备用源 %s：%s -> %s", name, source[:40], text[:40])
-                return text, ""
+                return text, "", ""
             if text == source:
                 errors.append(f"{name}: 译文与原文相同")
-        return "", "；".join(errors[:3])
+                kinds.append("no_change")
+        if "rate_limit" in kinds:
+            kind = "rate_limit"
+        elif "no_change" in kinds:
+            kind = "no_change"
+        elif "config" in kinds:
+            kind = "config"
+        else:
+            kind = "other"
+        return "", "；".join(errors[:3]), kind
+
+    def source_status(self) -> dict[str, bool]:
+        """当前有哪些翻译源可用（Google 是否在冷却、备用源是否已配置）。"""
+        now = time.monotonic()
+        google_urls = [GOOGLE_CLIENTS5, *GOOGLE_GTX_ENDPOINTS]
+        return {
+            "google": any(now >= self._cooldown.get(url, 0.0) for url in google_urls),
+            "libre": bool(str(self.settings.get("translate_libre_url") or "").strip()),
+            "llm": bool(
+                str(self.settings.get("translate_llm_base") or "").strip()
+                and str(self.settings.get("translate_llm_key") or "").strip()
+            ),
+            "mymemory": str(self.settings.get("translate_mymemory") or "1") != "0",
+        }
+
+    def source_summary(self) -> str:
+        """没有可用源时，给一句人话说明缺什么。"""
+        state = self.source_status()
+        parts: list[str] = []
+        if not state["google"]:
+            parts.append("Google 端点冷却中")
+        if not state["libre"] and not state["llm"]:
+            parts.append("LibreTranslate / OpenAI 兼容接口未配置")
+        if not state["mymemory"]:
+            parts.append("MyMemory 已关闭")
+        return "，".join(parts) or "无"
 
     def _source_lang(self, source: str, lang: str) -> str:
         if cjk_ratio(source) > 0.35:
@@ -333,7 +398,7 @@ class Translator:
     def _fallback_libre(self, source: str, lang: str, proxies) -> str:
         base = str(self.settings.get("translate_libre_url") or "").strip().rstrip("/")
         if not base:
-            raise TranslateError("LibreTranslate 未配置")
+            raise TranslateError("LibreTranslate 未配置", "config")
         body = {
             "q": source,
             "source": "auto",
@@ -346,21 +411,24 @@ class Translator:
         try:
             response = self._http().post(f"{base}/translate", json=body, timeout=25, proxies=proxies)
         except requests.RequestException as exc:
-            raise TranslateError(f"LibreTranslate 连接失败: {exc}") from exc
+            raise TranslateError(f"LibreTranslate 连接失败: {exc}", "rate_limit") from exc
         if response.status_code >= 400:
-            raise TranslateError(f"LibreTranslate HTTP {response.status_code}")
+            raise TranslateError(f"LibreTranslate HTTP {response.status_code}", "rate_limit" if response.status_code == 429 else "other")
         try:
             data = response.json()
         except ValueError as exc:
-            raise TranslateError("LibreTranslate 返回非 JSON") from exc
-        return str(data.get("translatedText") or "").strip()
+            raise TranslateError("LibreTranslate 返回非 JSON", "other") from exc
+        text = str(data.get("translatedText") or "").strip()
+        if not text:
+            raise TranslateError("LibreTranslate 返回空译文", "other")
+        return text
 
     def _fallback_llm(self, source: str, lang: str, proxies) -> str:
         base = str(self.settings.get("translate_llm_base") or "").strip().rstrip("/")
         key = str(self.settings.get("translate_llm_key") or "").strip()
         model = str(self.settings.get("translate_llm_model") or "").strip() or "gpt-4o-mini"
         if not base or not key:
-            raise TranslateError("OpenAI 兼容接口未配置")
+            raise TranslateError("OpenAI 兼容接口未配置", "config")
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
         target_label = "繁体中文" if lang.lower().startswith("zh-tw") else "简体中文"
         payload = {
@@ -383,19 +451,22 @@ class Translator:
                 timeout=40, proxies=proxies,
             )
         except requests.RequestException as exc:
-            raise TranslateError(f"LLM 接口连接失败: {exc}") from exc
+            raise TranslateError(f"LLM 接口连接失败: {exc}", "rate_limit") from exc
         if response.status_code >= 400:
-            raise TranslateError(f"LLM 接口 HTTP {response.status_code}")
+            raise TranslateError(f"LLM 接口 HTTP {response.status_code}", "rate_limit" if response.status_code == 429 else "other")
         try:
             data = response.json()
             text = str(data["choices"][0]["message"]["content"])
         except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise TranslateError("LLM 接口返回格式异常") from exc
-        return text.strip().strip('"“”').strip()
+            raise TranslateError("LLM 接口返回格式异常", "other") from exc
+        text = text.strip().strip('"“”').strip()
+        if not text:
+            raise TranslateError("LLM 返回空译文", "other")
+        return text
 
     def _fallback_mymemory(self, source: str, lang: str, proxies) -> str:
         if str(self.settings.get("translate_mymemory") or "1") == "0":
-            raise TranslateError("MyMemory 已关闭")
+            raise TranslateError("MyMemory 已关闭", "config")
         params = {
             "q": source,
             "langpair": f"{self._source_lang(source, lang)}|{lang}",
@@ -403,17 +474,19 @@ class Translator:
         try:
             response = self._http().get(MYMEMORY_URL, params=params, timeout=25, proxies=proxies)
         except requests.RequestException as exc:
-            raise TranslateError(f"MyMemory 连接失败: {exc}") from exc
+            raise TranslateError(f"MyMemory 连接失败: {exc}", "rate_limit") from exc
         if response.status_code == 429:
-            raise TranslateError("MyMemory 被限流 HTTP 429")
+            raise TranslateError("MyMemory 被限流 HTTP 429", "rate_limit")
         if response.status_code >= 400:
-            raise TranslateError(f"MyMemory HTTP {response.status_code}")
+            raise TranslateError(f"MyMemory HTTP {response.status_code}", "rate_limit" if response.status_code == 429 else "other")
         try:
             data = response.json()
         except ValueError as exc:
             raise TranslateError("MyMemory 返回非 JSON") from exc
         if int(data.get("responseStatus") or 0) != 200:
-            raise TranslateError(f"MyMemory {data.get('responseDetails') or '返回异常'}")
+            details = str(data.get("responseDetails") or "返回异常")
+            kind = "rate_limit" if "429" in details or "LIMIT" in details.upper() else "other"
+            raise TranslateError(f"MyMemory {details}", kind)
         raw = str((data.get("responseData") or {}).get("translatedText") or "")
         return html.unescape(raw).strip()
 
@@ -544,7 +617,10 @@ class TitleTranslateManager:
             "translated": 0,
             "skipped": 0,
             "failed": 0,
+            "pending": 0,
+            "unchanged": 0,
             "failed_ids": [],
+            "retry_ids": [],
             "message": "",
             "last_error": "",
             "started_at": "",
@@ -586,6 +662,15 @@ class TitleTranslateManager:
                         skipped_zh += 1
                 rows = picked
             self.job = self._idle()
+            status_fn = getattr(self.translator, "source_status", None)
+            if rows and callable(status_fn) and not any(status_fn().values()):
+                summary_fn = getattr(self.translator, "source_summary", None)
+                reason = summary_fn() if callable(summary_fn) else "所有翻译源均不可用"
+                # 一个源都用不了：直接拒绝，不启动任务，也不把条目记成失败
+                return False, (
+                    f"没有可用的翻译源：{reason}；"
+                    f"未开始翻译，{len(rows)} 个标题仍待译"
+                )
             message = f"准备翻译 {len(rows)} 个标题"
             if skipped_zh:
                 message += f"（{skipped_zh} 个已是中文，自动跳过）"
@@ -609,11 +694,36 @@ class TitleTranslateManager:
         return True, feedback
 
     def _run(self, rows: list[dict]) -> None:
-        translated = failed = skipped = 0
+        translated = failed = skipped = unchanged = pending = 0
         last_error = ""
         failed_ids: list[int] = []
+        retry_ids: list[int] = []
         aborted = 0
-        rate_limit_streak = 0
+        streak = 0
+        last_kind = ""
+        # 开跑先看有没有可用源：全都不可用就别硬试，一上来就给准确说明，
+        # 而不是刷 3 条失败后把整批记成「待重试」。
+        status_fn = getattr(self.translator, "source_status", None)
+        summary_fn = getattr(self.translator, "source_summary", None)
+        if rows and callable(status_fn) and not any(status_fn().values()):
+            reason = summary_fn() if callable(summary_fn) else "所有翻译源均不可用"
+            pending = len(rows)
+            retry_ids = [int(row["id"]) for row in rows]
+            message = (
+                f"没有可用的翻译源：{reason}；本次未处理任何标题，"
+                f"{pending} 个留待稍后重试"
+            )
+            with self.lock:
+                self.job.update(
+                    state="done",
+                    pending=pending,
+                    retry_ids=retry_ids,
+                    last_error=reason,
+                    message=message,
+                    finished_at=now_str(),
+                )
+            logger.warning("翻译任务未启动：%s", message)
+            return
         try:
             for index, row in enumerate(rows, start=1):
                 drama_id = int(row["id"])
@@ -622,15 +732,21 @@ class TitleTranslateManager:
                 try:
                     value = self.translator.translate_drama(drama_id, force=True)
                 except Exception as exc:
-                    failed += 1
-                    failed_ids.append(drama_id)
+                    last_kind = str(getattr(exc, "kind", "") or "")
                     last_error = str(exc)
-                    logger.warning("翻译失败 id=%s：%s", drama_id, exc)
-                    # 端点被限流或网络不通时，后面几乎必然全失败：连续 3 次就提前停，
-                    # 把剩下的记进待重试，避免整批都刷成失败
-                    rate_limit_streak = rate_limit_streak + 1 if _is_rate_limit(last_error) else 0
+                    if last_kind == "no_change":
+                        # 接口把原文原样返回：没有可写入的译文，不算失败，也不该进重试队列
+                        unchanged += 1
+                        logger.info("翻译未改动 id=%s：接口返回原文（%s）", drama_id, last_error[:80])
+                    else:
+                        failed += 1
+                        failed_ids.append(drama_id)
+                        logger.warning("翻译失败 id=%s：%s", drama_id, exc)
+                    # 限流/封 IP/未配置这类会连累后续条目的原因才累计提前停计数
+                    streak = streak + 1 if last_kind in ("rate_limit", "config") else 0
                 else:
-                    rate_limit_streak = 0
+                    streak = 0
+                    last_kind = ""
                     # 返回空串 = 无需改动（已是简体中文，或接口判定混排标题不需要改写）
                     if value:
                         translated += 1
@@ -648,36 +764,52 @@ class TitleTranslateManager:
                         done=index,
                         translated=translated,
                         skipped=skipped,
+                        unchanged=unchanged,
                         failed=failed,
                         failed_ids=list(failed_ids),
+                        retry_ids=list(failed_ids),
                         last_error=last_error,
-                        message=f"翻译标题 {index}/{len(rows)}（成功 {translated} · 失败 {failed}）",
+                        message=(
+                            f"翻译标题 {index}/{len(rows)}（成功 {translated} · "
+                            f"失败 {failed} · 未改动 {unchanged}）"
+                        ),
                     )
-                if rate_limit_streak >= 3 and index < len(rows):
+                if streak >= 3 and index < len(rows):
                     rest = [int(item["id"]) for item in rows[index:]]
                     aborted = len(rest)
-                    failed += aborted
-                    failed_ids.extend(rest)
+                    pending = aborted
+                    retry_ids = list(failed_ids) + rest
                     logger.warning(
-                        "翻译接口连续 %d 次限流/不可用，提前停止：剩余 %d 个留待重试",
-                        rate_limit_streak, aborted,
+                        "翻译连续 %d 次限流/不可用（%s），提前停止：剩余 %d 个未处理",
+                        streak, last_error[:80], aborted,
                     )
                     with self.lock:
-                        self.job.update(failed=failed, failed_ids=list(failed_ids))
+                        self.job.update(
+                            pending=pending,
+                            retry_ids=list(retry_ids),
+                        )
                     break
                 if index < len(rows):
                     time.sleep(0.4)  # 轻限速，降低被 Google 判为异常流量的概率
             with self.lock:
                 message = f"完成：翻译 {translated} 个，跳过 {skipped} 个，失败 {failed} 个"
+                if unchanged:
+                    message += f"（{unchanged} 个接口只返回原文，未改动）"
                 if aborted:
+                    label = "没有可用翻译源" if last_kind == "config" else "翻译接口被限流/不可用"
                     message = (
-                        f"接口被限流，已提前停止：处理 {len(rows) - aborted}/{len(rows)}，"
-                        f"成功 {translated} 个，{failed} 个待重试"
+                        f"{label}，已提前停止：处理 {len(rows) - aborted}/{len(rows)}，"
+                        f"成功 {translated} · 失败 {failed} · 未改动 {unchanged}，"
+                        f"剩余 {pending} 个未处理（稍后可重试）"
                     )
+                elif failed == 0 and translated == 0 and unchanged:
+                    message += "；接口疑似没有真正翻译，请检查 OpenAI 兼容接口的模型或提示"
                 if failed and last_error:
                     message += f"（原因：{last_error[:160]}）"
                 self.job.update(
                     state="done",
+                    pending=pending,
+                    retry_ids=list(retry_ids) if retry_ids else list(failed_ids),
                     message=message,
                     finished_at=now_str(),
                 )

@@ -89,12 +89,65 @@ class FallbackTests(unittest.TestCase):
         original = self.translator._http
         self.translator._http = lambda: session
         try:
-            text, error = self.translator._request_fallback("English Title", "zh-CN", None)
+            text, error, kind = self.translator._request_fallback("English Title", "zh-CN", None)
         finally:
             self.translator._http = original
         self.assertEqual(text, "中文标题")
         self.assertEqual(error, "")
+        self.assertEqual(kind, "")
         self.assertEqual(len(session.calls), 1)
+
+    def test_fallback_same_text_is_no_change(self):
+        """LLM 把原文原样返回：算「未改动」，不是失败。"""
+        self.settings.update({
+            "translate_llm_base": "https://api.example.com/v1",
+            "translate_llm_key": "sk-test",
+            "translate_mymemory": "0",
+        })
+
+        class EchoSession(FakeSession):
+            def post(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                return FakeResponse({
+                    "choices": [{"message": {"content": kwargs["json"]["messages"][-1]["content"]}}]
+                })
+
+        session = EchoSession(None)
+        original = self.translator._http
+        self.translator._http = lambda: session
+        try:
+            text, error, kind = self.translator._request_fallback("Mixed 标题 Here", "zh-CN", None)
+        finally:
+            self.translator._http = original
+        self.assertEqual(text, "")
+        self.assertIn("译文与原文相同", error)
+        self.assertEqual(kind, "no_change")
+
+    def test_fallback_429_is_rate_limit(self):
+        self.settings.update({
+            "translate_libre_url": "http://192.168.1.9:5000",
+            "translate_mymemory": "0",
+        })
+        session = FakeSession(FakeResponse({}, status=429))
+        original = self.translator._http
+        self.translator._http = lambda: session
+        try:
+            _, _, kind = self.translator._request_fallback("English Title", "zh-CN", None)
+        finally:
+            self.translator._http = original
+        self.assertEqual(kind, "rate_limit")
+
+    def test_all_cooling_message_mentions_cooldown(self):
+        from app.translate import GOOGLE_CLIENTS5, GOOGLE_GTX_ENDPOINTS, TranslateError
+        import time as _time
+
+        self.settings.update({"translate_mymemory": "0"})
+        for url in [GOOGLE_CLIENTS5, *GOOGLE_GTX_ENDPOINTS]:
+            self.translator._cooldown[url] = _time.monotonic() + 600
+        with self.assertRaises(TranslateError) as ctx:
+            self.translator._request_text("English Title", "zh-CN", None)
+        self.assertIn("冷却中", str(ctx.exception))
+        self.assertEqual(ctx.exception.kind, "config")
 
 
 if __name__ == "__main__":

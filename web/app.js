@@ -471,7 +471,8 @@
     const dismiss = $('#translate-dismiss');
     const running = job && job.state === 'running';
     if (!running) {
-      const failedIds = ((job && job.failed_ids) || []).map(Number).filter(Boolean);
+      // retry_ids = 真正失败的 + 提前停止时没轮到的，重试一次都覆盖上
+      const failedIds = ((job && (job.retry_ids || job.failed_ids)) || []).map(Number).filter(Boolean);
       if (failedIds.length) {
         // 有失败项：保留横幅，提示原因并允许只重试这些
         banner.classList.remove('hidden');
@@ -480,7 +481,7 @@
         $('#translate-fill').style.width = '100%';
         if (retry) {
           retry.classList.remove('hidden');
-          retry.textContent = `重试失败 ${failedIds.length} 个`;
+          retry.textContent = `重试待译 ${failedIds.length} 个`;
           retry.disabled = false;
           retry.onclick = async () => {
             retry.disabled = true;
