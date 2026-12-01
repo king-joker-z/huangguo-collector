@@ -1179,6 +1179,7 @@ def list_schedules(group: str = ""):
         items=db.list_schedules(group=group),
         active_schedule_id=scheduler.active_schedule_id,
         scan=scan.status(),
+        marks=db.scan_marks(),
         group=group,
     )
 
@@ -1218,6 +1219,18 @@ def update_schedule(schedule_id: int, payload: dict = Body(...)):
 def delete_schedule(schedule_id: int):
     db.delete_schedule(schedule_id)
     return ok(message="定时任务已删除")
+
+
+@router.post("/scan-marks/full")
+def mark_full_scan(payload: dict = Body(default={})):
+    """把指定模块标记成「已经全量翻完」，下一次定时任务就只扫最新页。"""
+    modules = payload.get("modules") or list(MODULES.keys())
+    marked = []
+    for module in modules:
+        if module in MODULES:
+            db.mark_scan(str(module), 0, "manual", full=True)
+            marked.append(module)
+    return ok(marked=marked, marks=db.scan_marks())
 
 
 @router.post("/schedules/{schedule_id}/run")

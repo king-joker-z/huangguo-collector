@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "1.11.18"
+VERSION = "1.11.19"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -132,6 +132,7 @@ DEFAULT_SETTINGS = {
     "quality": "hevc",            # hevc | h264 | 720p
     "concurrency": "2",           # 同时下载集数
     "scan_workers": "6",          # 扫描详情并发
+    "incremental_pages": "1",     # 定时任务增量扫描的页数（已全量过的模块）
     "request_delay": "0.15",      # 每次请求间隔(秒)
     "proxy": "",                  # http://127.0.0.1:7890 可选
     "cookie": "",                 # 可选，浏览器 Cookie

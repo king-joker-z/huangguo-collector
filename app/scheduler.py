@@ -145,7 +145,10 @@ class Scheduler:
             if due is None or due > now:
                 continue
             modules = schedule.get("modules") or ["original", "duanju", "manju", "yeguo"]
-            started, message = self.scan.start(modules, details=bool(schedule.get("details", 1)), refresh=False)
+            started, message = self.scan.start(
+                modules, details=bool(schedule.get("details", 1)), refresh=False,
+                incremental=True,
+            )
             if not started:
                 return
             target = next_run_at(schedule["time"], schedule.get("weekdays") or [], datetime.now() + timedelta(minutes=1))
@@ -154,7 +157,7 @@ class Scheduler:
                 last_run_at=now_str(),
                 next_run_at=format_datetime(target),
                 last_status="running",
-                last_message="定时任务已启动全量扫库",
+                last_message="定时任务已启动（已全量过的模块只扫最新页）",
             )
             with self.lock:
                 self.active_schedule_id = int(schedule["id"])
@@ -166,7 +169,10 @@ class Scheduler:
         if not schedule:
             return False, "定时任务不存在"
         modules = schedule.get("modules") or ["original", "duanju", "manju", "yeguo"]
-        started, message = self.scan.start(modules, details=bool(schedule.get("details", 1)), refresh=False)
+        started, message = self.scan.start(
+            modules, details=bool(schedule.get("details", 1)), refresh=False,
+            incremental=True,
+        )
         if not started:
             return False, message
         target = next_run_at(schedule["time"], schedule.get("weekdays") or [], datetime.now() + timedelta(minutes=1))

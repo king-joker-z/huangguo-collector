@@ -65,6 +65,7 @@ class ScanManager:
             "finished_at": "",
             "errors": [],
             "run_id": 0,
+            "mode": "",
         }
 
     def status(self) -> dict:
@@ -74,7 +75,8 @@ class ScanManager:
             return data
 
     def start(self, modules: list[str], details: bool = True, max_pages: int | None = None,
-              refresh: bool = False, resumed_from: int = 0, tab: str = "") -> tuple[bool, str]:
+              refresh: bool = False, resumed_from: int = 0, tab: str = "",
+              incremental: bool = False) -> tuple[bool, str]:
         modules = [m for m in modules if m in MODULES]
         if not modules:
             return False, "没有有效的模块"
@@ -82,7 +84,8 @@ class ScanManager:
             if self.job.get("state") == "running":
                 return False, "已有扫描任务在进行中"
             self.cancel_event.clear()
-            run_id = self.db.create_scan_run(modules, details, max_pages, refresh, resumed_from)
+            run_id = self.db.create_scan_run(modules, details, max_pages, refresh, resumed_from,
+                                             tab, incremental=incremental)
             self.job = self._idle()
             self.job.update(
                 {
@@ -93,10 +96,13 @@ class ScanManager:
                     "message": "继续上次扫描（已完成详情会跳过）" if resumed_from else "准备开始",
                     "started_at": now_str(),
                     "run_id": run_id,
+                    "mode": "incremental" if incremental else "full",
                 }
             )
             self.thread = threading.Thread(
-                target=self._run, args=(modules, details, max_pages, refresh, tab), name="scan", daemon=True
+                target=self._run,
+                args=(modules, details, max_pages, refresh, tab, incremental),
+                name="scan", daemon=True,
             )
             self.thread.start()
         return True, "扫描已开始"
@@ -114,6 +120,7 @@ class ScanManager:
             refresh=False,
             resumed_from=int(run_id),
             tab=str(options.get("tab") or ""),
+            incremental=bool(options.get("incremental")),
         )
 
     def cancel(self) -> None:
@@ -143,7 +150,7 @@ class ScanManager:
             self.db.finish_scan_run(run_id, state, found, new_count, updated, message)
 
     def _run(self, modules: list[str], details: bool, max_pages: int | None,
-             refresh: bool, scan_tab: str = "") -> None:
+             refresh: bool, scan_tab: str = "", incremental: bool = False) -> None:
         seen_detail_ids: set[int] = set()
         token = None
         try:
@@ -157,6 +164,18 @@ class ScanManager:
                 if scraper is None:
                     self._error(f"{label} 未配置采集器")
                     continue
+                # 增量扫描：这个模块之前被完整翻过一遍，就只看最新一页；
+                # 没翻全过的模块仍然全量扫一次，扫完记下来供下次增量。
+                incr = bool(incremental) and self.db.has_full_scan(module)
+                pages_limit = int(max_pages or 0)
+                if incr:
+                    try:
+                        pages_limit = max(1, min(10, int(
+                            self.settings.get("incremental_pages") or 1
+                        )))
+                    except (TypeError, ValueError):
+                        pages_limit = 1
+                mode = "incremental" if incr else "full"
                 tabs = TAB_VARIANTS.get(module, [("latest", "最近更新")])
                 # 适配器可以动态提供列表（欧美影视 = 演员订阅）
                 list_tabs = getattr(scraper, "list_tabs", None)
@@ -173,8 +192,8 @@ class ScanManager:
                 try:
                     for tab, tab_label in tabs:
                         pages = scraper.page_count(module, tab)
-                        if max_pages:
-                            pages = min(pages, max_pages)
+                        if pages_limit:
+                            pages = min(pages, pages_limit)
                         tab_pages.append((tab, tab_label, pages))
                 except ScrapeError as exc:
                     self._error(f"{label} 分页失败: {exc}")
@@ -185,7 +204,10 @@ class ScanManager:
                     done_pages=0,
                     detail_total=0,
                     detail_done=0,
-                    message=f"采集「{label}」共 {total_pages} 页（{len(tab_pages)} 个列表）",
+                    message=(
+                        f"采集「{label}」共 {total_pages} 页（{len(tab_pages)} 个列表）"
+                        + ("· 增量只扫最新页" if incr else "")
+                    ),
                 )
 
                 detail_ids: list[int] = []
@@ -222,8 +244,8 @@ class ScanManager:
                         )
                         if fresh and live_pages and int(live_pages) > pages:
                             target = int(live_pages)
-                            if max_pages:
-                                target = min(target, int(max_pages))
+                            if pages_limit:
+                                target = min(target, pages_limit)
                             extra = target - pages
                             if extra > 0:
                                 pages = target
@@ -257,6 +279,13 @@ class ScanManager:
                         self._mark_tab_scanned(scraper, module, tab, tab_new)
                     if self.cancel_event.is_set():
                         break
+
+                if not self.cancel_event.is_set():
+                    scanned = sum(p for _, _, p in tab_pages)
+                    self.db.mark_scan(
+                        module, scanned, mode,
+                        full=(not pages_limit and not scan_tab),
+                    )
 
                 if details and detail_ids:
                     detail_ids = list(dict.fromkeys(detail_ids))

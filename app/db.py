@@ -185,6 +185,14 @@ CREATE TABLE IF NOT EXISTS schedules (
     last_message TEXT DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS scan_marks (
+    module TEXT PRIMARY KEY,
+    full_at TEXT,
+    last_at TEXT,
+    last_pages INTEGER DEFAULT 0,
+    last_mode TEXT DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT
@@ -1883,14 +1891,55 @@ class Database:
             self._stats_cache[cache_key] = (now_mono, copy.deepcopy(result))
         return result
 
+    # ------------------------------------------------------------- scan 覆盖记录
+    def scan_mark(self, module: str) -> dict:
+        row = self.query_one("SELECT * FROM scan_marks WHERE module=?", (module,))
+        if not row:
+            return {"module": module, "full_at": "", "last_at": "", "last_pages": 0,
+                    "last_mode": ""}
+        return dict(row)
+
+    def scan_marks(self) -> list[dict]:
+        return [dict(r) for r in self.query("SELECT * FROM scan_marks ORDER BY module")]
+
+    def mark_scan(self, module: str, pages: int, mode: str, full: bool) -> None:
+        """记录一次模块扫描；``full=True`` 表示这次把整个模块翻完了。"""
+        ts = now_str()
+        if full:
+            self.execute(
+                """INSERT INTO scan_marks(module,full_at,last_at,last_pages,last_mode)
+                   VALUES(?,?,?,?,?)
+                   ON CONFLICT(module) DO UPDATE SET
+                     full_at=COALESCE(NULLIF(excluded.full_at,''), scan_marks.full_at),
+                     last_at=excluded.last_at, last_pages=excluded.last_pages,
+                     last_mode=excluded.last_mode""",
+                (module, ts, ts, int(pages), mode),
+            )
+        else:
+            self.execute(
+                """INSERT INTO scan_marks(module,full_at,last_at,last_pages,last_mode)
+                   VALUES(?,?,?,?,?)
+                   ON CONFLICT(module) DO UPDATE SET
+                     last_at=excluded.last_at, last_pages=excluded.last_pages,
+                     last_mode=excluded.last_mode""",
+                (module, "", ts, int(pages), mode),
+            )
+
+    def has_full_scan(self, module: str) -> bool:
+        row = self.scan_mark(module)
+        return bool(str(row.get("full_at") or "").strip())
+
     def create_scan_run(self, modules: list[str], details: bool, max_pages: int | None,
-                        refresh: bool, resumed_from: int = 0, tab: str = "") -> int:
+                        refresh: bool, resumed_from: int = 0, tab: str = "",
+                        incremental: bool = False) -> int:
         options = {
             "modules": modules,
             "details": bool(details),
             "max_pages": max_pages,
             "refresh": bool(refresh),
         }
+        if incremental:
+            options["incremental"] = True
         if tab:
             options["tab"] = str(tab)
         cur = self.execute(

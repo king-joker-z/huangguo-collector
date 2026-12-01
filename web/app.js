@@ -1490,17 +1490,28 @@
       if (token !== renderToken) return;
       state.schedules = res.items || [];
       const runningId = res.active_schedule_id;
+      const marks = res.marks || [];
+      const markLabel = (key) => {
+        const m = marks.find((x) => x.module === key);
+        if (!m || !m.full_at) return '<span style="color:var(--dim)">未全量</span>';
+        return `已全量 <span style="color:var(--dim)">${h(shortTime(m.full_at) || '')}</span>`;
+      };
       $('#view').innerHTML = `
-        <div class="page-head"><h1>定时任务</h1><p>到点自动执行全量扫库；订阅的剧会在扫库后自动下载新集</p>
+        <div class="page-head"><h1>定时任务</h1><p>增量模式：已经完整翻完过一遍的模块只扫最新 1 页，没全量过的模块先全量扫一次并记录；手动「开始采集」且不限页数即视为全量</p>
           <div class="right"><button class="btn pri" data-action="sched-new">＋ 新建定时任务</button></div></div>
         <div class="summary-row">
           <span>任务 <b>${state.schedules.length}</b> 个</span>
           <span class="ok">启用 <b>${state.schedules.filter((s) => s.enabled).length}</b></span>
           <span>${runningId ? `正在由任务 #${runningId} 执行` : '调度器运行中'}</span>
         </div>
+        ${marks.length ? `<div class="summary-row" style="margin:8px 0 4px">全量覆盖：${marks.map((m) => `<span>${h(moduleLabel(m.module))} ${markLabel(m.module)}</span>`).join('')}</div>` : ''}
+        <div class="summary-row" style="margin:0 0 4px">
+          <button class="btn sm" data-action="mark-full">把现有库标记为已全量</button>
+          <span style="color:var(--dim)">老库早先手动扫过但没记录时点这个，避免定时任务再全量跑一遍</span>
+        </div>
         ${state.schedules.length ? `<div class="sched-grid">${state.schedules.map((s) => scheduleCard(s, runningId)).join('')}</div>`
           : emptyHTML('还没有定时任务', '例如每天 03:00 自动扫全库，扫完后自动补下订阅剧的新集。', '新建定时任务', 'sched-new')}
-        <div class="scan-note" style="margin-top:14px">时区跟随服务器本地时间（当前为 Asia/Shanghai）。程序离线期间错过的任务不会补跑，恢复后会排到下一个时间点。</div>`;
+        <div class="scan-note" style="margin-top:14px">增量规则：某模块第一次被定时任务扫到、且从没全量过，会完整扫一遍并记录；之后每次只扫最新 1 页抓更新。手动「开始采集」且不限页数也算全量。时区跟随服务器本地时间（当前为 Asia/Shanghai），离线期间错过的任务不补跑。</div>`;
     } catch (err) {
       if (token === renderToken) $('#view').innerHTML = emptyHTML('定时任务加载失败', err.message, '重试', 'reload');
     }
@@ -1829,6 +1840,8 @@
           <div class="field"><label>下载并发</label><input type="number" min="1" max="6" data-setting="concurrency" value="${h(s.concurrency || '2')}">
             <div class="help">同时下载的分集数，建议 2–3。</div></div>
           <div class="field"><label>详情扫描并发</label><input type="number" min="1" max="12" data-setting="scan_workers" value="${h(s.scan_workers || '6')}"></div>
+          <div class="field"><label>定时任务增量页数</label><input type="number" min="1" max="10" data-setting="incremental_pages" value="${h(s.incremental_pages || '1')}">
+            <div class="help">已经全量扫过的模块，定时任务每次只扫最新这么多页；没全量过的仍会全量扫一次。</div></div>
           <div class="field"><label>请求间隔（秒）</label><input type="number" min="0" max="5" step="0.05" data-setting="request_delay" value="${h(s.request_delay || '0.15')}"></div>
           <div class="field"><label>HTTP 代理（可选）</label><input type="text" data-setting="proxy" value="${h(s.proxy || '')}" placeholder="http://127.0.0.1:7890"></div>
           <div class="field"><label>站点 Cookie（可选）</label><textarea data-setting="cookie" placeholder="登录后复制 Cookie，公开内容一般无需填写">${h(s.cookie || '')}</textarea></div>
@@ -3164,6 +3177,15 @@
           } });
           renderSchedulesView();
           toast(schedule.enabled ? '已暂停' : '已启用', 'ok');
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'mark-full': {
+        if (!confirm('把当前所有模块标记为「已全量」？之后定时任务只扫最新 1 页。')) break;
+        try {
+          const res = await api('/scan-marks/full', { method: 'POST', body: {} });
+          toast(`已标记 ${res.marked.length} 个模块`, 'ok');
+          renderSchedulesView();
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
