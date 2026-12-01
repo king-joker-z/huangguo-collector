@@ -55,18 +55,14 @@ def ensure_avatars(scraper, detail: dict) -> list[dict]:
         name = str(actor.get("name") or "").strip()
         if not name:
             continue
-        entry = {"name": name, "role": str(actor.get("role") or "").strip(), "thumb": ""}
+        entry = {"name": name, "role": str(actor.get("role") or "").strip()}
         thumb = str(actor.get("thumb") or "").strip()
-        url = str(actor.get("thumb_url") or "").strip()
         if thumb and Path(thumb).is_file():
             entry["thumb"] = thumb
-        elif url:
-            downloaded = download_avatar(scraper, name, url)
-            if downloaded:
-                entry["thumb"] = downloaded
-        # 原始地址始终保留：本地没下成功时，「补图 / 同步 Emby」还能再试一次
-        if url:
-            entry["thumb_url"] = url
+        else:
+            url = str(actor.get("thumb_url") or "").strip()
+            if url:
+                entry["thumb"] = download_avatar(scraper, name, url)
         actors.append(entry)
     detail["actors"] = actors
     return actors

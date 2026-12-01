@@ -1866,20 +1866,6 @@
             <button class="btn sm" data-action="translate-all">翻译全部标题</button>
           </div>
           <div class="panel">
-            <h2>Emby 演员头像</h2>
-            <div class="field"><label>Emby 地址</label>
-              <input type="text" data-setting="emby_url" value="${h(s.emby_url || '')}" placeholder="http://192.168.88.10:8096">
-            </div>
-            <div class="field"><label>API Key</label>
-              <input type="password" data-setting="emby_key" value="${h(s.emby_key || '')}" placeholder="Emby 后台 → API 密钥 → 新建">
-            </div>
-            <div class="help">Emby 不读取 NFO 里的演员图片路径（&lt;actor&gt;&lt;thumb&gt;），也不支持媒体目录下的 .actors 文件夹，演员照片只认服务器端 people 元数据。填好地址和 Key 后，到「媒体维护」点「同步演员头像到 Emby」，会用 API 把本地头像上传到对应人物条目（同一个人全局生效）。</div>
-            <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
-              <button class="btn sm" data-action="emby-test">测试 Emby 连接</button>
-              <span class="help" id="emby-test-result" style="margin:0"></span>
-            </div>
-          </div>
-          <div class="panel">
             <h2>运行状态</h2>
             <div class="health-list">
               <div class="health-item"><span>ffmpeg</span><b style="color:${health.ffmpeg ? 'var(--ok)' : 'var(--accent)'}">${health.ffmpeg ? '已就绪' : '未找到'}</b></div>
@@ -1903,14 +1889,12 @@
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button class="btn sm" data-action="local-sync">同步本地译名（只处理未同步的）</button>
               <button class="btn sm" data-action="image-repair">扫描补全缺失图片（重新采集）</button>
-              <button class="btn sm" data-action="emby-sync">同步演员头像到 Emby</button>
               <button class="btn sm" data-action="nfo-rebuild">重建 NFO/海报 + 同步改名（全部）</button>
               <button class="btn sm" data-action="art-refresh">刷新 fanart/thumb（同 poster）</button>
               <button class="btn sm" data-action="all-covers">补全全部已下载集封面</button>
             </div>
             <div class="hint" id="local-sync-status"></div>
             <div class="hint" id="image-repair-status"></div>
-            <div class="hint" id="emby-sync-status"></div>
             <div class="hint" id="nfo-rebuild-status"></div>
             <div class="hint" id="art-refresh-status"></div>
           </div>
@@ -3345,57 +3329,6 @@
           if (phResult) { phResult.textContent = message; phResult.className = 'site-check err'; }
           toast(message, 'err');
         } finally {
-          el.disabled = false;
-        }
-        break;
-      }
-      case 'emby-test': {
-        el.disabled = true;
-        const out = $('#emby-test-result');
-        if (out) out.textContent = '连接中…';
-        try {
-          // 先保存当前输入，避免没点「保存设置」时测的是旧配置
-          const payload = {};
-          $$('[data-setting]').forEach((input) => { payload[input.dataset.setting] = input.value; });
-          await api(gurl('/settings'), { method: 'PUT', body: payload });
-          const res = await api(gurl('/emby/test'));
-          if (out) out.textContent = res.available ? (res.message || '连接成功') : `连接失败：${res.error || '未知原因'}`;
-          toast(res.available ? 'Emby 连接正常' : 'Emby 连接失败', res.available ? 'ok' : 'err');
-        } catch (err) {
-          if (out) out.textContent = `失败：${err.message}`;
-          toast(err.message, 'err');
-        } finally { el.disabled = false; }
-        break;
-      }
-      case 'emby-sync': {
-        el.disabled = true;
-        const status = $('#emby-sync-status');
-        if (status) status.textContent = '正在检查需要同步的演员头像…';
-        try {
-          const pending = await api(gurl('/emby/avatars/pending'));
-          if (status) {
-            status.textContent = pending.count
-              ? `${pending.count} 部影片、${pending.actors} 个头像待同步…`
-              : '本地还没有演员头像，先补采详情再同步…';
-          }
-          const res = await api(gurl('/emby/avatars/sync'), { method: 'POST', body: { group: state.group } });
-          toast(res.message || '开始同步', 'ok');
-          const poll = setInterval(async () => {
-            try {
-              const st = (await api(gurl('/emby/avatars'))).emby;
-              if (status) status.textContent = st.message || '';
-              if (st.state !== 'running') {
-                clearInterval(poll);
-                el.disabled = false;
-                const errs = (st.errors || []).slice(0, 3).join('；');
-                toast(st.message || '同步完成', st.state === 'error' ? 'err' : 'ok');
-                if (errs && status) status.textContent = `${st.message || ''}（${errs}）`;
-              }
-            } catch (_) { clearInterval(poll); el.disabled = false; }
-          }, 1500);
-        } catch (err) {
-          if (status) status.textContent = err.message;
-          toast(err.message, 'err');
           el.disabled = false;
         }
         break;

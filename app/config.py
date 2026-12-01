@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "1.11.18"
+VERSION = "1.11.17"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -153,9 +153,6 @@ DEFAULT_SETTINGS = {
     "ph_base": "",                # 欧美影视站点根地址，如 https://www.pornhub.com
     "ph_max_pages": "0",          # 每个博主单次采集的翻页上限，0 = 全部
     "ph_min_duration": "1",       # 欧美影视自动下载最短时长（分钟），0 = 不过滤
-    # Emby 演员头像：Emby 不读 NFO 的 actor thumb，只能走 API 推到服务器
-    "emby_url": "",               # 如 http://192.168.88.10:8096
-    "emby_key": "",               # Emby 后台 → API Keys
 }
 
 
