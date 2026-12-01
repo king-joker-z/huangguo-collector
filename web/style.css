@@ -710,6 +710,7 @@ body.modal-open { overflow: hidden; }
 
 .detail-actors { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0 2px; }
 .actor-chip { display: flex; align-items: center; gap: 8px; padding: 5px 12px 5px 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 999px; }
+.actor-chip { cursor: pointer; }
 .actor-chip img { width: 34px; height: 34px; border-radius: 50%; object-fit: cover; background: #0f1218; }
 .actor-fallback { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; background: #1b2029; color: #8d94a6; }
 .actor-text { display: flex; flex-direction: column; line-height: 1.25; }

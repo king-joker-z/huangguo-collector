@@ -235,11 +235,18 @@ def list_dramas(
     source: str = "",
     include_duplicates: bool = False,
     group: str = "",
+    creator: str = "",
 ):
     return ok(**db.list_dramas(
         module, q, status, tag, sort, page, per_page, score_min, year, site_tag,
-        source, include_duplicates, group,
+        source, include_duplicates, group, creator,
     ))
+
+
+@router.get("/actor-options")
+def actor_options(group: str = ""):
+    """演员筛选下拉：博主订阅 + 详情页演员名。"""
+    return ok(items=db.actor_options(group))
 
 
 @router.get("/drama-ids")
@@ -255,10 +262,11 @@ def list_drama_ids(
     source: str = "",
     include_duplicates: bool = False,
     group: str = "",
+    creator: str = "",
 ):
     ids = db.list_drama_ids(
         module, q, status, tag, sort, score_min, year, site_tag, source,
-        include_duplicates, group,
+        include_duplicates, group, creator,
     )
     return ok(ids=ids, total=len(ids))
 

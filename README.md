@@ -40,6 +40,21 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 1.11.15 fMP4 分片合并修复 + 按演员筛选
+
+- 下载报 `trun track id unknown, no tfhd was found` / `error reading header`：
+  站点新流是 fMP4（CMAF）分片，每个分片只有 moof/mdat，必须先有
+  `#EXT-X-MAP` 指向的 init 段才能解码。分段下载现在会
+  - 解析并下载 init 段，本地播放列表带上 `#EXT-X-MAP`、版本号改 7；
+  - 分片按真实类型命名（fMP4 用 `.m4s`，老 TS 流仍 `.ts`）；
+  - token 刷新时 init 段地址变了会重新下载；
+  - CDN 返回 200 的错误 HTML 页不再当成功（以前会写出坏分片）；
+  - 加密 HLS（AES-128）直接给出可读报错，不再由 ffmpeg 吐乱码。
+- 「按演员筛选」：媒体库工具栏新增演员下拉（博主订阅优先，再补详情页演员名），
+  `GET /api/dramas`、`/api/drama-ids` 新增 `creator` 参数（`creator:<key>` /
+  `actor:<name>`），详情页演员标签点一下即筛该演员，搜索框也能搜演员名。
+- 124 个单测通过（含用真实 ffmpeg 造 fMP4 分片验证合并）。
+
 ## 1.11.14 下载前检查数据 + 一键补全缺失图片
 
 - 下载任务开始前先检查该影片数据是否齐全：本地没有封面（`cover_path` 或

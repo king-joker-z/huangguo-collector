@@ -1107,6 +1107,58 @@ class Database:
         return items
 
     # ------------------------------------------------------------- creator subs
+    def actor_options(self, group: str = "") -> list[dict]:
+        """「按演员筛选」下拉数据：博主订阅在前，再补详情页抓到的演员名。"""
+        items: list[dict] = []
+        seen: set[str] = set()
+        for sub in self.query(
+            "SELECT source,creator_key,name FROM creator_subs ORDER BY id"
+        ):
+            key = str(sub["creator_key"] or "").strip()
+            if not key:
+                continue
+            label = str(sub["name"] or key).strip() or key
+            if label.lower() in seen:
+                continue
+            row = self.query_one(
+                "SELECT COUNT(*) AS n FROM dramas WHERE source=? AND creator_key=? "
+                "AND is_duplicate=0",
+                (str(sub["source"] or "ph"), key),
+            )
+            seen.add(label.lower())
+            items.append({
+                "value": f"creator:{key}", "label": label, "kind": "creator",
+                "count": int(row["n"]) if row else 0,
+            })
+
+        sql = (
+            "SELECT json_extract(je.value,'$.name') AS name, COUNT(DISTINCT d.id) AS n "
+            "FROM dramas d, json_each(d.actors_json) je "
+            "WHERE d.is_duplicate=0 "
+            "AND json_extract(je.value,'$.name') IS NOT NULL "
+            "AND trim(json_extract(je.value,'$.name'))<>''"
+        )
+        params: list[Any] = []
+        group_modules = modules_in_group(group) if group else []
+        if group_modules:
+            placeholders = ",".join("?" for _ in group_modules)
+            sql += (
+                " AND EXISTS (SELECT 1 FROM json_each(d.modules_json) jm "
+                f"WHERE jm.value IN ({placeholders}))"
+            )
+            params.extend(group_modules)
+        sql += " GROUP BY name ORDER BY n DESC, name COLLATE NOCASE ASC LIMIT 300"
+        for row in self.query(sql, params):
+            name = str(row["name"] or "").strip()
+            if not name or name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            items.append({
+                "value": f"actor:{name}", "label": name, "kind": "actor",
+                "count": int(row["n"] or 0),
+            })
+        return items
+
     def list_creator_subs(self, source: str = "ph", enabled_only: bool = False) -> list[dict]:
         sql = "SELECT * FROM creator_subs"
         params: list[Any] = []
@@ -1379,6 +1431,7 @@ class Database:
         source: str = "",
         include_duplicates: bool = False,
         group: str = "",
+        creator: str = "",
     ) -> dict:
         where: list[str] = []
         params: list[Any] = []
@@ -1406,13 +1459,32 @@ class Database:
         if module in MODULES:
             where.append("EXISTS (SELECT 1 FROM json_each(x.modules_json) jm WHERE jm.value=?)")
             params.append(module)
+        if creator:
+            # creator:KEY 按博主订阅精确匹配；actor:NAME 按详情页演员名匹配；
+            # 裸字符串两种都试一次。
+            value = str(creator).strip()
+            actor_exists = (
+                "EXISTS (SELECT 1 FROM json_each(x.actors_json) je "
+                "WHERE json_extract(je.value,'$.name')=?)"
+            )
+            if value.startswith("creator:"):
+                where.append("x.creator_key=?")
+                params.append(value[len("creator:"):])
+            elif value.startswith("actor:"):
+                where.append(actor_exists)
+                params.append(value[len("actor:"):])
+            else:
+                where.append(f"(x.creator_key=? OR {actor_exists})")
+                params.extend([value, value])
         if q:
             where.append(
                 "(x.title LIKE ? OR x.tags_json LIKE ? OR EXISTS ("
                 "SELECT 1 FROM drama_tags dt JOIN tags t ON t.id=dt.tag_id "
-                "WHERE dt.drama_id=x.id AND t.name LIKE ?))"
+                "WHERE dt.drama_id=x.id AND t.name LIKE ?) OR EXISTS ("
+                "SELECT 1 FROM json_each(x.actors_json) je "
+                "WHERE json_extract(je.value,'$.name') LIKE ?))"
             )
-            params.extend([f"%{q}%", f"%{q}%", f"%{q}%"])
+            params.extend([f"%{q}%", f"%{q}%", f"%{q}%", f"%{q}%"])
         if status == "done":
             where.append("x.total_ep>0 AND x.done_ep>=x.total_ep")
         elif status == "partial":
@@ -1496,6 +1568,7 @@ class Database:
         source: str = "",
         include_duplicates: bool = False,
         group: str = "",
+        creator: str = "",
     ) -> list[int]:
         """返回当前筛选条件下的全部剧集 ID，供“全选筛选结果”使用。"""
         ids: list[int] = []
@@ -1506,6 +1579,7 @@ class Database:
                 page=page, per_page=200, score_min=score_min, year=year,
                 site_tag=site_tag, source=source,
                 include_duplicates=include_duplicates, group=group,
+                creator=creator,
             )
             ids.extend(int(item["id"]) for item in data.get("items", []))
             if page >= int(data.get("pages") or 1):

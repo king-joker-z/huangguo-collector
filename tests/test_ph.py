@@ -522,7 +522,8 @@ class SegmentDownloadTests(PhBase):
             target.write_bytes(b"c" * 50)
             return True
 
-        with mock.patch.object(PhScraper, "_load_segments", return_value=segs), \
+        with mock.patch.object(PhScraper, "_load_segments", return_value={
+                "segments": segs, "map": "", "encrypted": False}), \
              mock.patch.object(PhScraper, "_fetch_segment", side_effect=fake_fetch):
             info = self.scraper.download_stream(payload, "ph_abc", 1, "hevc", workdir)
         # 只下载缺失的两片，已有分片零流量
@@ -551,7 +552,8 @@ class SegmentDownloadTests(PhBase):
             calls["playback"] += 1
             return payload
 
-        with mock.patch.object(PhScraper, "_load_segments", return_value=segs), \
+        with mock.patch.object(PhScraper, "_load_segments", return_value={
+                "segments": segs, "map": "", "encrypted": False}), \
              mock.patch.object(PhScraper, "_fetch_segment", side_effect=fake_fetch), \
              mock.patch.object(PhScraper, "get_playback", side_effect=fake_playback):
             info = self.scraper.download_stream(payload, "ph_abc", 1, "hevc", workdir)

@@ -43,6 +43,8 @@
     siteTag: '',
     scoreMin: 0,
     year: 0,
+    actor: '',
+    actorOptions: [],
     sort: 'updated',
     page: 1,
     per_page: 36,
@@ -622,9 +624,14 @@
       per_page: String(state.per_page),
       score_min: String(state.scoreMin || 0),
       year: String(state.year || 0),
+      creator: state.actor,
     });
     try {
-      const data = await api(gurl('/dramas?' + params.toString()));
+      const [data, actors] = await Promise.all([
+        api(gurl('/dramas?' + params.toString())),
+        api(gurl(`/actor-options?group=${encodeURIComponent(state.group || '')}`)).catch(() => ({ items: [] })),
+      ]);
+      state.actorOptions = actors.items || [];
       if (token !== renderToken) return;
       state.items = data.items || [];
       state.total = data.total || 0;
@@ -689,6 +696,20 @@
     return state.items.length > 0 && state.items.every((item) => state.selected.has(item.id));
   }
 
+  function actorSelectHTML() {
+    const options = state.actorOptions || [];
+    if (!options.length && !state.actor) return '';
+    const current = state.actor;
+    const label = current
+      ? (options.find((o) => o.value === current) || {}).label || current.split(':').slice(1).join(':')
+      : '全部演员';
+    return `<select class="select" id="actor-filter" title="按演员筛选">
+      <option value="" ${current ? '' : 'selected'}>全部演员</option>
+      ${options.map((o) => `<option value="${h(o.value)}" ${current === o.value ? 'selected' : ''}>${h(o.label)}${Number(o.count) ? ` (${o.count})` : ''}</option>`).join('')}
+      ${current && !options.some((o) => o.value === current) ? `<option value="${h(current)}" selected>${h(label)}</option>` : ''}
+    </select>`;
+  }
+
   function toolbarHTML() {
     const s = state.stats || {};
     const done = s.episodes_done || 0;
@@ -704,6 +725,7 @@
       <select class="select" id="sort-filter">
         ${sorts.map(([key, label]) => `<option value="${key}" ${state.sort === key ? 'selected' : ''}>${label}</option>`).join('')}
       </select>
+      ${actorSelectHTML()}
       <button class="toggle ${state.status === 'none' ? 'on' : ''}" data-action="toggle-unwatched"><span class="sw"></span>只看未下载</button>
       <button class="toggle ${pageAllSelected() ? 'on' : ''}" data-action="select-page"><span class="sw"></span>全选当前</button>
       <button class="btn sm ${state.filteredIds.length && state.filteredIds.every((id) => state.selected.has(id)) ? 'on' : ''}" data-action="select-filtered">${state.filteredIds.length && state.filteredIds.every((id) => state.selected.has(id)) ? '已全选筛选结果' : '全选筛选结果'}</button>
@@ -719,6 +741,11 @@
     if (state.siteTag) chips.push(['siteTag', `题材：${state.siteTag}`]);
     if (state.scoreMin) chips.push(['score', `评分 ≥ ${state.scoreMin.toFixed(1)}`]);
     if (state.year) chips.push(['year', `年份：${state.year}`]);
+    if (state.actor) {
+      const opt = (state.actorOptions || []).find((o) => o.value === state.actor);
+      const name = (opt && opt.label) || state.actor.split(':').slice(1).join(':');
+      chips.push(['actor', `演员：${name}`]);
+    }
     if (state.q) chips.push(['q', `搜索：${state.q}`]);
     if (!chips.length) return '';
     return `<div class="activefilters">
@@ -955,7 +982,7 @@
           ${(d.actors || []).length ? `<div class="detail-actors">${(d.actors || []).map((a) => {
             const file = String(a.thumb || '').replace(/\\/g, '/').split('/').pop();
             const avatar = file ? `/avatars/${encodeURIComponent(file)}` : '';
-            return `<div class="actor-chip">
+            return `<div class="actor-chip" data-action="filter-actor" data-actor="${h(a.name)}" title="筛选这位演员的影片">
               ${avatar ? `<img src="${h(avatar)}" alt="" loading="lazy" onerror="this.style.display='none'">` : '<span class="actor-fallback">☺</span>'}
               <div class="actor-text"><b>${h(a.name)}</b>${a.role ? `<small>${h(a.role)}</small>` : ''}</div>
             </div>`;
@@ -2420,12 +2447,13 @@
     if (kind === 'siteTag') state.siteTag = '';
     if (kind === 'score') state.scoreMin = 0;
     if (kind === 'year') state.year = 0;
+    if (kind === 'actor') state.actor = '';
     if (kind === 'q') { state.q = ''; $('#search-input').value = ''; $('#search-wrap').classList.remove('has'); }
     applyFilters();
   }
 
   function clearAllFilters() {
-    state.module = 'all'; state.status = 'all'; state.tag = ''; state.siteTag = ''; state.scoreMin = 0; state.year = 0; state.q = '';
+    state.module = 'all'; state.status = 'all'; state.tag = ''; state.siteTag = ''; state.scoreMin = 0; state.year = 0; state.q = ''; state.actor = '';
     $('#search-input').value = '';
     $('#search-wrap').classList.remove('has');
     if (state.route.name !== 'library') navigate('/library');
@@ -2491,6 +2519,17 @@
         applyFilters();
         break;
       case 'clear-filter': clearFilter(el.dataset.kind); break;
+      case 'filter-actor': {
+        const name = String(el.dataset.actor || '').trim();
+        if (!name) break;
+        state.actor = /^(creator|actor):/.test(name) ? name : `actor:${name}`;
+        state.page = 1;
+        state.selected.clear(); state.filteredIds = [];
+        updateBatchBar();
+        if (state.route.name === 'library' || state.route.name === 'module') loadLibrary();
+        else navigate('/library');
+        break;
+      }
       case 'clear-all': clearAllFilters(); break;
       case 'toggle-unwatched':
         state.status = state.status === 'none' ? 'all' : 'none';
@@ -3326,6 +3365,10 @@
   document.addEventListener('change', (event) => {
     if (event.target.id === 'sort-filter') {
       state.sort = event.target.value; state.page = 1; loadLibrary();
+    } else if (event.target.id === 'actor-filter') {
+      state.actor = event.target.value; state.page = 1;
+      state.selected.clear(); state.filteredIds = []; updateBatchBar();
+      loadLibrary();
     } else if (event.target.id === 'detail-quality') {
       state.quality = event.target.value;
       localStorage.setItem('hg_quality', state.quality);

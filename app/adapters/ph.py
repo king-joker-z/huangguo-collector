@@ -22,6 +22,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -1178,22 +1179,44 @@ class PhScraper:
                 return {"playlist": "", "direct_url": url}
             segments = self._load_segments(url, headers, proxies)
 
-        total = len(segments)
+        if segments.get("encrypted"):
+            raise ScrapeError(
+                "该视频流是加密 HLS（AES-128），暂不支持分段合并；请换其他画质重试"
+            )
+
+        seg_list = segments["segments"]
+        map_url = str(segments.get("map") or "")
+        # fMP4 分片必须带上 init 段，并且扩展名要用 .m4s 让 ffmpeg 按 fMP4 解析；
+        # 老 TS 流仍用 .ts。
+        seg_ext = ".m4s" if map_url else ".ts"
+        init_target = workdir / "init.mp4"
+
+        total = len(seg_list)
         if total == 0:
             raise ScrapeError("播放列表没有分片")
+
+        if map_url:
+            have_init = init_target.exists() and init_target.stat().st_size > 0
+            if not have_init:
+                if not self._fetch_segment(map_url, init_target, headers, proxies):
+                    # init 段拿不到（token 失效）→ 走后面的刷新逻辑
+                    pass
+
+        def seg_file(position: int) -> Path:
+            return workdir / f"seg_{position:04d}{seg_ext}"
 
         # 统计已有缓存（断点续传：已完成的分片直接跳过）
         def cached_indices() -> list[int]:
             done = []
             for position in range(total):
-                target = workdir / f"seg_{position:04d}.ts"
+                target = seg_file(position)
                 if target.exists() and target.stat().st_size > 0:
                     done.append(position)
             return done
 
         cached = cached_indices()
         done_files = len(cached)
-        bytes_done = sum((workdir / f"seg_{i:04d}.ts").stat().st_size for i in cached)
+        bytes_done = sum(seg_file(i).stat().st_size for i in cached)
         if callable(progress) and done_files:
             progress(done_files, total, bytes_done)
 
@@ -1201,7 +1224,7 @@ class PhScraper:
 
         def report(index: int) -> None:
             state["done"] += 1
-            state["bytes"] += (workdir / f"seg_{index:04d}.ts").stat().st_size
+            state["bytes"] += seg_file(index).stat().st_size
             if callable(progress):
                 progress(state["done"], total, state["bytes"])
 
@@ -1213,9 +1236,8 @@ class PhScraper:
                 for position in indices:
                     if callable(should_cancel) and should_cancel():
                         break
-                    target = workdir / f"seg_{position:04d}.ts"
                     futures[pool.submit(
-                        self._fetch_segment, segments[position]["url"], target,
+                        self._fetch_segment, seg_list[position]["url"], seg_file(position),
                         headers, proxies,
                     )] = position
                 for future in as_completed(futures):
@@ -1230,12 +1252,37 @@ class PhScraper:
                         failed.append(position)
             return failed
 
+        def refresh_playlist() -> None:
+            """重新拿 token，更新分片地址；init 段换了地址就重新下载。"""
+            nonlocal payload, url, seg_list, map_url, init_target
+            payload = self.get_playback(site_id, ep)
+            url = self.stream_url(payload, quality)
+            if ".m3u8" not in url:
+                return
+            fresh = self._load_segments(url, headers, proxies)
+            if not fresh:
+                return
+            fresh_map = str(fresh.get("map") or "")
+            if fresh_map and fresh_map != map_url:
+                init_target.unlink(missing_ok=True)
+                map_url = fresh_map
+            if len(fresh["segments"]) == total:
+                seg_list = fresh["segments"]
+
         missing = [i for i in range(total) if i not in set(cached)]
         failure_rounds = 0
-        while missing:
+        # init 段没下成时也进入重试流程（首轮会把它当失败处理）
+        if map_url and not (init_target.exists() and init_target.stat().st_size > 0):
+            failing = [-1, *missing]
+        else:
+            failing = missing
+        while failing:
             if callable(should_cancel) and should_cancel():
                 raise ScrapeError("任务已取消")
-            failed = run_wave(missing)
+            failed = run_wave([i for i in failing if i >= 0])
+            if -1 in failing and map_url:
+                if not self._fetch_segment(map_url, init_target, headers, proxies):
+                    failed.append(-1)
             if not failed:
                 break
             # 有分片失败：大概率 token 失效，刷新播放列表（新 token）后只重试失败的
@@ -1247,27 +1294,30 @@ class PhScraper:
                     f"已完成 {state['done']}/{total} 片，下次重试将从断点继续"
                 )
             time.sleep(1.0)
-            payload = self.get_playback(site_id, ep)
-            url = self.stream_url(payload, quality)
-            if ".m3u8" in url:
-                fresh = self._load_segments(url, headers, proxies)
-                if fresh is not None and len(fresh) == total:
-                    segments = fresh
-            missing = failed
+            refresh_playlist()
+            failing = [i for i in failed if i >= 0]
+            if -1 in failed and map_url:
+                if self._fetch_segment(map_url, init_target, headers, proxies):
+                    failing = [i for i in failing if i != -1]
+                else:
+                    failing = [-1, *failing]
 
         playlist = workdir / "local.m3u8"
         lines = [
             "#EXTM3U",
-            "#EXT-X-VERSION:3",
-            "#EXT-X-TARGETDURATION:10",
+            f"#EXT-X-VERSION:{7 if map_url else 3}",
+            f"#EXT-X-TARGETDURATION:{max(1, math.ceil(max(float(s.get('duration') or 1) for s in seg_list)))}",
             "#EXT-X-PLAYLIST-TYPE:VOD",
         ]
+        if map_url:
+            # 没有这一行，ffmpeg 只能看到裸 moof/mdat 分片，报 no tfhd was found
+            lines.append('#EXT-X-MAP:URI="init.mp4"')
         total_duration = 0.0
-        for position, seg in enumerate(segments):
+        for position, seg in enumerate(seg_list):
             duration = float(seg.get("duration") or 0)
             total_duration += duration
             lines.append(f"#EXTINF:{duration:.3f},")
-            lines.append(f"seg_{position:04d}.ts")
+            lines.append(seg_file(position).name)
         lines.append("#EXT-X-ENDLIST")
         playlist.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return {
@@ -1277,8 +1327,21 @@ class PhScraper:
             "bytes": bytes_done,
         }
 
+    @staticmethod
+    def _attr(tag: str, name: str) -> str:
+        """从 ``#EXT-X-MAP:URI="x"`` 这类标签里取属性值。"""
+        match = re.search(rf'{name}\s*=\s*"([^"]*)"', tag, re.IGNORECASE)
+        return match.group(1) if match else ""
+
     def _load_segments(self, master_url: str, headers: dict, proxies: dict | None):
-        """master → 媒体播放列表 → 分片列表；失败返回 None。"""
+        """master → 媒体播放列表 → 分片列表；失败返回 None。
+
+        站点有两条流：老的 MPEG-TS 分片，和新的 fMP4（CMAF）分片。fMP4 的
+        每个分片只有 moof/mdat，必须先有 ``#EXT-X-MAP`` 指向的 init 段
+        （moov）才能解码，否则 ffmpeg 会报
+        ``trun track id unknown, no tfhd was found``。
+        返回 ``{"segments": [...], "map": init_url, "encrypted": bool}``。
+        """
         try:
             resp = requests.get(master_url, headers=headers, proxies=proxies, timeout=10)
             if resp.status_code != 200 or "#EXTM3U" not in (resp.text or ""):
@@ -1293,9 +1356,19 @@ class PhScraper:
                 return None
             segments: list[dict] = []
             current_duration = 0.0
+            map_url = ""
+            encrypted = False
             for line in resp2.text.splitlines():
                 line = line.strip()
-                if line.startswith("#EXTINF:"):
+                if line.startswith("#EXT-X-MAP"):
+                    uri = self._attr(line, "URI")
+                    if uri:
+                        map_url = urljoin(media_url, uri)
+                elif line.startswith("#EXT-X-KEY"):
+                    method = self._attr(line, "METHOD").upper()
+                    if method and method != "NONE":
+                        encrypted = True
+                elif line.startswith("#EXTINF:"):
                     try:
                         current_duration = float(line.split(":", 1)[1].split(",")[0])
                     except ValueError:
@@ -1305,7 +1378,9 @@ class PhScraper:
                         {"url": urljoin(media_url, line), "duration": current_duration}
                     )
                     current_duration = 0.0
-            return segments or None
+            if not segments:
+                return None
+            return {"segments": segments, "map": map_url, "encrypted": encrypted}
         except requests.RequestException:
             return None
 
@@ -1324,6 +1399,13 @@ class PhScraper:
                     if chunk:
                         handle.write(chunk)
             if part.stat().st_size <= 0:
+                part.unlink(missing_ok=True)
+                return False
+            # CDN 失效时常返回 200 的 HTML 报错页；把它当成功会写出坏分片，
+            # ffmpeg 合并时报 "Invalid data found"。
+            with open(part, "rb") as handle:
+                head = handle.read(64).lstrip()
+            if not head or head.startswith(b"<") or len(head) < 8:
                 part.unlink(missing_ok=True)
                 return False
             part.replace(target)
