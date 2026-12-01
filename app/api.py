@@ -24,6 +24,7 @@ from .config import (
 )
 from .creators import CreatorManager, skip_short_video
 from .db import now_str
+from .emby import EmbyError
 from .groupctx import reset_group, set_group
 from .providers import provider_summary
 from .runtime import (
@@ -31,6 +32,7 @@ from .runtime import (
     creators,
     db,
     downloads,
+    emby_avatars,
     hls,
     images,
     scan,
@@ -1605,6 +1607,52 @@ def image_repair_start(payload: dict | None = Body(None)):
     if not started:
         fail(message, 409)
     return ok(images=images.status(), message=message)
+
+
+# ---------------------------------------------------------------- emby avatars
+@router.get("/emby/test")
+def emby_test():
+    """设置页「测试 Emby 连接」。"""
+    client = emby_avatars.client()
+    try:
+        info = client.ping()
+    except EmbyError as exc:
+        return ok(available=False, error=str(exc)[:300])
+    return ok(
+        available=True,
+        server=str(info.get("ServerName") or ""),
+        version=str(info.get("Version") or ""),
+        message=f"连接成功：{info.get('ServerName') or 'Emby'} {info.get('Version') or ''}".strip(),
+    )
+
+
+@router.get("/emby/avatars")
+def emby_avatars_status():
+    return ok(emby=emby_avatars.status())
+
+
+@router.get("/emby/avatars/pending")
+def emby_avatars_pending(group: str = Query("")):
+    """预览：已下载、本地有演员头像的影片。"""
+    rows = emby_avatars.collect(group=group)
+    return ok(
+        count=len(rows),
+        actors=sum(len(row["actors"]) for row in rows),
+        items=rows[:50],
+    )
+
+
+@router.post("/emby/avatars/sync")
+def emby_avatars_sync(payload: dict | None = Body(None)):
+    payload = payload or {}
+    group = str(payload.get("group") or "")
+    ids = [int(i) for i in (payload.get("ids") or [])]
+    started, message = emby_avatars.start(
+        group=group, ids=ids or None, force=bool(payload.get("force")),
+    )
+    if not started:
+        fail(message, 409)
+    return ok(emby=emby_avatars.status(), message=message)
 
 
 @router.post("/covers/backfill")

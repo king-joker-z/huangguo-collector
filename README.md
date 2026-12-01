@@ -40,6 +40,27 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 1.11.18 演员头像改为写入 Emby（Emby 不读 NFO 的演员图）
+
+**调研结论（为什么以前「写了但 Emby 没识别」）**
+
+- Emby **完全不读** NFO 里 `<actor><thumb>` 的图片路径（Emby 官方论坛答复原话：*We don't currently read actor image paths from nfo's*）。旧实现把 `actors/<名字>.jpg` 写进 NFO，对 Emby 等于没写。
+- 媒体目录下的 `.actors` 文件夹也不支持（那是 Kodi/Jellyfin 的约定，且要求名字里空格换下划线）。本项目都没用，别再加。
+- Emby 的人物照片是**服务器端 people 元数据**，不在媒体目录：旧版本在 `metadata/people/<字母>/<人名>/folder.jpg`，4.8 之后改存 `metadata/library/xx/<id>`，直接写文件已不可靠（重启后被覆盖或不被扫描）。
+- 唯一稳的写入方式是 Emby API：搜条目 → 读 `People` 数组拿人物 `Id` → 上传人物 `Primary` 图。人物图是**全局**的，同一人在所有影片生效。
+
+**实现**
+
+- 新增 `app/emby.py`：`EmbyClient`（`ping` / `search_items` / `find_item` / `has_primary_image` / `upload_person_image` / `people_of`）+ `EmbyAvatarManager`（扫描 → 匹配人物 → 跳过已有图 → 上传）。
+- `upload_person_image` 三级回退：原始字节 → base64 字节 → base64 字符串（不同 Emby 版本接受的格式不一致）。
+- 新增设置项 `emby_url`（如 `http://192.168.88.x:8096`）、`emby_key`（Emby 后台 → API Keys 生成），设置页有「测试 Emby 连接」。
+- 媒体维护新增「同步演员头像到 Emby」：只处理**已下载且本地头像文件存在**的影片，已有图默认跳过（`force` 可强刷），同步时顺带把采集阶段没下成功的头像按 `thumb_url` 再补一次。
+- 接口：`GET /api/emby/test`、`GET /api/emby/avatars`、`GET /api/emby/avatars/pending?group=`、`POST /api/emby/avatars/sync`。
+- `ensure_avatars` 现在始终保留演员的 `thumb_url`，头像下载失败也能在后续补图 / 同步时重试（以前失败一次就永久没有）。
+- 单测 `tests/test_emby_avatars.py` 11 例；全量 146 例通过。
+
+> 注意：同步会**覆盖** Emby 里该人物已有的 Primary 图。本库多为站点博主，TMDB 通常没有人物图，风险低；不想覆盖就别勾强刷。
+
 ## 1.11.17 取消下载立即生效
 
 - 以前点「取消」：排队中的会落库，但**下载中的只杀 ffmpeg 进程、状态不改**，
