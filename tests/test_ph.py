@@ -825,7 +825,7 @@ class ScanFlowTests(PhBase):
 
 
 class MovieScrapeTests(PhBase):
-    """电影模式：横版 poster 原样保留、NFO 与视频同名、演员头像进 actors/。"""
+    """电影模式：横版 poster 原样保留、NFO 与视频同名、演员头像进 .actors/。"""
 
     def test_movie_nfo_with_actor_thumb_and_landscape_poster(self):
         from app import nfo
@@ -863,8 +863,8 @@ class MovieScrapeTests(PhBase):
         self.assertIn("<originaltitle>Amateur blonde in lingerie</originaltitle>", text)
         self.assertIn("<plot>业余金发</plot>", text)  # 简介用标题兜底
         self.assertIn("<name>Jane Doe</name>", text)
-        self.assertTrue((path.parent / "actors").is_dir())
-        self.assertIn("<thumb>actors/", text)
+        self.assertTrue((path.parent / ".actors").is_dir())
+        self.assertIn("<thumb>.actors/", text)
         self.assertIn("欧美影视", text)
 
     def test_write_art_force_regenerates_and_cleans_legacy(self):

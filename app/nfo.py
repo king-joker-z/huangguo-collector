@@ -223,8 +223,18 @@ def _tags(drama: dict) -> list[str]:
     return tags
 
 
+def _actor_filename(name: str) -> str:
+    """Emby 用「文件名 == NFO 里的演员名」来对上号，所以只去掉文件系统非法字符。"""
+    text = re.sub(r'[\\/:*?"<>|]', "", name).strip().strip(".")
+    return text or "actor"
+
+
 def _prepare_actors(folder: Path, drama: dict) -> list[dict]:
-    """把演员头像复制到剧集目录的 actors/ 下，返回可写入 NFO 的条目。"""
+    """把演员头像复制到剧集目录的 .actors/ 下（Emby 4.8+ 只读支持该目录）。
+
+    文件名必须和 NFO 的 <actor><name> 完全一致，否则 Emby 对不上人；
+    同时再写一份「空格换下划线」的副本，兼容 Kodi 的 First_Last 约定。
+    """
     entries: list[dict] = []
     for actor in drama.get("actors") or []:
         if not isinstance(actor, dict):
@@ -239,14 +249,18 @@ def _prepare_actors(folder: Path, drama: dict) -> list[dict]:
             source = Path(thumb)
             if source.is_file():
                 suffix = source.suffix.lower() or ".jpg"
-                target = folder / "actors" / (safe_name(name, 60) + suffix)
-                try:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if not target.exists():
-                        shutil.copyfile(source, target)
-                    relative = f"actors/{target.name}"
-                except OSError:
-                    relative = ""
+                actors_dir = folder / ".actors"
+                filename = _actor_filename(name)
+                for variant in {filename, filename.replace(" ", "_")}:
+                    target = actors_dir / (variant + suffix)
+                    try:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        if not target.exists():
+                            shutil.copyfile(source, target)
+                        if variant == filename:
+                            relative = f".actors/{target.name}"
+                    except OSError:
+                        relative = ""
         entries.append({"name": name, "role": role, "thumb": relative})
     return entries
 

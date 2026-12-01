@@ -177,8 +177,8 @@ class NfoTests(unittest.TestCase):
         self.assertIn("<title>中文译名</title>", text)
         self.assertIn("<originaltitle>Original Title</originaltitle>", text)
         self.assertIn("<name>Jane Doe</name>", text)
-        self.assertIn("<thumb>actors/Jane Doe.jpg</thumb>", text)
-        copied = path.parent / "actors" / "Jane Doe.jpg"
+        self.assertIn("<thumb>.actors/Jane Doe.jpg</thumb>", text)
+        copied = path.parent / ".actors" / "Jane Doe.jpg"
         self.assertTrue(copied.is_file())
 
     def test_plot_falls_back_to_title(self):
