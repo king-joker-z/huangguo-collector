@@ -141,21 +141,24 @@ class DownloadManager:
         task = self.db.get_task(task_id)
         if not task:
             return False
+        state = str(task["state"] or "")
+        if state not in ("queued", "downloading"):
+            # 已经取消的再点一次不算错（前端重复点击/轮询期间连点很常见）
+            return state == "canceled"
         self.canceled.add(task_id)
-        if task["state"] == "queued":
-            self.db.update_task(task_id, state="canceled", finished_at=now_str())
-            self.db.set_episode_state(int(task["drama_id"]), int(task["ep"]), "pending")
-            return True
-        if task["state"] == "downloading":
-            with self.lock:
-                proc = self.procs.get(task_id)
-            if proc:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            return True
-        return False
+        with self.lock:
+            proc = self.procs.get(task_id)
+        if proc:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        # 立刻落库：worker 可能正卡在详情采集 / 分片下载（没有 ffmpeg 进程），
+        # 只加内存标记的话界面上还会一直显示「下载中」，看着就是取消无效。
+        self.db.update_task(task_id, state="canceled", finished_at=now_str(), speed=0)
+        self.db.set_episode_state(int(task["drama_id"]), int(task["ep"]), "pending")
+        logger.info("下载任务已取消 task=%s（原状态 %s）", task_id, state)
+        return True
 
     def cancel_drama(self, drama_id: int) -> int:
         rows = self.db.query(
@@ -307,7 +310,21 @@ class DownloadManager:
         except Exception as exc:
             logger.warning("下载前数据检查异常 id=%s：%s", drama.get("id"), exc)
 
-        self.db.update_task(task_id, state="downloading", started_at=now_str(), progress=0)
+        # 补采详情/封面期间用户可能已经点了取消：这里必须再确认一次，
+        # 并用带条件的 UPDATE 落「下载中」，避免把已取消的任务改回 downloading
+        if task_id in self.canceled:
+            self._finish_canceled(task_id, drama, episode)
+            return
+        now = now_str()
+        cur = self.db.execute(
+            "UPDATE tasks SET state='downloading', started_at=?, progress=0, speed=0, updated_at=? "
+            "WHERE id=? AND state='queued'",
+            (now, now, task_id),
+        )
+        if cur.rowcount == 0:
+            logger.info("下载任务已被取消，跳过 task=%s", task_id)
+            self._finish_canceled(task_id, drama, episode)
+            return
         self.db.set_episode_state(int(drama["id"]), int(episode["ep"]), "downloading")
 
         quality = task["quality"] or self.settings.get("quality", "hevc")
@@ -326,11 +343,20 @@ class DownloadManager:
                     include_audio=include_audio,
                     transcode_video=transcode_video,
                 )
+                if task_id in self.canceled:
+                    # 取消来得太晚：成品已经落盘，就当成功收尾，别把分集状态改回 pending
+                    logger.info("取消晚于写入完成，保留成品 task=%s", task_id)
+                    self.canceled.discard(task_id)
+                    self.db.update_task(task_id, state="done", speed=0, finished_at=now_str())
                 return
             except CanceledError:
                 self._finish_canceled(task_id, drama, episode)
                 return
             except Exception as exc:
+                if getattr(exc, "canceled", False) or task_id in self.canceled:
+                    # 分片下载/ffmpeg 里识别出的取消，不当作失败重试
+                    self._finish_canceled(task_id, drama, episode)
+                    return
                 last_error = str(exc)
                 note = "（已回退 H264）" if attempt_quality != quality else ""
                 if transcode_video:
@@ -445,6 +471,10 @@ class DownloadManager:
             if seg_info.get("playlist"):
                 url = str(seg_info["playlist"])
                 local_input = True
+
+        # 分片阶段没有 ffmpeg 进程可杀，用户可能在下载中被取消：这里兜一次
+        if task_id in self.canceled:
+            raise CanceledError()
 
         duration = int(episode.get("duration") or 0)
         if local_input:

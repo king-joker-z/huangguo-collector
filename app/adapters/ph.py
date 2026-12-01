@@ -1228,6 +1228,12 @@ class PhScraper:
             if callable(progress):
                 progress(state["done"], total, state["bytes"])
 
+        def cancelled() -> ScrapeError:
+            """取消时的异常：打上 canceled 标记，调用方据此不走失败重试。"""
+            err = ScrapeError("任务已取消")
+            err.canceled = True
+            return err
+
         def run_wave(indices: list[int]) -> list[int]:
             """并行下载一波分片，返回失败的索引列表。"""
             failed: list[int] = []
@@ -1235,7 +1241,9 @@ class PhScraper:
                 futures = {}
                 for position in indices:
                     if callable(should_cancel) and should_cancel():
-                        break
+                        # 不能只是 break：剩下的分片没下发，会被当成「全部成功」
+                        # 生成一份缺片的播放列表，合并出截断文件。
+                        raise cancelled()
                     futures[pool.submit(
                         self._fetch_segment, seg_list[position]["url"], seg_file(position),
                         headers, proxies,
@@ -1278,7 +1286,7 @@ class PhScraper:
             failing = missing
         while failing:
             if callable(should_cancel) and should_cancel():
-                raise ScrapeError("任务已取消")
+                raise cancelled()
             failed = run_wave([i for i in failing if i >= 0])
             if -1 in failing and map_url:
                 if not self._fetch_segment(map_url, init_target, headers, proxies):
