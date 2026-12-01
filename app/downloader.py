@@ -251,6 +251,44 @@ class DownloadManager:
         except (ValueError, subprocess.SubprocessError, OSError):
             return 0.0
 
+    def _ensure_metadata(self, drama: dict) -> bool:
+        """下载前检查数据是否齐全：缺封面就重新采集一次该影片详情。
+
+        返回 True 表示触发过补采（调用方需从库里重新读 drama）。
+        """
+        cover_text = str(drama.get("cover_path") or "").strip()
+        cover = Path(cover_text) if cover_text else Path("/nonexistent-cover")
+        site_cover = COVERS_DIR / f"{drama.get('site_id') or ''}.jpg"
+        if cover_text and cover.is_file() and cover.stat().st_size > 0:
+            return False
+        if site_cover.is_file() and site_cover.stat().st_size > 0:
+            self.db.execute(
+                "UPDATE dramas SET cover_path=? WHERE site_id=?",
+                (str(site_cover), str(drama.get("site_id") or "")),
+            )
+            return True
+        source = str(drama.get("source") or "huangguo")
+        scraper = self.scrapers.get(source)
+        if scraper is None:
+            return False
+        try:
+            detail = scraper.fetch_detail(str(drama["site_id"]))
+        except Exception as exc:
+            logger.warning("下载前补采详情失败 id=%s：%s", drama.get("id"), exc)
+            return False
+        try:
+            self.db.apply_detail(str(drama["site_id"]), detail)
+        except Exception as exc:
+            logger.warning("下载前写回详情失败 id=%s：%s", drama.get("id"), exc)
+        cover_url = str(detail.get("cover_url") or "")
+        if cover_url:
+            try:
+                scraper.save_cover(str(drama["site_id"]), cover_url)
+                logger.info("下载前补采封面成功 id=%s", drama.get("id"))
+            except Exception as exc:
+                logger.warning("下载前保存封面失败 id=%s：%s", drama.get("id"), exc)
+        return True
+
     def _process_drama(self, task_id: int, task, drama) -> None:
         episode = self.db.get_episode(int(task["drama_id"]), int(task["ep"]))
         if not episode:
@@ -259,6 +297,15 @@ class DownloadManager:
         if task_id in self.canceled:
             self._finish_canceled(task_id, drama, episode)
             return
+
+        # 数据齐全才开下载：缺封面/缺详情时先重新采集一次，避免下完的条目没图
+        try:
+            if self._ensure_metadata(dict(drama)):
+                fresh = self.db.get_drama(int(drama["id"]))
+                if fresh:
+                    drama = fresh
+        except Exception as exc:
+            logger.warning("下载前数据检查异常 id=%s：%s", drama.get("id"), exc)
 
         self.db.update_task(task_id, state="downloading", started_at=now_str(), progress=0)
         self.db.set_episode_state(int(drama["id"]), int(episode["ep"]), "downloading")

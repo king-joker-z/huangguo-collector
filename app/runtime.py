@@ -1,7 +1,7 @@
 """进程内单例运行时。"""
 from __future__ import annotations
 
-from .covers import CoverBackfillManager
+from .covers import CoverBackfillManager, ImageRepairManager
 from .creators import CreatorManager
 from .db import Database
 from .downloader import DownloadManager
@@ -21,6 +21,7 @@ downloads = DownloadManager(db, settings, scrapers)
 scan = ScanManager(db, settings, scrapers, downloads, translator)
 scheduler = Scheduler(db, settings, scan)
 covers = CoverBackfillManager(db, settings)
+images = ImageRepairManager(db, settings, scrapers)
 title_translate = TitleTranslateManager(db, settings, translator)
 hls = HlsProxy(db, settings, scrapers)
 creators = CreatorManager(db, settings, scrapers)

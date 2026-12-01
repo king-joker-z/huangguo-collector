@@ -32,6 +32,7 @@ from .runtime import (
     db,
     downloads,
     hls,
+    images,
     scan,
     scheduler,
     scraper,
@@ -1572,6 +1573,30 @@ def local_sync_start(payload: dict | None = Body(None)):
             target=_run_local_sync, args=(ids,), name="local-sync", daemon=True
         ).start()
     return ok(local=dict(_local_sync), message=f"开始同步 {len(ids)} 部的本地文件名")
+
+
+# ------------------------------------------------------- image repair (缺失图片)
+@router.get("/images/repair")
+def image_repair_status():
+    return ok(images=images.status())
+
+
+@router.get("/images/repair/pending")
+def image_repair_pending(group: str = Query("")):
+    """列出已下载但缺图的条目，先预览再决定要不要补。"""
+    hits = images.collect(group)
+    return ok(count=len(hits), items=hits[:200])
+
+
+@router.post("/images/repair")
+def image_repair_start(payload: dict | None = Body(None)):
+    payload = payload or {}
+    group = str(payload.get("group") or "")
+    ids = [int(i) for i in (payload.get("ids") or [])]
+    started, message = images.start(group=group, drama_ids=ids or None)
+    if not started:
+        fail(message, 409)
+    return ok(images=images.status(), message=message)
 
 
 @router.post("/covers/backfill")

@@ -1859,12 +1859,14 @@
             <h2>媒体维护</h2>
             <p class="hint">按当前命名规则重建已下载内容的目录/视频文件名、NFO 与海报（改译名后用它把本地文件同步成中文名）。</p>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button class="btn sm pri" data-action="local-sync">同步本地译名（只处理未同步的）</button>
+              <button class="btn sm" data-action="local-sync">同步本地译名（只处理未同步的）</button>
+              <button class="btn sm" data-action="image-repair">扫描补全缺失图片（重新采集）</button>
               <button class="btn sm" data-action="nfo-rebuild">重建 NFO/海报 + 同步改名（全部）</button>
               <button class="btn sm" data-action="art-refresh">刷新 fanart/thumb（同 poster）</button>
               <button class="btn sm" data-action="all-covers">补全全部已下载集封面</button>
             </div>
             <div class="hint" id="local-sync-status"></div>
+            <div class="hint" id="image-repair-status"></div>
             <div class="hint" id="nfo-rebuild-status"></div>
             <div class="hint" id="art-refresh-status"></div>
           </div>
@@ -2928,6 +2930,40 @@
                   clearInterval(poll);
                   el.disabled = false;
                   toast(st.message || '同步完成', st.state === 'error' ? 'err' : 'ok');
+                }
+              } catch (_) { clearInterval(poll); el.disabled = false; }
+            }, 2000);
+            break;
+          }
+          el.disabled = false;
+        } catch (err) {
+          if (status) status.textContent = err.message;
+          toast(err.message, 'err');
+          el.disabled = false;
+        }
+        break;
+      }
+      case 'image-repair': {
+        el.disabled = true;
+        const status = $('#image-repair-status');
+        if (status) status.textContent = '正在扫描已下载条目缺哪些图…';
+        try {
+          const pending = await api(gurl('/images/repair/pending'));
+          if (!pending.count) {
+            if (status) status.textContent = '已下载条目的图片都齐了，无需补全';
+          } else {
+            const res = await api(gurl('/images/repair'), { method: 'POST', body: { group: state.group } });
+            toast(res.message || '补图已开始', 'ok');
+            const poll = setInterval(async () => {
+              try {
+                const st = (await api(gurl('/images/repair'))).images;
+                if (status) status.textContent = st.message || '';
+                if (st.state !== 'running') {
+                  clearInterval(poll);
+                  el.disabled = false;
+                  const errs = (st.errors || []).slice(0, 3).join('；');
+                  toast(st.message || '补全完成', st.state === 'error' || st.failed ? 'err' : 'ok');
+                  if (errs && status) status.textContent = `${st.message || ''}（${errs}）`;
                 }
               } catch (_) { clearInterval(poll); el.disabled = false; }
             }, 2000);
