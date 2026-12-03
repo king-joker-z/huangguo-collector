@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "1.11.19"
+VERSION = "1.11.20"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -154,6 +154,19 @@ DEFAULT_SETTINGS = {
     "ph_base": "",                # 欧美影视站点根地址，如 https://www.pornhub.com
     "ph_max_pages": "0",          # 每个博主单次采集的翻页上限，0 = 全部
     "ph_min_duration": "1",       # 欧美影视自动下载最短时长（分钟），0 = 不过滤
+    # ---- 字幕：抽内嵌字幕 / 语音识别 → 大模型译成中文，只留 <视频>.zh.srt ----
+    "sub_auto": "1",              # 新下载完成自动加入字幕队列
+    "sub_workers": "2",           # 同时翻译的批次数
+    "sub_batch_lines": "20",      # 每次请求最多几句
+    "sub_batch_chars": "1200",    # 每次请求的最大字符数
+    "sub_llm_base": "",           # 留空则复用 translate_llm_*
+    "sub_llm_key": "",
+    "sub_llm_model": "",
+    "sub_glossary": "",           # 术语表，一行一个：原名=译名
+    "sub_asr_base": "",           # 没有内嵌字幕时的语音识别接口（OpenAI 兼容）
+    "sub_asr_key": "",
+    "sub_asr_model": "whisper-1",
+    "sub_asr_lang": "",           # 留空自动识别，可填 zh / en
 }
 
 

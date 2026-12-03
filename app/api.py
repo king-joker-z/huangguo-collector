@@ -38,6 +38,7 @@ from .runtime import (
     scraper,
     scrapers,
     settings,
+    subtitles,
     title_translate,
     translator,
 )
@@ -1618,6 +1619,102 @@ def image_repair_start(payload: dict | None = Body(None)):
     if not started:
         fail(message, 409)
     return ok(images=images.status(), message=message)
+
+
+# ------------------------------------------------------- subtitles (字幕翻译)
+@router.get("/subtitles")
+def subtitle_status(group: str = Query("")):
+    status = subtitles.status()
+    return ok(
+        subtitles=status,
+        jobs=db.subtitle_jobs(limit=40),
+        pending=len(subtitles.pending_episodes(group=group)),
+        group=group,
+    )
+
+
+@router.get("/subtitles/pending")
+def subtitle_pending(group: str = Query(""), drama_id: int = Query(0)):
+    rows = subtitles.pending_episodes(drama_ids=[drama_id] if drama_id else None, group=group)
+    return ok(count=len(rows), items=rows[:300])
+
+
+@router.post("/subtitles/queue")
+def subtitle_queue(payload: dict | None = Body(None)):
+    payload = payload or {}
+    group = str(payload.get("group") or "")
+    drama_id = int(payload.get("drama_id") or 0)
+    ids = [int(i) for i in (payload.get("ids") or [])]
+    if drama_id:
+        ids = [drama_id]
+    queued, message = subtitles.enqueue(
+        drama_ids=ids or None, group=group,
+        force=bool(payload.get("force")), limit=int(payload.get("limit") or 0),
+    )
+    if not queued:
+        fail(message, 409)
+    return ok(queued=queued, message=message, subtitles=subtitles.status())
+
+
+@router.post("/subtitles/{job_id}/cancel")
+def subtitle_cancel(job_id: int):
+    if not subtitles.cancel(job_id):
+        fail("任务不存在或已结束", 409)
+    return ok(message="已取消", subtitles=subtitles.status())
+
+
+@router.post("/subtitles/retry")
+def subtitle_retry(payload: dict | None = Body(None)):
+    payload = payload or {}
+    job_id = int(payload.get("job_id") or 0)
+    count = subtitles.retry(job_id or None)
+    subtitles.resume()
+    return ok(count=count, message=f"重新排队 {count} 条", subtitles=subtitles.status())
+
+
+@router.post("/subtitles/pause")
+def subtitle_pause():
+    reason = subtitles.pause("手动暂停")
+    return ok(message=reason, subtitles=subtitles.status())
+
+
+@router.post("/subtitles/resume")
+def subtitle_resume():
+    subtitles.resume()
+    return ok(message="已继续", subtitles=subtitles.status())
+
+
+@router.post("/subtitles/test")
+def subtitle_test():
+    """用一句话实测大模型接口，顺便报告 ASR 是否配置。"""
+    translator = subtitles.translator
+    if not translator.ready():
+        return ok(ok=False, error="未配置大模型接口（地址 / API Key）",
+                  asr=translator.asr_ready(), model="")
+    try:
+        text, _finish = translator._chat([
+            {"role": "system", "content": "把用户这句话翻译成简体中文，只输出译文。"},
+            {"role": "user", "content": "Good morning, detective."},
+        ], 80)
+    except Exception as exc:
+        return ok(ok=False, error=str(exc)[:300], asr=translator.asr_ready(),
+                  model=translator.config()["model"])
+    return ok(ok=bool(text), sample=text[:120], asr=translator.asr_ready(),
+              model=translator.config()["model"])
+
+
+@router.get("/subtitles/logs")
+def subtitle_logs(lines: int = Query(80)):
+    path = LOG_DIR / "app.log"
+    if not path.exists():
+        return ok(lines=[])
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        fail(f"读取日志失败: {exc}", 500)
+    keep = max(1, min(int(lines or 80), 500))
+    rows = [row for row in text.splitlines() if "app.subtitles" in row][-keep:]
+    return ok(lines=rows)
 
 
 @router.post("/covers/backfill")

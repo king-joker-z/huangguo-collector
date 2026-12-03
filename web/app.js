@@ -999,6 +999,7 @@
             <button class="btn" data-action="detail-scan">同步详情</button>
             <button class="btn ghost" data-action="detail-nfo">生成 NFO</button>
             <button class="btn ghost" data-action="detail-covers">补集封面</button>
+            <button class="btn ghost" data-action="detail-subtitle">生成中文字幕</button>
             <button class="btn ghost" data-action="detail-folder">打开目录</button>
           </div>
           <div class="detail-kv">
@@ -1879,6 +1880,37 @@
             <button class="btn sm" data-action="translate-all">翻译全部标题</button>
           </div>
           <div class="panel">
+            <h2>字幕翻译（AI）</h2>
+            <div class="switch-row"><div><div class="label">新下载自动生成中文字幕</div><div class="desc">下载完成后自动进队列：抽内嵌字幕 → 译成中文 → 写 &lt;视频&gt;.zh.srt</div></div><button class="switch ${s.sub_auto !== '0' ? 'on' : ''}" data-switch="sub_auto"></button></div>
+            <div class="field" style="margin-top:10px"><label>字幕大模型（留空复用上面的 OpenAI 兼容配置）</label>
+              <input type="text" data-setting="sub_llm_base" value="${h(s.sub_llm_base || '')}" placeholder="https://api.deepseek.com/v1">
+              <input type="text" data-setting="sub_llm_model" value="${h(s.sub_llm_model || '')}" placeholder="模型名，如 deepseek-chat">
+              <input type="password" data-setting="sub_llm_key" value="${h(s.sub_llm_key || '')}" placeholder="API Key">
+            </div>
+            <div class="field"><label>每批句数 / 每批字符 / 并发</label>
+              <div style="display:flex;gap:8px">
+                <input type="number" min="4" max="60" data-setting="sub_batch_lines" value="${h(s.sub_batch_lines || '20')}">
+                <input type="number" min="300" max="4000" data-setting="sub_batch_chars" value="${h(s.sub_batch_chars || '1200')}">
+                <input type="number" min="1" max="4" data-setting="sub_workers" value="${h(s.sub_workers || '2')}">
+              </div>
+              <div class="help">句数越少越稳、越慢；并发越高越容易被限流。</div>
+            </div>
+            <div class="field"><label>术语表（一行一个：原名=译名）</label>
+              <textarea data-setting="sub_glossary" rows="3" placeholder="OnlyFans= OnlyFans&#10;Hey=嘿">${h(s.sub_glossary || '')}</textarea>
+            </div>
+            <div class="field"><label>语音识别（视频没有内嵌字幕时用；地址/Key 留空则复用上面的，模型按需改）</label>
+              <input type="text" data-setting="sub_asr_base" value="${h(s.sub_asr_base || '')}" placeholder="https://api.openai.com/v1（留空复用）">
+              <input type="text" data-setting="sub_asr_model" value="${h(s.sub_asr_model || 'whisper-1')}" placeholder="whisper-1 / SenseVoiceSmall">
+              <input type="password" data-setting="sub_asr_key" value="${h(s.sub_asr_key || '')}" placeholder="ASR API Key（留空复用）">
+              <input type="text" data-setting="sub_asr_lang" value="${h(s.sub_asr_lang || '')}" placeholder="语言，留空自动（zh / en）">
+            </div>
+            <div class="help">流程：优先抽内嵌文本字幕（图形字幕 PGS 不支持）→ 没有就语音识别 → 大模型逐句译中文。翻译失败的句子保留原文并在任务里标出来；同一句译文会缓存复用，重跑不重复花钱。</div>
+            <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+              <button class="btn sm" data-action="subtitle-test">测试大模型</button>
+              <span class="help" id="subtitle-test-result" style="margin:0"></span>
+            </div>
+          </div>
+          <div class="panel">
             <h2>运行状态</h2>
             <div class="health-list">
               <div class="health-item"><span>ffmpeg</span><b style="color:${health.ffmpeg ? 'var(--ok)' : 'var(--accent)'}">${health.ffmpeg ? '已就绪' : '未找到'}</b></div>
@@ -1911,11 +1943,94 @@
             <div class="hint" id="nfo-rebuild-status"></div>
             <div class="hint" id="art-refresh-status"></div>
           </div>
+          <div class="panel" style="margin-top:14px">
+            <h2>字幕队列</h2>
+            <div class="summary-row" id="subtitle-summary"><span>加载中…</span></div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0">
+              <button class="btn sm pri" data-action="subtitle-queue">生成全部缺失字幕</button>
+              <button class="btn sm" data-action="subtitle-retry">重试失败 / 已取消</button>
+              <button class="btn sm" data-action="subtitle-pause">暂停队列</button>
+              <button class="btn sm" data-action="subtitle-resume">继续队列</button>
+            </div>
+            <div id="subtitle-board"><div class="hint">读取中…</div></div>
+            <details style="margin-top:10px"><summary class="hint" style="cursor:pointer">字幕运行日志（最近 60 行）</summary>
+              <pre id="subtitle-log" style="max-height:220px;overflow:auto;font-size:11px;line-height:1.6;color:var(--dim);white-space:pre-wrap"></pre>
+            </details>
+          </div>
           <div class="panel" style="margin-top:14px;color:var(--dim);font-size:11px;line-height:1.8">
             本地采集器，仅用于个人媒体库整理。请遵守站点条款与当地法律法规，不要公开传播下载内容。
           </div>
         </div>
       </div>`;
+    setTimeout(() => { loadSubtitleBoard(); }, 30);
+  }
+
+  // 字幕队列面板：概要 + 任务列表 + 日志，设置页停留期间每 2 秒刷新
+  let subtitleTimer = null;
+  const SUB_STATE_LABEL = {
+    queued: '排队', running: '进行中', done: '完成', failed: '失败',
+    canceled: '已取消', skipped: '跳过',
+  };
+
+  function subtitleJobRow(job) {
+    const label = SUB_STATE_LABEL[job.state] || job.state;
+    const color = job.state === 'done' ? 'var(--ok)'
+      : job.state === 'failed' ? 'var(--accent)'
+      : job.state === 'running' ? 'var(--pri)' : 'var(--dim)';
+    const total = Number(job.total_cues || 0);
+    const done = Number(job.done_cues || 0);
+    const pct = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    const title = job.drama_title || `#${job.drama_id}`;
+    const cancel = ['queued', 'running'].includes(job.state)
+      ? `<button class="btn sm ghost" data-action="subtitle-cancel" data-id="${job.id}">取消</button>` : '';
+    return `<div style="padding:8px 0;border-bottom:1px solid var(--line)">
+      <div style="display:flex;gap:8px;align-items:center">
+        <b style="color:var(--fg);font-weight:500;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${h(title)} <span style="color:var(--dim)">第 ${job.ep} 集</span></b>
+        <span style="color:${color};font-size:11px">${h(label)}</span>${cancel}
+      </div>
+      <div style="height:4px;background:var(--line);border-radius:2px;margin:6px 0 4px;overflow:hidden">
+        <div style="height:100%;width:${pct}%;background:${color};transition:width .3s"></div>
+      </div>
+      <div class="hint" style="margin:0">${h(job.message || '')}${job.error ? ` · ${h(String(job.error).slice(0, 120))}` : ''}</div>
+    </div>`;
+  }
+
+  async function loadSubtitleBoard() {
+    const board = $('#subtitle-board');
+    if (!board) { if (subtitleTimer) { clearInterval(subtitleTimer); subtitleTimer = null; } return; }
+    try {
+      const res = await api(gurl('/subtitles'));
+      const st = res.subtitles || {};
+      const counts = st.counts || {};
+      const summary = $('#subtitle-summary');
+      if (summary) {
+        summary.innerHTML = `
+          <span>待处理 <b>${counts.queued || 0}</b></span>
+          <span class="${counts.running ? 'ok' : ''}">进行中 <b>${counts.running || 0}</b></span>
+          <span>完成 <b>${counts.done || 0}</b></span>
+          <span class="${counts.failed ? 'warn' : ''}">失败 <b>${counts.failed || 0}</b></span>
+          <span>未生成 <b>${res.pending || 0}</b></span>
+          <span>大模型 <b style="color:${st.llm ? 'var(--ok)' : 'var(--accent)'}">${st.llm ? '已配置' : '未配置'}</b></span>
+          <span>语音识别 <b style="color:${st.asr ? 'var(--ok)' : 'var(--dim)'}">${st.asr ? '已配置' : '未配置'}</b></span>
+          ${st.paused ? `<span class="warn">已暂停：${h(st.paused_reason || '')}</span>` : ''}`;
+      }
+      const jobs = res.jobs || [];
+      board.innerHTML = jobs.length
+        ? jobs.slice(0, 30).map(subtitleJobRow).join('')
+        : '<div class="hint">还没有字幕任务。点上面「生成全部缺失字幕」，或到影片详情里单独生成。</div>';
+      try {
+        const log = await api(gurl('/subtitles/logs?lines=60'));
+        const pre = $('#subtitle-log');
+        if (pre) pre.textContent = (log.lines || []).join('\n') || '（暂无字幕日志）';
+      } catch (_) {}
+    } catch (err) {
+      board.innerHTML = `<div class="hint">读取失败：${h(err.message)}</div>`;
+    }
+    if (subtitleTimer) clearInterval(subtitleTimer);
+    subtitleTimer = setInterval(() => {
+      if (!$('#subtitle-board')) { clearInterval(subtitleTimer); subtitleTimer = null; return; }
+      loadSubtitleBoard();
+    }, 2000);
   }
 
   // ------------------------------------------------------------------ modals
@@ -3028,6 +3143,76 @@
           toast(err.message, 'err');
           el.disabled = false;
         }
+        break;
+      }
+      case 'subtitle-test': {
+        el.disabled = true;
+        const out = $('#subtitle-test-result');
+        if (out) out.textContent = '保存配置并测试中…';
+        try {
+          const payload = {};
+          $$('[data-setting]').forEach((input) => { payload[input.dataset.setting] = input.value; });
+          await api(gurl('/settings'), { method: 'PUT', body: payload });
+          const res = await api(gurl('/subtitles/test'), { method: 'POST', body: {} });
+          if (out) {
+            out.textContent = res.ok
+              ? `可用（${res.model}）：${res.sample}｜语音识别${res.asr ? '已配置' : '未配置'}`
+              : `不可用：${res.error || '未知原因'}`;
+          }
+          toast(res.ok ? '字幕大模型可用' : '字幕大模型不可用', res.ok ? 'ok' : 'err');
+        } catch (err) {
+          if (out) out.textContent = `失败：${err.message}`;
+          toast(err.message, 'err');
+        } finally { el.disabled = false; }
+        break;
+      }
+      case 'subtitle-queue': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl('/subtitles/queue'), { method: 'POST', body: { group: state.group } });
+          toast(res.message || '已加入字幕队列', 'ok');
+          loadSubtitleBoard();
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'subtitle-retry': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl('/subtitles/retry'), { method: 'POST', body: {} });
+          toast(res.message || '已重新排队', 'ok');
+          loadSubtitleBoard();
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'subtitle-pause':
+      case 'subtitle-resume': {
+        try {
+          const action = el.dataset.action === 'subtitle-pause' ? 'pause' : 'resume';
+          const res = await api(gurl(`/subtitles/${action}`), { method: 'POST', body: {} });
+          toast(res.message || 'ok', 'ok');
+          loadSubtitleBoard();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'subtitle-cancel': {
+        try {
+          await api(gurl(`/subtitles/${id}/cancel`), { method: 'POST', body: {} });
+          toast('已取消', 'ok');
+          loadSubtitleBoard();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'detail-subtitle': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl('/subtitles/queue'), {
+            method: 'POST', body: { drama_id: state.detail.id, force: false },
+          });
+          toast(res.message || '已加入字幕队列', 'ok');
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
         break;
       }
       case 'translate-test': {

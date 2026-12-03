@@ -32,9 +32,10 @@ class DownloadManager:
     # （重试会重新 get_playback，拿到新 token / 换到可用 CDN）。
     STALL_KILL_SECONDS = 90
 
-    def __init__(self, db: Database, settings: Settings, scrapers) -> None:
+    def __init__(self, db: Database, settings: Settings, scrapers, subtitles=None) -> None:
         self.db = db
         self.settings = settings
+        self.subtitles = subtitles
         if isinstance(scrapers, dict):
             self.scrapers = scrapers
         else:
@@ -717,6 +718,17 @@ class DownloadManager:
                 tag_id = self.db.ensure_tag("已下载", "#3fb950", "system")
                 self.db.add_tag_to_drama(int(drama["id"]), tag_id)
             self.db.clear_update(int(drama["id"]))
+
+        # 字幕：新下载的片子直接进字幕队列（抽字幕 → 大模型译中文 → 写 .zh.srt）
+        if self.subtitles is not None and self.settings.get_bool("sub_auto", True):
+            try:
+                if self.subtitles.translator.ready():
+                    if self.subtitles.enqueue_episode(int(drama["id"]), int(episode["ep"]), str(target)):
+                        logger.info("已加入字幕队列：%s", target.name)
+                else:
+                    logger.info("跳过字幕：大模型接口未配置")
+            except Exception as exc:
+                logger.warning("加入字幕队列失败 %s：%s", target.name, exc)
 
     def _drama_for_nfo(self, drama_id: int) -> dict:
         row = self.db.get_drama(drama_id)

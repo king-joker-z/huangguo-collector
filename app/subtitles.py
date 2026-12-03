@@ -1,0 +1,925 @@
+"""字幕流水线：抽出视频内嵌字幕（没有就语音识别）→ 大模型译成中文 → 只留 .zh.srt。
+
+设计要点：
+- 队列落库（subtitle_jobs），进程重启不丢；失败可重试，可取消，可暂停。
+- 翻译按句批量走 OpenAI 兼容接口，带限流退避、超时重试、长度截断自动拆分、
+  回显（模型偷懒照抄原文）检测与单独重翻、跨集译文缓存（subtitle_tm）。
+- 进度写到任务行（stage / done_cues / total_cues / message），前端轮询即可。
+- 每条影片只保留一个字幕文件：``<视频同名>.zh.srt``，抽出来的原字幕都在临时目录，用完删除。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import random
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+
+import requests
+
+from .config import TMP_DIR, module_group
+from .db import Database, now_str
+from .groupctx import reset_group, set_group
+from .settings import Settings
+
+logger = logging.getLogger("app.subtitles")
+
+CREATE_NO_WINDOW = 0x08000000
+NO_WINDOW = CREATE_NO_WINDOW if os.name == "nt" else 0
+
+TEXT_CODECS = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text", "microdvd"}
+CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+LETTER_RE = re.compile(r"[^\W\d_]", re.UNICODE)
+TAG_RE = re.compile(r"<[^>]{1,20}>|\{\\[^}]{1,40}\}")
+TIME_RE = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})")
+NUM_LINE_RE = re.compile(r"^\s*[\[\(]?(\d{1,4})[\]\)]?\s*(?:\|\|\||\t|[:：]|\s-\s|\.|\))\s*(.*)$")
+
+
+class SubtitleError(RuntimeError):
+    """kind: rate_limit（限流/网络，可重试）| config（Key/地址问题，需人工）| other。"""
+
+    def __init__(self, message: str, kind: str = "other"):
+        super().__init__(message)
+        self.kind = kind
+
+
+class CanceledError(RuntimeError):
+    pass
+
+
+# --------------------------------------------------------------------- SRT 基础
+@dataclass
+class Cue:
+    index: int
+    start: int          # 毫秒
+    end: int
+    text: str
+    target: str = ""
+    status: str = "pending"   # pending | ok | cached | skipped | echo | failed
+
+
+def _to_ms(hour: str, minute: str, second: str, frac: str) -> int:
+    ms = int(frac.ljust(3, "0")[:3])
+    return ((int(hour) * 60 + int(minute)) * 60 + int(second)) * 1000 + ms
+
+
+def _from_ms(value: int) -> str:
+    value = max(0, int(value))
+    hour, rest = divmod(value, 3600 * 1000)
+    minute, rest = divmod(rest, 60 * 1000)
+    second, ms = divmod(rest, 1000)
+    return f"{hour:02d}:{minute:02d}:{second:02d},{ms:03d}"
+
+
+def parse_srt(text: str) -> list[Cue]:
+    """容错解析：编号缺失、时间轴用点号、BOM、多余空行都能吃。"""
+    raw = str(text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    cues: list[Cue] = []
+    for block in re.split(r"\n{2,}", raw.strip()):
+        lines = [line for line in block.split("\n")]
+        if not lines:
+            continue
+        time_index = -1
+        for i, line in enumerate(lines):
+            if "-->" in line:
+                time_index = i
+                break
+        if time_index < 0:
+            continue
+        match = TIME_RE.findall(lines[time_index])
+        if len(match) < 2:
+            continue
+        start = _to_ms(*match[0])
+        end = _to_ms(*match[1])
+        body = "\n".join(lines[time_index + 1:]).strip()
+        if not body:
+            continue
+        cues.append(Cue(index=len(cues) + 1, start=start, end=end, text=body))
+    return cues
+
+
+def format_srt(cues: list[Cue]) -> str:
+    parts = []
+    for i, cue in enumerate(cues, start=1):
+        body = (cue.target or cue.text).strip() or " "
+        parts.append(
+            f"{i}\n{_from_ms(cue.start)} --> {_from_ms(cue.end)}\n{body}\n"
+        )
+    return "\n".join(parts)
+
+
+def plain_text(text: str) -> str:
+    return TAG_RE.sub("", str(text or "")).replace("&nbsp;", " ").strip()
+
+
+def has_letters(text: str) -> bool:
+    return bool(LETTER_RE.search(plain_text(text)))
+
+
+def is_chinese(text: str) -> bool:
+    body = plain_text(text)
+    letters = [ch for ch in body if LETTER_RE.match(ch) or CJK_RE.match(ch)]
+    if not letters:
+        return False
+    return len(CJK_RE.findall(body)) / len(letters) >= 0.35
+
+
+def plan_batches(cues: list[Cue], max_lines: int = 20, max_chars: int = 1200) -> list[list[Cue]]:
+    batches: list[list[Cue]] = []
+    current: list[Cue] = []
+    chars = 0
+    for cue in cues:
+        length = len(plain_text(cue.text))
+        if current and (len(current) >= max_lines or chars + length > max_chars):
+            batches.append(current)
+            current, chars = [], 0
+        current.append(cue)
+        chars += length
+    if current:
+        batches.append(current)
+    return batches
+
+
+def parse_numbered(text: str, expected: int) -> dict[int, str]:
+    """解析模型返回：支持 `1|||译文`、`1. 译文`、JSON 数组、纯行对齐。"""
+    raw = str(text or "").strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[a-zA-Z]*\n?", "", raw)
+        raw = re.sub(r"\n?```$", "", raw).strip()
+    result: dict[int, str] = {}
+    if raw.startswith("[") or raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                data = data.get("lines") or data.get("subtitles") or []
+            if isinstance(data, list):
+                for pos, item in enumerate(data, start=1):
+                    if isinstance(item, dict):
+                        idx = int(item.get("id") or item.get("index") or pos)
+                        val = str(item.get("text") or item.get("target") or "").strip()
+                    else:
+                        idx, val = pos, str(item).strip()
+                    if val:
+                        result[idx] = val
+                if result:
+                    return result
+        except (ValueError, TypeError):
+            pass
+    lines = [line for line in raw.splitlines() if line.strip()]
+    numbered = {}
+    for line in lines:
+        match = NUM_LINE_RE.match(line)
+        if match:
+            numbered[int(match.group(1))] = match.group(2).strip()
+    if numbered and len(numbered) >= max(1, expected // 2):
+        return numbered
+    if len(lines) == expected and not numbered:
+        return {i: line.strip() for i, line in enumerate(lines, start=1)}
+    return numbered or {}
+
+
+# --------------------------------------------------------------------- 媒体探测
+def _ffmpeg() -> str:
+    return shutil.which("ffmpeg") or "ffmpeg"
+
+
+def _ffprobe() -> str:
+    found = shutil.which("ffprobe")
+    if found:
+        return found
+    candidate = Path(_ffmpeg()).parent / "ffprobe.exe"
+    return str(candidate) if candidate.exists() else "ffprobe"
+
+
+def probe_duration(video: Path) -> float:
+    try:
+        proc = subprocess.run(
+            [_ffprobe(), "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(video)],
+            capture_output=True, text=True, timeout=120, creationflags=NO_WINDOW,
+        )
+        return float(str(proc.stdout).strip() or 0)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return 0.0
+
+
+def list_subtitle_streams(video: Path) -> list[dict]:
+    """返回可抽成文本的字幕流；图形字幕（pgs/dvdsub）不支持，直接忽略。"""
+    try:
+        proc = subprocess.run(
+            [_ffprobe(), "-v", "error", "-select_streams", "s",
+             "-show_entries", "stream=index,codec_name:stream_tags=language,title",
+             "-of", "json", str(video)],
+            capture_output=True, text=True, timeout=120, creationflags=NO_WINDOW,
+        )
+        data = json.loads(proc.stdout or "{}")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return []
+    streams = []
+    for stream in data.get("streams") or []:
+        codec = str(stream.get("codec_name") or "").lower()
+        if codec not in TEXT_CODECS:
+            continue
+        tags = stream.get("tags") or {}
+        streams.append({
+            "index": int(stream.get("index") or 0),
+            "codec": codec,
+            "language": str(tags.get("language") or "").lower(),
+            "title": str(tags.get("title") or ""),
+        })
+    return streams
+
+
+def extract_stream(video: Path, stream_index: int, target: Path) -> bool:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        proc = subprocess.run(
+            [_ffmpeg(), "-y", "-v", "error", "-i", str(video),
+             "-map", f"0:{stream_index}", "-c:s", "srt", str(target)],
+            capture_output=True, text=True, timeout=600, creationflags=NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("抽字幕失败 %s：%s", video.name, exc)
+        return False
+    return proc.returncode == 0 and target.exists() and target.stat().st_size > 0
+
+
+def extract_audio(video: Path, target: Path, start: float = 0, duration: float = 0) -> bool:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [_ffmpeg(), "-y", "-v", "error"]
+    if start:
+        cmd += ["-ss", f"{start:.3f}"]
+    if duration:
+        cmd += ["-t", f"{duration:.3f}"]
+    cmd += ["-i", str(video), "-vn", "-ac", "1", "-ar", "16000",
+            "-c:a", "libmp3lame", "-b:a", "48k", str(target)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800,
+                              creationflags=NO_WINDOW)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("抽音轨失败 %s：%s", video.name, exc)
+        return False
+    return proc.returncode == 0 and target.exists() and target.stat().st_size > 1024
+
+
+# --------------------------------------------------------------------- 翻译器
+class SubtitleTranslator:
+    def __init__(self, db: Database, settings: Settings) -> None:
+        self.db = db
+        self.settings = settings
+        self.session = requests.Session()
+
+    # ------------------------------------------------------------- configuration
+    def config(self) -> dict:
+        def pick(name: str, fallback: str = "") -> str:
+            value = str(self.settings.get(name) or "").strip()
+            if value:
+                return value
+            return str(self.settings.get(fallback) or "").strip() if fallback else ""
+        return {
+            "base": pick("sub_llm_base", "translate_llm_base").rstrip("/"),
+            "key": pick("sub_llm_key", "translate_llm_key"),
+            "model": pick("sub_llm_model", "translate_llm_model") or "gpt-4o-mini",
+        }
+
+    def ready(self) -> bool:
+        conf = self.config()
+        return bool(conf["base"] and conf["key"])
+
+    def asr_config(self) -> dict:
+        def pick(name: str, fallback: str, fallback2: str = "") -> str:
+            value = str(self.settings.get(name) or "").strip()
+            if value:
+                return value
+            for other in (fallback, fallback2):
+                if not other:
+                    continue
+                value = str(self.settings.get(other) or "").strip()
+                if value:
+                    return value
+            return ""
+        # 语音识别留空时复用大模型那套地址/Key（OpenAI、硅基流动、Groq 都是同一入口）
+        return {
+            "base": pick("sub_asr_base", "sub_llm_base", "translate_llm_base").rstrip("/"),
+            "key": pick("sub_asr_key", "sub_llm_key", "translate_llm_key"),
+            "model": str(self.settings.get("sub_asr_model") or "").strip() or "whisper-1",
+            "lang": str(self.settings.get("sub_asr_lang") or "").strip(),
+        }
+
+    def asr_ready(self) -> bool:
+        conf = self.asr_config()
+        return bool(conf["base"] and conf["key"])
+
+    def _proxies(self):
+        proxy = str(self.settings.get("proxy") or "").strip()
+        return {"http": proxy, "https": proxy} if proxy else None
+
+    # ---------------------------------------------------------------- chat 调用
+    def _chat(self, messages: list[dict], max_tokens: int = 1500) -> tuple[str, str]:
+        conf = self.config()
+        if not conf["base"] or not conf["key"]:
+            raise SubtitleError("字幕翻译的大模型接口未配置（地址 / API Key）", "config")
+        url = conf["base"] if conf["base"].endswith("/chat/completions") else f"{conf['base']}/chat/completions"
+        payload = {
+            "model": conf["model"],
+            "temperature": 0,
+            "max_tokens": int(max_tokens),
+            "messages": messages,
+        }
+        last: SubtitleError | None = None
+        for attempt in range(4):
+            try:
+                response = self.session.post(
+                    url, json=payload,
+                    headers={"Authorization": f"Bearer {conf['key']}",
+                             "Content-Type": "application/json"},
+                    timeout=90, proxies=self._proxies(),
+                )
+            except requests.RequestException as exc:
+                last = SubtitleError(f"大模型接口连接失败：{exc}", "rate_limit")
+            else:
+                if response.status_code in (401, 403):
+                    raise SubtitleError("大模型 API Key 无效或无权限（HTTP 401/403）", "config")
+                if response.status_code == 402:
+                    raise SubtitleError("大模型账户余额不足（HTTP 402）", "config")
+                if response.status_code == 429:
+                    last = SubtitleError("大模型接口被限流（HTTP 429）", "rate_limit")
+                elif response.status_code >= 500:
+                    last = SubtitleError(f"大模型接口异常（HTTP {response.status_code}）", "rate_limit")
+                elif response.status_code >= 400:
+                    body = str(response.text or "")[:160]
+                    raise SubtitleError(f"大模型接口拒绝请求（HTTP {response.status_code}）：{body}", "config")
+                else:
+                    try:
+                        data = response.json()
+                        choice = (data.get("choices") or [{}])[0]
+                        text = str((choice.get("message") or {}).get("content") or "")
+                        finish = str(choice.get("finish_reason") or "")
+                    except (ValueError, KeyError, IndexError, TypeError) as exc:
+                        raise SubtitleError("大模型返回格式异常", "other") from exc
+                    text = text.strip()
+                    if not text:
+                        last = SubtitleError("大模型返回空内容", "other")
+                    elif finish == "length":
+                        raise SubtitleError("大模型输出被截断（finish_reason=length）", "truncated")
+                    else:
+                        return text, finish
+            if attempt < 3:
+                time.sleep(min(20, (2 ** attempt) + random.uniform(0, 0.6)))
+        raise last or SubtitleError("大模型调用失败", "rate_limit")
+
+    # ------------------------------------------------------------- 单批翻译
+    def _prompt(self, batch: list[Cue], glossary: str) -> list[dict]:
+        system = (
+            "你是专业影视字幕译者。用户给出编号台词，逐条译成简体中文。硬性要求：\n"
+            "1) 输出行数必须与输入完全一致，每行格式严格为 `编号|||译文`，不要序号重复、不要空行、不要解释；\n"
+            "2) 逐条对应，不合并、不拆分、不省略；口语保持口语，短句保持短句；\n"
+            "3) 人名、品牌名保留原文或通用译名；语气词照译；纯符号/音乐记号原样输出；\n"
+            "4) 禁止把原文照抄当作译文（除纯符号行）。"
+        )
+        if glossary.strip():
+            system += "\n术语表（必须遵守）：\n" + glossary.strip()[:1500]
+        user = "\n".join(f"{i}|||{plain_text(cue.text)}" for i, cue in enumerate(batch, start=1))
+        return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+    def _translate_batch(self, batch: list[Cue], glossary: str, echo_hint: bool = False,
+                         depth: int = 0) -> dict[int, str]:
+        messages = self._prompt(batch, glossary)
+        if echo_hint:
+            messages[1]["content"] += "\n\n注意：上一版把原文照抄了，这次必须真正译成中文。"
+        max_tokens = min(4000, 200 + sum(len(plain_text(c.text)) for c in batch) * 3)
+        try:
+            text, _finish = self._chat(messages, max_tokens)
+        except SubtitleError as exc:
+            if exc.kind == "truncated" and len(batch) > 1 and depth < 4:
+                half = len(batch) // 2
+                merged = self._translate_batch(batch[:half], glossary, echo_hint, depth + 1)
+                tail = self._translate_batch(batch[half:], glossary, echo_hint, depth + 1)
+                merged.update({k + half: v for k, v in tail.items()})
+                return merged
+            if exc.kind in ("config", "rate_limit"):
+                raise
+            if len(batch) > 1 and depth < 4:
+                half = len(batch) // 2
+                merged = self._translate_batch(batch[:half], glossary, echo_hint, depth + 1)
+                tail = self._translate_batch(batch[half:], glossary, echo_hint, depth + 1)
+                merged.update({k + half: v for k, v in tail.items()})
+                return merged
+            raise
+
+        mapping = parse_numbered(text, len(batch))
+        if len(mapping) < len(batch):
+            if len(batch) > 1 and depth < 4:
+                half = len(batch) // 2
+                merged = self._translate_batch(batch[:half], glossary, echo_hint, depth + 1)
+                tail = self._translate_batch(batch[half:], glossary, echo_hint, depth + 1)
+                merged.update({k + half: v for k, v in tail.items()})
+                return merged
+            raise SubtitleError(
+                f"模型只返回 {len(mapping)}/{len(batch)} 条（格式不合规）", "other"
+            )
+        return mapping
+
+    # ------------------------------------------------------------------ 主流程
+    @staticmethod
+    def _norm(text: str) -> str:
+        return re.sub(r"[\s\W_]+", "", str(text or "")).lower()
+
+    def _cache_key(self, source: str) -> str:
+        return hashlib.sha1(("sub\x00" + self._norm(source)).encode("utf-8")).hexdigest()
+
+    def translate(self, cues: list[Cue], progress=None, cancel=None,
+                  part_path: Path | None = None) -> dict:
+        """逐句翻译。progress(done, total, stats) 回调；cancel() 返回 True 时中止。"""
+        stats = {"translated": 0, "cached": 0, "skipped": 0, "echo": 0, "failed": 0}
+        todo: list[Cue] = []
+        for cue in cues:
+            body = plain_text(cue.text)
+            if not has_letters(body):
+                cue.target = body
+                cue.status = "skipped"
+                stats["skipped"] += 1
+            elif is_chinese(body):
+                cue.target = body
+                cue.status = "skipped"
+                stats["skipped"] += 1
+            else:
+                todo.append(cue)
+
+        done_ids = set()
+        if part_path and part_path.exists():
+            try:
+                saved = json.loads(part_path.read_text(encoding="utf-8"))
+                for item in saved.get("done") or []:
+                    pos = int(item.get("i") or 0)
+                    text = str(item.get("t") or "").strip()
+                    if 1 <= pos <= len(cues) and text:
+                        cues[pos - 1].target = text
+                        cues[pos - 1].status = "ok"
+                        done_ids.add(pos)
+            except (ValueError, OSError, TypeError):
+                pass
+
+        pending: list[Cue] = []
+        for cue in todo:
+            if cue.index in done_ids:
+                stats["translated"] += 1
+                continue
+            cached = self.db.tm_get(self._cache_key(cue.text))
+            if cached:
+                cue.target = cached
+                cue.status = "cached"
+                stats["cached"] += 1
+                done_ids.add(cue.index)
+            else:
+                pending.append(cue)
+
+        total = len(cues)
+        batch_lines = max(4, min(60, self.settings.get_int("sub_batch_lines", 20)))
+        batch_chars = max(300, min(4000, self.settings.get_int("sub_batch_chars", 1200)))
+        workers = max(1, min(4, self.settings.get_int("sub_workers", 2)))
+        glossary = str(self.settings.get("sub_glossary") or "")
+        batches = plan_batches(pending, batch_lines, batch_chars)
+
+        lock = threading.Lock()
+        finished = [total - len(pending)]
+
+        def report():
+            if progress:
+                progress(min(total, finished[0]), total, dict(stats))
+
+        def flush_part():
+            if not part_path:
+                return
+            try:
+                payload = {"done": [
+                    {"i": c.index, "t": c.target}
+                    for c in cues if c.target and c.status in ("ok", "cached")
+                ]}
+                tmp = part_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, part_path)
+            except OSError:
+                pass
+
+        def work(batch: list[Cue]) -> None:
+            if cancel and cancel():
+                raise CanceledError()
+            try:
+                mapping = self._translate_batch(batch, glossary)
+            except SubtitleError as exc:
+                if exc.kind in ("config", "rate_limit"):
+                    raise
+                mapping = {}
+            # 回显（照抄原文）单独拎出来重翻一次
+            echoes: list[Cue] = []
+            for pos, cue in enumerate(batch, start=1):
+                value = str(mapping.get(pos) or "").strip()
+                if not value:
+                    cue.status = "failed"
+                    continue
+                if not is_chinese(value) and self._norm(value) == self._norm(cue.text):
+                    echoes.append(cue)
+                    cue.status = "echo"
+                    cue.target = value
+                    continue
+                cue.target = value
+                cue.status = "ok"
+            if echoes:
+                try:
+                    again = self._translate_batch(echoes, glossary, echo_hint=True)
+                except SubtitleError:
+                    again = {}
+                for pos, cue in enumerate(echoes, start=1):
+                    value = str(again.get(pos) or "").strip()
+                    if value and not (not is_chinese(value) and self._norm(value) == self._norm(cue.text)):
+                        cue.target = value
+                        cue.status = "ok"
+                    else:
+                        cue.target = plain_text(cue.text)
+                        cue.status = "echo"
+
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {pool.submit(work, batch): batch for batch in batches}
+                for future in as_completed(futures):
+                    if cancel and cancel():
+                        raise CanceledError()
+                    future.result()
+                    batch = futures[future]
+                    with lock:
+                        for cue in batch:
+                            if cue.status == "ok":
+                                stats["translated"] += 1
+                                self.db.tm_set(self._cache_key(cue.text), cue.text, cue.target)
+                            elif cue.status == "echo":
+                                stats["echo"] += 1
+                            elif cue.status == "failed":
+                                stats["failed"] += 1
+                        finished[0] += len(batch)
+                        flush_part()
+                        report()
+        finally:
+            flush_part()
+
+        if pending and stats["translated"] == 0 and stats["echo"] == 0:
+            raise SubtitleError("全部句子都没翻译成功，检查模型输出格式或换个模型", "other")
+        return stats
+
+    # ---------------------------------------------------------------------- ASR
+    def transcribe(self, video: Path, cancel=None) -> list[Cue]:
+        conf = self.asr_config()
+        if not conf["base"] or not conf["key"]:
+            raise SubtitleError("视频没有内嵌字幕，且未配置语音识别接口", "config")
+        url = conf["base"] if conf["base"].endswith("/audio/transcriptions") else f"{conf['base']}/audio/transcriptions"
+        duration = probe_duration(video)
+        chunk = 900.0
+        pieces = max(1, int((duration + chunk - 1) // chunk)) if duration else 1
+        cues: list[Cue] = []
+        workdir = Path(tempfile.mkdtemp(prefix="sub_asr_", dir=str(TMP_DIR)))
+        try:
+            for piece in range(pieces):
+                if cancel and cancel():
+                    raise CanceledError()
+                start = piece * chunk
+                audio = workdir / f"part{piece}.mp3"
+                if not extract_audio(video, audio, start, chunk if duration else 0):
+                    raise SubtitleError(f"抽取音轨失败（第 {piece + 1} 段）", "other")
+                data = {"model": conf["model"], "response_format": "verbose_json"}
+                if conf["lang"]:
+                    data["language"] = conf["lang"]
+                try:
+                    with audio.open("rb") as handle:
+                        response = self.session.post(
+                            url, data=data,
+                            files={"file": (audio.name, handle, "audio/mpeg")},
+                            headers={"Authorization": f"Bearer {conf['key']}"},
+                            timeout=600, proxies=self._proxies(),
+                        )
+                except requests.RequestException as exc:
+                    raise SubtitleError(f"语音识别连接失败：{exc}", "rate_limit") from exc
+                if response.status_code in (401, 403):
+                    raise SubtitleError("语音识别 API Key 无效（HTTP 401/403）", "config")
+                if response.status_code >= 400:
+                    if response.status_code == 404:
+                        raise SubtitleError(
+                            "语音识别接口不存在（HTTP 404），请在设置里单独填支持 "
+                            "/audio/transcriptions 的 ASR 地址", "config",
+                        )
+                    kind = "rate_limit" if response.status_code == 429 or response.status_code >= 500 else "other"
+                    raise SubtitleError(f"语音识别失败 HTTP {response.status_code}", kind)
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = {"text": response.text}
+                segments = payload.get("segments") or []
+                if segments:
+                    for seg in segments:
+                        body = str(seg.get("text") or "").strip()
+                        if not body:
+                            continue
+                        cues.append(Cue(
+                            index=len(cues) + 1,
+                            start=int((float(seg.get("start") or 0) + start) * 1000),
+                            end=int((float(seg.get("end") or 0) + start) * 1000),
+                            text=body,
+                        ))
+                else:
+                    body = str(payload.get("text") or "").strip()
+                    if body:
+                        cues.append(Cue(
+                            index=len(cues) + 1,
+                            start=int(start * 1000),
+                            end=int((start + (chunk if duration else 60)) * 1000),
+                            text=body,
+                        ))
+                logger.info("语音识别 %s 第 %d/%d 段：%d 条", video.name, piece + 1, pieces, len(cues))
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+        return cues
+
+
+# --------------------------------------------------------------------- 队列管理
+def zh_subtitle_path(video: Path) -> Path:
+    return video.parent / (video.stem + ".zh.srt")
+
+
+class SubtitleManager:
+    """单线程消费 subtitle_jobs；翻译内部按批并发，避免把接口打爆。"""
+
+    def __init__(self, db: Database, settings: Settings, autostart: bool = True) -> None:
+        self.db = db
+        self.settings = settings
+        self.translator = SubtitleTranslator(db, settings)
+        self.lock = threading.RLock()
+        self.stop_event = threading.Event()
+        self.paused = threading.Event()
+        self.paused_reason = ""
+        self.thread: threading.Thread | None = None
+        self.current: int | None = None
+        self.fail_streak = 0
+        if autostart:
+            self.start()
+
+    # ------------------------------------------------------------------ lifecycle
+    def start(self) -> None:
+        if self.thread and self.thread.is_alive():
+            return
+        self.stop_event.clear()
+        self.db.requeue_running_subtitles()
+        self.thread = threading.Thread(target=self._loop, name="subtitles", daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def pause(self, reason: str = "手动暂停") -> str:
+        self.paused.set()
+        self.paused_reason = reason
+        return reason
+
+    def resume(self) -> None:
+        self.paused.clear()
+        self.paused_reason = ""
+
+    def status(self) -> dict:
+        counts = self.db.subtitle_counts()
+        with self.lock:
+            current = self.current
+        job = self.db.get_subtitle_job(current) if current else None
+        return {
+            "counts": counts,
+            "paused": self.paused.is_set(),
+            "paused_reason": self.paused_reason,
+            "current": dict(job) if job else None,
+            "llm": self.translator.ready(),
+            "asr": self.translator.asr_ready(),
+            "queue_running": bool(self.thread and self.thread.is_alive()),
+        }
+
+    # -------------------------------------------------------------------- 入队
+    def enqueue_episode(self, drama_id: int, ep: int, video_path: str, force: bool = False) -> bool:
+        path = Path(str(video_path or ""))
+        if not str(video_path or "").strip() or not path.is_file():
+            return False
+        if zh_subtitle_path(path).exists() and not force:
+            return False
+        return self.db.enqueue_subtitle_job(
+            int(drama_id), int(ep), str(path),
+            force=force or not zh_subtitle_path(path).exists(),
+        )
+
+    def enqueue(self, drama_ids: list[int] | None = None, group: str = "",
+                force: bool = False, limit: int = 0) -> tuple[int, str]:
+        rows = self.pending_episodes(drama_ids=drama_ids, group=group)
+        if not rows:
+            return 0, "没有需要生成字幕的已下载视频"
+        if limit:
+            rows = rows[:limit]
+        queued = 0
+        for row in rows:
+            if self.enqueue_episode(int(row["drama_id"]), int(row["ep"]),
+                                    str(row["file_path"]), force=force):
+                queued += 1
+        message = f"已加入字幕队列 {queued} 条"
+        if not self.translator.ready():
+            message += "；注意：字幕大模型还没配置，只有自带中文字幕的视频能直接出结果"
+        if self.paused.is_set():
+            message += f"（队列仍处于暂停：{self.paused_reason}）"
+        return queued, message
+
+    def pending_episodes(self, drama_ids: list[int] | None = None, group: str = "") -> list[dict]:
+        table = self.db.scope_table(group)
+        params: list = []
+        sql = f"""SELECT e.drama_id,e.ep,e.file_path,e.duration,d.title,d.module
+                  FROM episodes e JOIN {table} d ON d.id=e.drama_id
+                  WHERE e.state='done' AND e.file_path<>''"""
+        if drama_ids:
+            sql += f" AND e.drama_id IN ({','.join('?' for _ in drama_ids)})"
+            params.extend(drama_ids)
+        sql += " ORDER BY d.id DESC, e.ep"
+        rows = [dict(row) for row in self.db.query(sql, params)]
+        busy = self.db.subtitle_job_pairs(["queued", "running"])
+        out = []
+        for row in rows:
+            video = Path(str(row["file_path"]))
+            if not video.is_file():
+                continue
+            if zh_subtitle_path(video).exists():
+                continue
+            if (int(row["drama_id"]), int(row["ep"])) in busy:
+                continue
+            out.append(row)
+        return out
+
+    # ------------------------------------------------------------------ 控制
+    def cancel(self, job_id: int) -> bool:
+        return self.db.cancel_subtitle_job(int(job_id))
+
+    def retry(self, job_id: int | None = None) -> int:
+        return self.db.retry_subtitle_jobs(job_id)
+
+    # ------------------------------------------------------------------- 主循环
+    def _loop(self) -> None:
+        while not self.stop_event.is_set():
+            if self.paused.is_set():
+                self.stop_event.wait(2)
+                continue
+            job = self.db.next_queued_subtitle_job()
+            if not job:
+                self.stop_event.wait(3)
+                continue
+            with self.lock:
+                self.current = int(job["id"])
+            try:
+                self._process(dict(job))
+            except CanceledError:
+                self.db.update_subtitle_job(int(job["id"]), state="canceled",
+                                            message="已取消", finished_at=now_str())
+            except SubtitleError as exc:
+                state = "skipped" if exc.kind == "config" and "未配置" in str(exc) else "failed"
+                self.db.update_subtitle_job(
+                    int(job["id"]), state=state, stage="",
+                    message=str(exc)[:300], error=str(exc)[:500], finished_at=now_str(),
+                )
+                logger.warning("字幕任务失败 id=%s：%s", job["id"], exc)
+                if exc.kind == "config":
+                    self.pause(str(exc)[:80])
+                elif exc.kind == "rate_limit":
+                    self.fail_streak += 1
+                    if self.fail_streak >= 3:
+                        self.pause("连续 3 个字幕任务被限流/网络失败，队列已自动暂停，"
+                                   "检查接口后可点「继续队列」")
+            except Exception as exc:
+                self.db.update_subtitle_job(
+                    int(job["id"]), state="failed", stage="",
+                    message=f"异常：{exc}"[:300], error=str(exc)[:500], finished_at=now_str(),
+                )
+                logger.exception("字幕任务异常 id=%s", job["id"])
+            finally:
+                with self.lock:
+                    self.current = None
+                done = self.db.get_subtitle_job(int(job["id"]))
+                if done is not None and str(done["state"]) == "done":
+                    self.fail_streak = 0
+
+    def _canceled(self, job_id: int) -> bool:
+        if self.stop_event.is_set():
+            return True
+        row = self.db.get_subtitle_job(job_id)
+        return not row or str(row["state"]) == "canceled"
+
+    def _process(self, job: dict) -> None:
+        job_id = int(job["id"])
+        drama_id = int(job["drama_id"])
+        ep = int(job["ep"])
+        video = Path(str(job["video_path"]))
+        current = self.db.get_subtitle_job(job_id)
+        if current is None or str(current["state"]) == "canceled":
+            raise CanceledError()
+        self.db.update_subtitle_job(
+            job_id, state="running", stage="probe", message="检查字幕流…",
+            started_at=now_str(), error="",
+        )
+        if not video.is_file():
+            raise SubtitleError(f"视频文件不存在：{video}", "other")
+
+        drama = self.db.get_drama(drama_id)
+        token = set_group(module_group(str(drama["module"] or ""))) if drama else None
+        tempdir = Path(tempfile.mkdtemp(prefix=f"sub_{job_id}_", dir=str(TMP_DIR)))
+        try:
+            cues: list[Cue] = []
+            source_kind = ""
+            streams = list_subtitle_streams(video)
+            if streams:
+                # 优先中文字幕轨，其次第一条文本轨
+                streams.sort(key=lambda s: (s["language"] not in ("zh", "chi", "zho", "chs", "cht"), s["index"]))
+                out = tempdir / "source.srt"
+                if extract_stream(video, streams[0]["index"], out):
+                    cues = parse_srt(out.read_text(encoding="utf-8", errors="replace"))
+                    source_kind = f"embedded:{streams[0]['codec']}"
+            if not cues and self.translator.asr_ready():
+                self.db.update_subtitle_job(
+                    job_id, stage="asr", message="没有文本字幕，正在语音识别…",
+                )
+                cues = self.translator.transcribe(video, cancel=lambda: self._canceled(job_id))
+                source_kind = "asr"
+            if not cues:
+                if streams:
+                    hint = "视频有字幕轨但没能抽成文本（可能是图形字幕 PGS 或加密）"
+                else:
+                    hint = "视频没有文本字幕" + (
+                        "，语音识别也没出结果" if self.translator.asr_ready()
+                        else "，且未配置语音识别（可在设置里填 ASR 接口）"
+                    )
+                raise SubtitleError(hint, "other")
+            if self._canceled(job_id):
+                raise CanceledError()
+
+            total = len(cues)
+            self.db.update_subtitle_job(
+                job_id, stage="translate", total_cues=total, done_cues=0,
+                source_kind=source_kind,
+                message=f"开始翻译 {total} 句（{source_kind}）",
+            )
+
+            def progress(done: int, tot: int, stats: dict) -> None:
+                if self._canceled(job_id):
+                    raise CanceledError()
+                self.db.update_subtitle_job(
+                    job_id, done_cues=done, total_cues=tot,
+                    message=(f"翻译 {done}/{tot} · 新译 {stats['translated']}"
+                             f" · 缓存 {stats['cached']} · 跳过 {stats['skipped']}"
+                             f" · 回显 {stats['echo']} · 失败 {stats['failed']}"),
+                )
+                if done == tot or done % 50 == 0:
+                    logger.info("字幕进度 %s：%d/%d（新译 %d，缓存 %d，失败 %d）",
+                                video.name, done, tot, stats["translated"],
+                                stats["cached"], stats["failed"])
+
+            part = video.parent / (video.stem + ".zh.part.json")
+            stats = self.translator.translate(
+                cues, progress=progress, cancel=lambda: self._canceled(job_id), part_path=part,
+            )
+            if self._canceled(job_id):
+                raise CanceledError()
+
+            self.db.update_subtitle_job(job_id, stage="write", message="写入中文字幕…")
+            target = zh_subtitle_path(video)
+            temp_out = target.with_suffix(".srt.tmp")
+            temp_out.write_text(format_srt(cues), encoding="utf-8")
+            os.replace(temp_out, target)
+            part.unlink(missing_ok=True)
+            # 只保留中文字幕：清掉同名的其它语言字幕（自己抽的临时文件在 tempdir，已随目录删除）
+            stem = video.with_suffix("")
+            for sibling in stem.parent.glob(stem.name + ".*.srt"):
+                if sibling.name.endswith(".zh.srt") or sibling == target:
+                    continue
+                suffix = sibling.name[len(stem.name):]
+                if re.fullmatch(r"\.[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?\.srt", suffix):
+                    try:
+                        sibling.unlink()
+                    except OSError:
+                        pass
+            message = (f"完成：{total} 句（新译 {stats['translated']} · 缓存 {stats['cached']}"
+                       f" · 跳过 {stats['skipped']} · 回显 {stats['echo']}）")
+            if stats["failed"]:
+                message += f"，{stats['failed']} 句保留原文"
+            self.db.update_subtitle_job(
+                job_id, state="done", stage="", out_path=str(target), done_cues=total,
+                total_cues=total, message=message, finished_at=now_str(),
+            )
+            logger.info("字幕完成 %s：%s", video.name, message)
+        finally:
+            shutil.rmtree(tempdir, ignore_errors=True)
+            if token is not None:
+                reset_group(token)

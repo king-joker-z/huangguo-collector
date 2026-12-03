@@ -1,0 +1,303 @@
+"""字幕流水线：SRT 解析、批量切分、模型返回容错、重试、回声、队列。"""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from app import subtitles
+from app.db import Database
+from app.settings import Settings
+from app.subtitles import (Cue, SubtitleManager, SubtitleTranslator, format_srt,
+                           parse_numbered, parse_srt, plan_batches, zh_subtitle_path)
+
+SRT = """1
+00:00:01,000 --> 00:00:03,500
+Hello there.
+
+2
+00:00:04,200 --> 00:00:06,000
+<i>Where are you going?</i>
+"""
+
+
+class FakeResponse:
+    def __init__(self, status=200, payload=None, text=""):
+        self.status_code = status
+        self._payload = payload
+        self.text = text
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("no json")
+        return self._payload
+
+
+def chat_reply(content: str, finish: str = "stop") -> FakeResponse:
+    return FakeResponse(200, {"choices": [{"message": {"content": content},
+                                           "finish_reason": finish}]})
+
+
+class ParseTests(unittest.TestCase):
+    def test_parse_and_format_roundtrip(self):
+        cues = parse_srt(SRT)
+        self.assertEqual(len(cues), 2)
+        self.assertEqual(cues[0].start, 1000)
+        self.assertEqual(cues[1].end, 6000)
+        self.assertIn("Where are you going?", cues[1].text)
+        out = format_srt(cues)
+        self.assertIn("00:00:01,000 --> 00:00:03,500", out)
+        self.assertEqual(len(parse_srt(out)), 2)
+
+    def test_parse_dot_milliseconds_and_bom(self):
+        text = "\ufeff1\n00:00:01.5 --> 00:00:02.25\nHi\n"
+        cues = parse_srt(text)
+        self.assertEqual(cues[0].start, 1500)
+        self.assertEqual(cues[0].end, 2250)
+
+    def test_plan_batches_respects_limits(self):
+        cues = [Cue(i, i * 1000, i * 1000 + 900, "x" * 30) for i in range(1, 11)]
+        batches = plan_batches(cues, max_lines=4, max_chars=1000)
+        self.assertEqual([len(b) for b in batches], [4, 4, 2])
+        batches = plan_batches(cues, max_lines=99, max_chars=70)
+        self.assertTrue(all(len(b) <= 2 for b in batches))
+
+    def test_parse_numbered_formats(self):
+        self.assertEqual(parse_numbered("1|||你好\n2|||走吧", 2), {1: "你好", 2: "走吧"})
+        self.assertEqual(parse_numbered("1. 你好\n2) 走吧", 2), {1: "你好", 2: "走吧"})
+        self.assertEqual(parse_numbered('["你好", "走吧"]', 2), {1: "你好", 2: "走吧"})
+        self.assertEqual(parse_numbered("```\n1|||好\n```", 1), {1: "好"})
+        self.assertEqual(parse_numbered("你好\n走吧", 2), {1: "你好", 2: "走吧"})
+
+
+class TranslatorTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db = Database(self.root / "t.db")
+        self.settings = Settings(self.db)
+        self.settings.update({
+            "sub_llm_base": "https://api.example.com/v1",
+            "sub_llm_key": "k",
+            "sub_llm_model": "m",
+            "sub_workers": "1",
+            "sub_batch_lines": "10",
+        })
+        self.settings.reload()
+        self.tr = SubtitleTranslator(self.db, self.settings)
+        self.calls = []
+
+    def tearDown(self):
+        self.db.conn.close()
+        self.tmp.cleanup()
+
+    def _session(self, handler):
+        fake = mock.Mock()
+        fake.post.side_effect = handler
+        self.tr.session = fake
+        return fake
+
+    def test_retries_on_429_then_succeeds(self):
+        seq = [FakeResponse(429), chat_reply("1|||你好\n2|||走吧")]
+
+        def handler(url, **kwargs):
+            self.calls.append(kwargs)
+            return seq.pop(0)
+
+        self._session(handler)
+        cues = [Cue(1, 0, 1000, "Hello"), Cue(2, 1000, 2000, "Let's go")]
+        with mock.patch("app.subtitles.time.sleep"):
+            stats = self.tr.translate(cues)
+        self.assertEqual(stats["translated"], 2)
+        self.assertEqual(cues[0].target, "你好")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_truncated_response_is_split(self):
+        def handler(url, **kwargs):
+            user = kwargs["json"]["messages"][1]["content"]
+            self.calls.append(user)
+            lines = [line for line in user.splitlines() if line.strip()]
+            if len(lines) > 2:
+                return chat_reply("1|||好", "length")
+            return chat_reply("\n".join(f"{i + 1}|||译{i + 1}" for i in range(len(lines))))
+
+        self._session(handler)
+        cues = [Cue(i, i * 1000, i * 1000 + 900, f"line{i}") for i in range(1, 5)]
+        stats = self.tr.translate(cues)
+        self.assertEqual(stats["translated"], 4)
+        self.assertTrue(all(c.target.startswith("译") for c in cues))
+
+    def test_echo_is_retried_then_fixed(self):
+        def handler(url, **kwargs):
+            user = kwargs["json"]["messages"][1]["content"]
+            if "上一版把原文照抄" in kwargs["json"]["messages"][1]["content"]:
+                return chat_reply("1|||早上好，警探")
+            return chat_reply("1|||Good morning, detective")
+
+        self._session(handler)
+        cues = [Cue(1, 0, 1000, "Good morning, detective")]
+        stats = self.tr.translate(cues)
+        self.assertEqual(stats["translated"], 1)
+        self.assertEqual(cues[0].target, "早上好，警探")
+
+    def test_echo_twice_keeps_source_and_counts(self):
+        def handler(url, **kwargs):
+            return chat_reply("1|||Good morning")
+
+        self._session(handler)
+        cues = [Cue(1, 0, 1000, "Good morning")]
+        stats = self.tr.translate(cues)
+        self.assertEqual(stats["echo"], 1)
+        self.assertEqual(cues[0].target, "Good morning")
+
+    def test_skips_chinese_and_symbols_and_uses_cache(self):
+        self.assertEqual(self.db.tm_get("nope"), "")
+        cues = [Cue(1, 0, 1000, "已经是中文"), Cue(2, 1000, 2000, "♪"),
+                Cue(3, 2000, 3000, "Hello")]
+        self._session(lambda url, **kw: chat_reply("1|||你好"))
+        stats = self.tr.translate([cues[2]])
+        self.assertEqual(stats["translated"], 1)
+
+        cues2 = [Cue(1, 0, 1000, "Hello")]
+        self._session(lambda url, **kw: (_ for _ in ()).throw(AssertionError("不该再请求")))
+        stats2 = self.tr.translate(cues2)
+        self.assertEqual(stats2["cached"], 1)
+        self.assertEqual(cues2[0].target, "你好")
+
+    def test_asr_falls_back_to_llm_endpoint(self):
+        conf = self.tr.asr_config()
+        self.assertEqual(conf["base"], "https://api.example.com/v1")
+        self.assertEqual(conf["key"], "k")
+        self.assertTrue(self.tr.asr_ready())
+
+    def test_asr_404_is_config_error(self):
+        self.settings.update({"sub_asr_base": "https://asr.example.com/v1",
+                              "sub_asr_key": "a"})
+        self.settings.reload()
+        video = self.root / "v.mp4"
+        video.write_bytes(b"x")
+        fake = mock.Mock()
+        fake.post.return_value = FakeResponse(404)
+        self.tr.session = fake
+        def fake_extract(video, target, start=0, duration=0):
+            Path(target).write_bytes(b"audio")
+            return True
+
+        with mock.patch("app.subtitles.extract_audio", side_effect=fake_extract), \
+             mock.patch("app.subtitles.probe_duration", return_value=30):
+            with self.assertRaises(subtitles.SubtitleError) as ctx:
+                self.tr.transcribe(video)
+        self.assertEqual(ctx.exception.kind, "config")
+        self.assertIn("ASR", str(ctx.exception))
+
+    def test_bad_key_stops_with_config_error(self):
+        self._session(lambda url, **kw: FakeResponse(401))
+        with self.assertRaises(subtitles.SubtitleError) as ctx:
+            self.tr.translate([Cue(1, 0, 1000, "Hello")])
+        self.assertEqual(ctx.exception.kind, "config")
+
+    def test_part_file_resumes(self):
+        part = self.root / "v.zh.part.json"
+        part.write_text(json.dumps({"done": [{"i": 1, "t": "你好"}]}), encoding="utf-8")
+        cues = [Cue(1, 0, 1000, "Hello"), Cue(2, 1000, 2000, "Bye")]
+        self._session(lambda url, **kw: chat_reply("1|||再见"))
+        stats = self.tr.translate(cues, part_path=part)
+        self.assertEqual(cues[0].target, "你好")
+        self.assertEqual(cues[1].target, "再见")
+        self.assertEqual(stats["translated"], 2)
+
+
+class ManagerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db = Database(self.root / "t.db")
+        self.settings = Settings(self.db)
+        self.settings.update({
+            "download_root": str(self.root / "lib"),
+            "sub_llm_base": "https://api.example.com/v1",
+            "sub_llm_key": "k",
+        })
+        self.settings.reload()
+        self.manager = SubtitleManager(self.db, self.settings, autostart=False)
+        self.video = self.root / "Show" / "Show.S01E01.mp4"
+        self.video.parent.mkdir(parents=True, exist_ok=True)
+        self.video.write_bytes(b"fake")
+        self.drama_id, _, _ = self.db.upsert_card({
+            "site_id": "ph_z1", "module": "ph_creator", "title": "Show",
+            "url": "https://x.example.com/view_video.php?viewkey=z1",
+            "total_ep": 1, "tags": [], "badges": [], "source": "ph",
+        })
+        self.db.execute("INSERT INTO episodes(drama_id,ep,state,file_path,duration) VALUES(?,1,'done',?,120)",
+                        (self.drama_id, str(self.video)))
+
+    def tearDown(self):
+        self.db.conn.close()
+        self.tmp.cleanup()
+
+    def test_zh_path_naming(self):
+        self.assertEqual(zh_subtitle_path(self.video).name, "Show.S01E01.zh.srt")
+
+    def test_enqueue_dedupes_and_skips_existing_subtitle(self):
+        self.assertTrue(self.manager.enqueue_episode(self.drama_id, 1, str(self.video)))
+        self.assertFalse(self.manager.enqueue_episode(self.drama_id, 1, str(self.video)))
+        self.assertEqual(self.db.subtitle_counts()["queued"], 1)
+        self.db.update_subtitle_job(self.db.next_queued_subtitle_job()["id"], state="done")
+        zh_subtitle_path(self.video).write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n",
+                                                encoding="utf-8")
+        self.assertFalse(self.manager.enqueue_episode(self.drama_id, 1, str(self.video)))
+
+    def test_pending_excludes_queued_and_subtitled(self):
+        self.assertEqual(len(self.manager.pending_episodes()), 1)
+        self.manager.enqueue_episode(self.drama_id, 1, str(self.video))
+        self.assertEqual(len(self.manager.pending_episodes()), 0)
+
+    def test_retry_moves_failed_back_to_queue(self):
+        self.manager.enqueue_episode(self.drama_id, 1, str(self.video))
+        job_id = int(self.db.next_queued_subtitle_job()["id"])
+        self.db.update_subtitle_job(job_id, state="failed")
+        self.assertEqual(self.manager.retry(job_id), 1)
+        self.assertEqual(self.db.subtitle_counts()["queued"], 1)
+
+    def test_process_fails_cleanly_without_any_subtitle_source(self):
+        self.manager.enqueue_episode(self.drama_id, 1, str(self.video))
+        job = dict(self.db.next_queued_subtitle_job())
+        self.settings.update({"sub_llm_base": "", "sub_llm_key": ""})
+        self.settings.reload()
+        with mock.patch("app.subtitles.list_subtitle_streams", return_value=[]):
+            with self.assertRaises(subtitles.SubtitleError) as ctx:
+                self.manager._process(job)
+        self.assertIn("没有文本字幕", str(ctx.exception))
+        self.assertIn("语音识别", str(ctx.exception))
+
+    def test_process_writes_only_chinese_srt(self):
+        self.manager.enqueue_episode(self.drama_id, 1, str(self.video))
+        job = dict(self.db.next_queued_subtitle_job())
+        streams = [{"index": 2, "codec": "subrip", "language": "en", "title": ""}]
+        other = self.video.parent / "Show.S01E01.en.srt"
+        other.write_text("x", encoding="utf-8")
+
+        def fake_extract(video, index, target):
+            target.write_text(SRT, encoding="utf-8")
+            return True
+
+        self.manager.translator.session = mock.Mock()
+        self.manager.translator.session.post.return_value = chat_reply(
+            "1|||你好\n2|||你要去哪里？"
+        )
+        with mock.patch("app.subtitles.list_subtitle_streams", return_value=streams), \
+             mock.patch("app.subtitles.extract_stream", side_effect=fake_extract):
+            self.manager._process(job)
+        target = zh_subtitle_path(self.video)
+        self.assertTrue(target.is_file())
+        body = target.read_text(encoding="utf-8")
+        self.assertIn("你好", body)
+        self.assertIn("你要去哪里", body)
+        self.assertFalse(other.exists())
+        saved = self.db.get_subtitle_job(job["id"])
+        self.assertEqual(saved["state"], "done")
+        self.assertEqual(int(saved["total_cues"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

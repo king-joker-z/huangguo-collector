@@ -185,6 +185,35 @@ CREATE TABLE IF NOT EXISTS schedules (
     last_message TEXT DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS subtitle_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    drama_id INTEGER NOT NULL,
+    ep INTEGER NOT NULL,
+    video_path TEXT NOT NULL,
+    state TEXT DEFAULT 'queued',
+    stage TEXT DEFAULT '',
+    source_kind TEXT DEFAULT '',
+    total_cues INTEGER DEFAULT 0,
+    done_cues INTEGER DEFAULT 0,
+    out_path TEXT DEFAULT '',
+    message TEXT DEFAULT '',
+    error TEXT DEFAULT '',
+    attempts INTEGER DEFAULT 0,
+    created_at TEXT,
+    updated_at TEXT,
+    started_at TEXT,
+    finished_at TEXT,
+    UNIQUE(drama_id, ep)
+);
+CREATE INDEX IF NOT EXISTS idx_subtitle_jobs_state ON subtitle_jobs(state);
+
+CREATE TABLE IF NOT EXISTS subtitle_tm (
+    hash TEXT PRIMARY KEY,
+    source TEXT,
+    target TEXT,
+    updated_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS scan_marks (
     module TEXT PRIMARY KEY,
     full_at TEXT,
@@ -1890,6 +1919,130 @@ class Database:
         with self._stats_lock:
             self._stats_cache[cache_key] = (now_mono, copy.deepcopy(result))
         return result
+
+    # ------------------------------------------------------------- 字幕任务队列
+    def enqueue_subtitle_job(self, drama_id: int, ep: int, video_path: str,
+                             force: bool = False) -> bool:
+        ts = now_str()
+        row = self.query_one(
+            "SELECT id,state FROM subtitle_jobs WHERE drama_id=? AND ep=?", (drama_id, ep)
+        )
+        if row:
+            state = str(row["state"] or "")
+            if state in ("queued", "running"):
+                return False
+            if state == "done" and not force:
+                return False
+            self.execute(
+                """UPDATE subtitle_jobs SET state='queued',stage='',video_path=?,done_cues=0,
+                   total_cues=0,out_path='',message='排队中',error='',updated_at=?,
+                   started_at=NULL,finished_at=NULL WHERE id=?""",
+                (video_path, ts, int(row["id"])),
+            )
+            return True
+        self.execute(
+            """INSERT INTO subtitle_jobs(drama_id,ep,video_path,state,message,created_at,updated_at)
+               VALUES(?,?,?,'queued','排队中',?,?)""",
+            (drama_id, ep, video_path, ts, ts),
+        )
+        return True
+
+    def subtitle_jobs(self, limit: int = 60, states: list[str] | None = None) -> list[dict]:
+        sql = ("SELECT j.*, d.title AS drama_title, d.module AS drama_module "
+               "FROM subtitle_jobs j LEFT JOIN dramas d ON d.id=j.drama_id")
+        params: list = []
+        if states:
+            sql += f" WHERE j.state IN ({','.join('?' for _ in states)})"
+            params.extend(states)
+        sql += " ORDER BY j.id DESC LIMIT ?"
+        params.append(max(1, min(int(limit or 60), 500)))
+        return [dict(r) for r in self.query(sql, params)]
+
+    def subtitle_job_pairs(self, states: list[str]) -> set[tuple[int, int]]:
+        if not states:
+            return set()
+        rows = self.query(
+            f"SELECT drama_id,ep FROM subtitle_jobs WHERE state IN ({','.join('?' for _ in states)})",
+            states,
+        )
+        return {(int(r["drama_id"]), int(r["ep"])) for r in rows}
+
+    def get_subtitle_job(self, job_id: int) -> sqlite3.Row | None:
+        return self.query_one("SELECT * FROM subtitle_jobs WHERE id=?", (int(job_id),))
+
+    def next_queued_subtitle_job(self) -> sqlite3.Row | None:
+        return self.query_one(
+            "SELECT * FROM subtitle_jobs WHERE state='queued' ORDER BY id LIMIT 1"
+        )
+
+    def update_subtitle_job(self, job_id: int, **fields: Any) -> None:
+        allowed = {
+            "state", "stage", "source_kind", "total_cues", "done_cues", "out_path",
+            "message", "error", "attempts", "started_at", "finished_at",
+        }
+        parts, params = [], []
+        for key, value in fields.items():
+            if key in allowed:
+                parts.append(f"{key}=?")
+                params.append(value)
+        if not parts:
+            return
+        parts.append("updated_at=?")
+        params.append(now_str())
+        params.append(int(job_id))
+        self.execute(f"UPDATE subtitle_jobs SET {', '.join(parts)} WHERE id=?", params)
+
+    def cancel_subtitle_job(self, job_id: int) -> bool:
+        row = self.get_subtitle_job(job_id)
+        if not row:
+            return False
+        if str(row["state"]) in ("done", "canceled"):
+            return False
+        self.update_subtitle_job(int(job_id), state="canceled", message="已取消")
+        return True
+
+    def retry_subtitle_jobs(self, job_id: int | None = None) -> int:
+        params: list = []
+        sql = "UPDATE subtitle_jobs SET state='queued',stage='',message='重试排队中',error='',updated_at=? WHERE state IN ('failed','canceled','skipped')"
+        params.append(now_str())
+        if job_id:
+            sql += " AND id=?"
+            params.append(int(job_id))
+        cur = self.execute(sql, params)
+        return int(cur.rowcount or 0)
+
+    def requeue_running_subtitles(self) -> None:
+        self.execute(
+            """UPDATE subtitle_jobs SET state='queued',stage='',message='程序重启，重新排队',
+               updated_at=? WHERE state='running'""",
+            (now_str(),),
+        )
+
+    def subtitle_counts(self) -> dict:
+        rows = self.query("SELECT state,COUNT(*) AS n FROM subtitle_jobs GROUP BY state")
+        data = {str(r["state"] or ""): int(r["n"] or 0) for r in rows}
+        return {
+            "queued": data.get("queued", 0),
+            "running": data.get("running", 0),
+            "done": data.get("done", 0),
+            "failed": data.get("failed", 0),
+            "canceled": data.get("canceled", 0),
+            "skipped": data.get("skipped", 0),
+            "total": sum(data.values()),
+        }
+
+    def tm_get(self, key: str) -> str:
+        row = self.query_one("SELECT target FROM subtitle_tm WHERE hash=?", (key,))
+        return str(row["target"]) if row else ""
+
+    def tm_set(self, key: str, source: str, target: str) -> None:
+        if not target:
+            return
+        self.execute(
+            """INSERT INTO subtitle_tm(hash,source,target,updated_at) VALUES(?,?,?,?)
+               ON CONFLICT(hash) DO UPDATE SET target=excluded.target,updated_at=excluded.updated_at""",
+            (key, str(source)[:2000], str(target)[:2000], now_str()),
+        )
 
     # ------------------------------------------------------------- scan 覆盖记录
     def scan_mark(self, module: str) -> dict:
