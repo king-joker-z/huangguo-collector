@@ -127,6 +127,41 @@ class TranslatorTests(unittest.TestCase):
         self.assertEqual(stats["translated"], 4)
         self.assertTrue(all(c.target.startswith("译") for c in cues))
 
+    def test_empty_body_with_length_counts_as_truncated(self):
+        """中转站把 token 全花在推理上，正文为空 + finish=length，应按截断处理而不是重试 4 次。"""
+        def handler(url, **kwargs):
+            user = kwargs["json"]["messages"][1]["content"]
+            self.calls.append(user)
+            lines = [line for line in user.splitlines() if line.strip()]
+            if len(lines) > 1:
+                return FakeResponse(200, {"choices": [{"message": {"reasoning_content": "想…"},
+                                                      "finish_reason": "length"}]})
+            return chat_reply("1|||译好了")
+
+        self._session(handler)
+        cues = [Cue(i, i * 1000, i * 1000 + 900, f"line{i}") for i in range(1, 5)]
+        stats = self.tr.translate(cues)
+        self.assertEqual(stats["translated"], 4)
+        self.assertEqual(cues[0].target, "译好了")
+        self.assertEqual(len(self.calls), 7)  # 1 批 + 2 次拆半 + 4 次单行，空正文不空转重试
+
+    def test_failed_batch_falls_back_to_single_lines(self):
+        """整批返回格式不合规时，最终逐句补翻，不把整段留成原文。"""
+        def handler(url, **kwargs):
+            user = kwargs["json"]["messages"][1]["content"]
+            self.calls.append(user)
+            lines = [line for line in user.splitlines() if line.strip()]
+            if len(lines) > 1:
+                return chat_reply("抱歉，我无法处理")
+            return chat_reply(f"1|||第{len(self.calls)}句")
+
+        self._session(handler)
+        cues = [Cue(i, i * 1000, i * 1000 + 900, f"line{i}") for i in range(1, 5)]
+        stats = self.tr.translate(cues)
+        self.assertEqual(stats["translated"], 4)
+        self.assertEqual(stats["failed"], 0)
+        self.assertTrue(all(c.target.startswith("第") for c in cues))
+
     def test_echo_is_retried_then_fixed(self):
         def handler(url, **kwargs):
             user = kwargs["json"]["messages"][1]["content"]

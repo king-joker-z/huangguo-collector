@@ -564,10 +564,13 @@ class SubtitleTranslator:
                     except (ValueError, KeyError, IndexError, TypeError) as exc:
                         raise SubtitleError("大模型返回格式异常", "other") from exc
                     text = text.strip()
+                    # 中转站开思考时，推理 token 也算在 max_tokens 里，会被截成空正文
+                    if finish == "length":
+                        raise SubtitleError(
+                            "大模型输出被截断（finish_reason=length）：正文为空" if not text
+                            else "大模型输出被截断（finish_reason=length）", "truncated")
                     if not text:
                         last = SubtitleError("大模型返回空内容", "other")
-                    elif finish == "length":
-                        raise SubtitleError("大模型输出被截断（finish_reason=length）", "truncated")
                     else:
                         return text, finish
             if attempt < 3:
@@ -593,7 +596,9 @@ class SubtitleTranslator:
         messages = self._prompt(batch, glossary)
         if echo_hint:
             messages[1]["content"] += "\n\n注意：上一版把原文照抄了，这次必须真正译成中文。"
-        max_tokens = min(4000, 200 + sum(len(plain_text(c.text)) for c in batch) * 3)
+        # 中转站即便传 thinking:disabled 仍会返回推理内容，推理 token 与正文共用 max_tokens，
+        # 所以预算要按「固定推理开销 + 每字 4 token」给，宁大勿小（用不到不扣费）。
+        max_tokens = min(8192, 1200 + sum(len(plain_text(c.text)) for c in batch) * 4)
         try:
             text, _finish = self._chat(messages, max_tokens)
         except SubtitleError as exc:
@@ -716,7 +721,26 @@ class SubtitleTranslator:
             except SubtitleError as exc:
                 if exc.kind in ("config", "rate_limit"):
                     raise
+                logger.warning("字幕翻译整批失败（%d 句）：%s，改为逐句重试", len(batch), exc)
                 mapping = {}
+            # 批量还缺的行，逐句补翻一次，别让整段留在原文
+            gaps = [pos for pos in range(1, len(batch) + 1)
+                    if not str(mapping.get(pos) or "").strip()]
+            if gaps:
+                for pos in gaps:
+                    if cancel and cancel():
+                        raise CanceledError()
+                    try:
+                        single = self._translate_batch([batch[pos - 1]], glossary)
+                    except SubtitleError as exc:
+                        if exc.kind in ("config", "rate_limit"):
+                            raise
+                        logger.warning("字幕翻译逐句失败（第 %d/%d 句）：%s",
+                                       pos, len(batch), exc)
+                        continue
+                    value = str(single.get(1) or "").strip()
+                    if value:
+                        mapping[pos] = value
             # 回显（照抄原文）单独拎出来重翻一次
             echoes: list[Cue] = []
             for pos, cue in enumerate(batch, start=1):
