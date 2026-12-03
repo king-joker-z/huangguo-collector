@@ -2,6 +2,7 @@
 import json
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from unittest import mock
 
@@ -389,22 +390,42 @@ class LocalAsrTests(unittest.TestCase):
 
         class Model:
             def transcribe(self, path, **kwargs):
+                self.path = path
                 self.kwargs = kwargs
                 return iter([Seg(0.2, 2.0, " Hello there."), Seg(2.4, 4.0, " Where to?")]), Info()
 
         model = Model()
         seen = []
+        fake_audio = object()
         with mock.patch.object(SubtitleTranslator, "local_installed", return_value=True), \
              mock.patch.object(SubtitleTranslator, "_load_local_model", return_value=model), \
              mock.patch("app.subtitles.extract_audio", side_effect=lambda v, t, *a, **k: (Path(t).write_bytes(b"wav"), True)[1]), \
+             mock.patch("app.subtitles.read_wav_float32", return_value=fake_audio), \
              mock.patch("app.subtitles.probe_duration", return_value=10.0):
             cues = self.tr.transcribe_local(self.video, {"local_model": "small", "lang": ""},
                                             progress=lambda r, n, m: seen.append(n))
         self.assertEqual([c.text for c in cues], ["Hello there.", "Where to?"])
         self.assertEqual((cues[0].start, cues[0].end), (200, 2000))
         self.assertEqual([c.index for c in cues], [1, 2])
+        self.assertIs(model.path, fake_audio)  # 喂 numpy 数组，绕开 pyav
         self.assertEqual(model.kwargs.get("language"), None)
         self.assertTrue(seen)
+
+    def test_read_wav_float32_decodes_and_downmixes(self):
+        import numpy as np
+
+        path = self.root / "a.wav"
+        frames = np.array([1000, -1000, 30000, 30000], dtype="int16").reshape(-1, 2)
+        with wave.open(str(path), "wb") as f:
+            f.setnchannels(2)
+            f.setsampwidth(2)
+            f.setframerate(16000)
+            f.writeframes(frames.tobytes())
+        data = subtitles.read_wav_float32(path)
+        self.assertEqual(data.dtype, np.float32)
+        self.assertEqual(len(data), 2)
+        self.assertAlmostEqual(float(data[0]), 0.0, places=4)
+        self.assertGreater(float(data[1]), 0.0)
 
 
 

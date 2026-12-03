@@ -40,6 +40,18 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 1.12.3 修「本地语音识别失败：open() got an unexpected keyword argument 'metadata_errors'」
+
+faster-whisper 传路径给 `model.transcribe()` 时，内部用 pyav 解码：`av.open(path, metadata_errors="ignore")`。`metadata_errors` 是 pyav 14+ 才有的参数，机器上的 av 版本一旦不是它期望的那个（多环境、Docker 基础镜像换了 av），整批识别就直接 TypeError。
+
+现在不再让 whisper 碰 pyav：
+
+- ffmpeg 已经抽出 16k 单声道 16bit 的 wav，直接用 `wave` + numpy 读成 `float32` 数组喂给 `model.transcribe(np.ndarray)`，绕开 pyav 整条解码链。
+- 顺带更快：同一集（600 秒片源，small/4 线程）识别从 **26.6 秒降到 13.3 秒**（22.6x → 45.2x 实时），少了 pyav 一次重解码。
+- 识别异常现在连堆栈一起写日志（`logger.exception`），不再只有一行 message；识别过程中途抛错也会包成「本地语音识别失败」而不是裸异常。
+
+复测：Malfoid S01E02 清缓存整集重跑 **53 秒**（识别 13.3s + 翻译 59 句），59/59 全译；`POST /api/subtitles/test-asr` 在服务进程里直接返回 8 句。
+
 ## 1.12.2 修「整批句子没翻译、留在原文」
 
 Malfoid S01E02 出现「新译 30 · 29 句保留原文」，根因是中转站的思考模式关不掉：它把 token 先花在 `reasoning_content` 上（实测 30 行批次推理就吃掉 2362 个 token），而原来的 `max_tokens = 200 + 字符数 × 3 ≈ 2900` 刚好卡在线上，正文被截成空串，重试和拆半都救不回来，最后整批落到「保留原文」。

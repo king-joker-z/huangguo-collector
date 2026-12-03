@@ -265,6 +265,32 @@ def extract_stream(video: Path, stream_index: int, target: Path) -> bool:
     return proc.returncode == 0 and target.exists() and target.stat().st_size > 0
 
 
+def read_wav_float32(path: Path):
+    """读 16k 单声道 s16 的 wav 成 numpy 数组。
+
+    faster-whisper 传路径时会走 pyav（av.open(..., metadata_errors=...)），
+    av/pyav 版本一错位就整个识别失败；我们自己用 ffmpeg 抽好的 wav 直接喂数组，
+    绕开 pyav，既稳又省一次解码。
+    """
+    import wave
+
+    import numpy as np
+
+    with wave.open(str(path), "rb") as f:
+        channels = f.getnchannels()
+        width = f.getsampwidth()
+        rate = f.getframerate()
+        raw = f.readframes(f.getnframes())
+    if width != 2:
+        raise SubtitleError(f"音频位深不是 16bit（{width * 8}bit），无法直接识别", "other")
+    if rate != 16000:
+        raise SubtitleError(f"音频采样率不是 16k（{rate}），无法直接识别", "other")
+    data = np.frombuffer(raw, dtype=np.int16).astype("float32") / 32768.0
+    if channels > 1:
+        data = data.reshape(-1, channels).mean(axis=1)
+    return data
+
+
 def extract_audio(video: Path, target: Path, start: float = 0, duration: float = 0,
                   fmt: str = "mp3") -> bool:
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -871,8 +897,9 @@ class SubtitleTranslator:
                 raise SubtitleError(f"抽取音轨失败：{video.name}", "other")
             t0 = time.time()
             try:
+                samples = read_wav_float32(audio)
                 segments, info = model.transcribe(
-                    str(audio),
+                    samples,
                     language=(conf.get("lang") or None),
                     task="transcribe",
                     beam_size=1,
@@ -882,31 +909,38 @@ class SubtitleTranslator:
                     word_timestamps=True,
                 )
             except Exception as exc:
+                logger.exception("本地识别启动失败 %s", video.name)
                 raise SubtitleError(f"本地语音识别失败：{exc}", "other") from exc
             lang = str(getattr(info, "language", "") or "")
             total = float(getattr(info, "duration", 0) or duration or 0)
             words: list = []
             fallback: list[Cue] = []
             last_log = 0.0
-            for seg in segments:
-                if cancel and cancel():
-                    raise CanceledError()
-                seg_words = list(getattr(seg, "words", None) or [])
-                words.extend(seg_words)
-                body = str(getattr(seg, "text", "") or "").strip()
-                if body:
-                    fallback.append(Cue(index=len(fallback) + 1,
-                                        start=int(float(seg.start or 0) * 1000),
-                                        end=int(float(seg.end or 0) * 1000),
-                                        text=body))
-                ratio = min(1.0, float(seg.end or 0) / total) if total else 0.0
-                if progress:
-                    progress(ratio, len(fallback),
-                             f"语音识别 {ratio * 100:.0f}% · {len(fallback)} 句")
-                if time.time() - last_log > 15:
-                    last_log = time.time()
-                    logger.info("本地识别 %s：%.0f%% / %d 句（%.0fs）",
-                                video.name, ratio * 100, len(fallback), time.time() - t0)
+            try:
+                for seg in segments:
+                    if cancel and cancel():
+                        raise CanceledError()
+                    seg_words = list(getattr(seg, "words", None) or [])
+                    words.extend(seg_words)
+                    body = str(getattr(seg, "text", "") or "").strip()
+                    if body:
+                        fallback.append(Cue(index=len(fallback) + 1,
+                                            start=int(float(seg.start or 0) * 1000),
+                                            end=int(float(seg.end or 0) * 1000),
+                                            text=body))
+                    ratio = min(1.0, float(seg.end or 0) / total) if total else 0.0
+                    if progress:
+                        progress(ratio, len(fallback),
+                                 f"语音识别 {ratio * 100:.0f}% · {len(fallback)} 句")
+                    if time.time() - last_log > 15:
+                        last_log = time.time()
+                        logger.info("本地识别 %s：%.0f%% / %d 句（%.0fs）",
+                                    video.name, ratio * 100, len(fallback), time.time() - t0)
+            except SubtitleError:
+                raise
+            except Exception as exc:
+                logger.exception("本地识别中断 %s", video.name)
+                raise SubtitleError(f"本地语音识别失败：{exc}", "other") from exc
             # 词级时间戳拼行：静音断开、单行限长，避免「话说完了字幕还挂着」
             cues = cues_from_words(words) if words else []
             if not cues:
