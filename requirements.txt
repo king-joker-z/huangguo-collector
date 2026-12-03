@@ -6,3 +6,5 @@ lxml>=5.0
 Pillow>=10.0
 cryptography>=42.0
 curl_cffi>=0.7
+# 本地语音识别（字幕功能用；装不上不影响其它功能，只是本地引擎不可用）
+faster-whisper>=1.2

@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "1.11.23"
+VERSION = "1.12.0"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -167,6 +167,9 @@ DEFAULT_SETTINGS = {
     "sub_asr_key": "",
     "sub_asr_model": "whisper-1",
     "sub_asr_lang": "",           # 留空自动识别，可填 zh / en
+    "sub_asr_engine": "auto",     # auto（装了本地就本地）/ local / openai / deepseek
+    "sub_asr_local_model": "small",   # 本地 faster-whisper 模型：tiny/base/small/medium/large-v3
+    "sub_asr_hf_mirror": "https://hf-mirror.com",  # 本地模型下载源
 }
 
 

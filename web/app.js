@@ -1787,7 +1787,8 @@
     let conf = {};
     try { conf = await api('/subtitles/config'); } catch (_) {}
     const s = conf || {};
-    const asrKind = s.asr_kind === 'deepseek' ? 'DeepSeek /v1/tools/asr' : 'OpenAI /audio/transcriptions';
+    const asrKind = s.asr_kind === 'local' ? '本地 Whisper（faster-whisper）'
+      : (s.asr_kind === 'deepseek' ? 'DeepSeek /v1/tools/asr' : 'OpenAI /audio/transcriptions');
     $('#view').innerHTML = `
       <div class="page-head">
         <h1>字幕翻译</h1>
@@ -1819,8 +1820,26 @@
       </div>
 
       <div class="panel">
-        <h2>② 语音识别（视频没有内嵌字幕时）<span class="site-pill ${s.asr_ready ? 'ok' : 'warn'}">${s.asr_ready ? '已配置' : '未配置'}</span></h2>
+        <h2>② 语音识别（视频没有内嵌字幕时）<span class="site-pill ${s.asr_ready ? 'ok' : 'warn'}">${s.asr_ready ? '可用' : '不可用'}</span></h2>
+        <div class="field"><label>识别引擎</label>
+          <select data-sub="asr_engine">
+            <option value="auto" ${(s.asr_engine || 'auto') === 'auto' ? 'selected' : ''}>自动（装了本地就本地，否则云端）</option>
+            <option value="local" ${s.asr_engine === 'local' ? 'selected' : ''}>本地 Whisper（免费 / 离线 / 时间戳准）</option>
+            <option value="openai" ${s.asr_engine === 'openai' ? 'selected' : ''}>云端 OpenAI 兼容 /audio/transcriptions</option>
+            <option value="deepseek" ${s.asr_engine === 'deepseek' ? 'selected' : ''}>DeepSeek /v1/tools/asr</option>
+          </select>
+          <div class="help">当前生效：<b>${h(asrKind)}</b>。本地引擎 ${s.local_installed ? '<b>已安装</b>' : '未安装（需要 <code>pip install faster-whisper</code>）'}；模型 <b>${h(s.asr_local_model || 'small')}</b> ${s.local_model_present ? '已下载' : '未下载（首次识别自动下，约几百 MB）'}。</div>
+        </div>
         <div class="field" style="display:flex;gap:8px">
+          <div style="flex:1"><label>本地模型</label>
+            <select data-sub="asr_local_model">
+              ${(s.local_models || ['small']).map((m) => `<option value="${m}" ${(s.asr_local_model || 'small') === m ? 'selected' : ''}>${m} · ${h((s.local_model_hint || {})[m] || '')}</option>`).join('')}
+            </select></div>
+          <div style="flex:1"><label>模型下载源</label>
+            <input type="text" data-sub="asr_hf_mirror" value="${h(s.asr_hf_mirror || '')}" placeholder="https://hf-mirror.com"></div>
+        </div>
+        <details style="margin:6px 0 8px"><summary class="hint" style="cursor:pointer">云端接口（选了本地引擎就不用填）</summary>
+        <div class="field" style="display:flex;gap:8px;margin-top:8px">
           <div style="flex:1"><label>接口地址</label>
             <input type="text" data-sub="asr_base" value="${h(s.asr_base || '')}" placeholder="留空复用上面的地址"></div>
           <div style="flex:1"><label>模型</label>
@@ -1832,7 +1851,12 @@
           <div style="flex:1"><label>语言</label>
             <input type="text" data-sub="asr_lang" value="${h(s.asr_lang || '')}" placeholder="留空自动（zh / en）"></div>
         </div>
-        <div class="help">当前走：<b>${h(asrKind)}</b>。地址留空时会复用大模型那套；DeepSeek 会自动切 110 秒切片 + 16k WAV（它不给时间戳，字幕时间按字数估算）。想要精确时间轴，就单独填 OpenAI Whisper 或硅基流动 SenseVoice。</div>
+        </details>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button class="btn" data-action="sub-test-asr">测试语音识别（拿 20 秒真音频跑一遍）</button>
+          <span class="hint">本地引擎首次会先下模型，之后都是秒级加载。</span>
+        </div>
+        <div class="site-check" id="sub-asr-result"></div>
       </div>
 
       <div class="panel">
@@ -3232,6 +3256,29 @@
                 + (res.key_set === false ? '｜Key 未填' : '');
             }
             toast('字幕大模型不可用', 'err');
+          }
+        } catch (err) {
+          if (out) out.textContent = `失败：${err.message}`;
+          toast(err.message, 'err');
+        } finally { el.disabled = false; }
+        break;
+      }
+      case 'sub-test-asr': {
+        el.disabled = true;
+        const out = $('#sub-asr-result');
+        if (out) out.textContent = '保存配置并抽 20 秒音频实测中（本地引擎首次要下模型，可能几分钟）…';
+        try {
+          await api('/settings', { method: 'PUT', body: subtitlePayload() });
+          const res = await api('/subtitles/test-asr', { method: 'POST', body: {} });
+          if (res.ok) {
+            if (out) {
+              out.textContent = `可用 · 引擎 ${res.engine} · 模型 ${res.model} · ${res.cues} 句 · ${res.seconds}s`
+                + `｜识别到：${res.text || '（空）'}`;
+            }
+            toast('语音识别可用', 'ok');
+          } else {
+            if (out) out.textContent = `失败：${res.error || '没识别出内容'}（引擎 ${res.engine || '?'}）`;
+            toast('语音识别不可用', 'err');
           }
         } catch (err) {
           if (out) out.textContent = `失败：${err.message}`;

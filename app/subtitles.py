@@ -26,7 +26,7 @@ from pathlib import Path
 
 import requests
 
-from .config import TMP_DIR, module_group
+from .config import DATA_DIR, TMP_DIR, module_group
 from .db import Database, now_str
 from .groupctx import reset_group, set_group
 from .settings import Settings
@@ -42,6 +42,18 @@ LETTER_RE = re.compile(r"[^\W\d_]", re.UNICODE)
 TAG_RE = re.compile(r"<[^>]{1,20}>|\{\\[^}]{1,40}\}")
 TIME_RE = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})")
 NUM_LINE_RE = re.compile(r"^\s*[\[\(]?(\d{1,4})[\]\)]?\s*(?:\|\|\||\t|[:：]|\s-\s|\.|\))\s*(.*)$")
+
+# 本地语音识别（faster-whisper，CPU int8，免费离线，带时间戳）
+LOCAL_MODEL_CHOICES = ("tiny", "base", "small", "medium", "large-v3")
+LOCAL_MODEL_HINT = {
+    "tiny": "~75MB，最慢最不准，只适合试水",
+    "base": "~145MB，快，中文一般",
+    "small": "~480MB，中文可用，默认",
+    "medium": "~1.5GB，更准，慢 2-3 倍",
+    "large-v3": "~3GB，最准，很吃 CPU",
+}
+_MODEL_CACHE: dict[str, object] = {}
+_MODEL_LOCK = threading.Lock()
 
 
 class SubtitleError(RuntimeError):
@@ -313,14 +325,94 @@ class SubtitleTranslator:
             return ""
         # 语音识别留空时复用大模型那套地址/Key（OpenAI、硅基流动、Groq 都是同一入口）
         return {
+            "engine": str(self.settings.get_effective("sub_asr_engine") or "auto").strip().lower(),
             "base": pick("sub_asr_base", "sub_llm_base", "translate_llm_base").rstrip("/"),
             "key": pick("sub_asr_key", "sub_llm_key", "translate_llm_key"),
             "model": str(self.settings.get_effective("sub_asr_model") or "").strip() or "whisper-1",
             "lang": str(self.settings.get_effective("sub_asr_lang") or "").strip(),
+            "local_model": (str(self.settings.get_effective("sub_asr_local_model") or "").strip()
+                            or "small"),
+            "hf_mirror": str(self.settings.get_effective("sub_asr_hf_mirror") or "").strip(),
         }
+
+    # ------------------------------------------------------------- 本地识别引擎
+    @staticmethod
+    def local_dir() -> Path:
+        path = DATA_DIR / "models"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @staticmethod
+    def local_installed() -> bool:
+        try:
+            import importlib.util
+            return importlib.util.find_spec("faster_whisper") is not None
+        except Exception:
+            return False
+
+    def local_model_present(self, size: str) -> bool:
+        name = str(size or "small")
+        root = self.local_dir()
+        for candidate in (root / f"models--Systran--faster-whisper-{name}",
+                          root / f"faster-whisper-{name}",
+                          root / name):
+            if (candidate / "model.bin").exists():
+                return True
+        return False
+
+    def engine_kind(self, conf: dict | None = None) -> str:
+        """实际会用的引擎：local / openai / deepseek。"""
+        conf = conf or self.asr_config()
+        engine = conf.get("engine") or "auto"
+        if engine in ("local", "openai", "deepseek"):
+            return engine
+        # auto：本地引擎装了就用本地（免费、离线、有时间戳）；否则看云端地址
+        if self.local_installed():
+            return "local"
+        return "deepseek" if self._is_deepseek(conf["base"]) else "openai"
+
+    def _load_local_model(self, size: str, mirror: str = "", progress=None):
+        size = str(size or "small")
+        with _MODEL_LOCK:
+            cached = _MODEL_CACHE.get(size)
+            if cached is not None:
+                return cached
+            if not self.local_installed():
+                raise SubtitleError(
+                    "本地语音识别引擎未安装（缺 faster-whisper）。"
+                    "请在镜像/环境里执行 pip install faster-whisper，"
+                    "或把语音识别引擎改成云端接口", "config",
+                )
+            # 国内直连 huggingface.co 常失败，默认走镜像；模型落在 data/models 里，重装不重下
+            endpoint = mirror or os.environ.get("HF_ENDPOINT") or "https://hf-mirror.com"
+            os.environ["HF_ENDPOINT"] = endpoint
+            present = self.local_model_present(size)
+            if not present:
+                logger.info("本地识别模型 %s 未下载，开始从 %s 拉取（首次会久一点）", size, endpoint)
+                if progress:
+                    progress(0.0, 0, f"首次使用，正在下载模型 {size}（{LOCAL_MODEL_HINT.get(size, '')}）")
+            t0 = time.time()
+            try:
+                from faster_whisper import WhisperModel
+            except Exception as exc:
+                raise SubtitleError(f"加载 faster-whisper 失败：{exc}", "config") from exc
+            try:
+                model = WhisperModel(size, device="cpu", compute_type="int8",
+                                     download_root=str(self.local_dir()),
+                                     local_files_only=False)
+            except Exception as exc:
+                raise SubtitleError(
+                    f"加载本地识别模型 {size} 失败：{exc}（模型下载源可改 {endpoint}）", "config",
+                ) from exc
+            _MODEL_CACHE[size] = model
+            logger.info("本地识别模型 %s 就绪，用时 %.1fs%s", size, time.time() - t0,
+                        "" if present else "（含下载）")
+            return model
 
     def asr_ready(self) -> bool:
         conf = self.asr_config()
+        if self.engine_kind(conf) == "local":
+            return self.local_installed()
         return bool(conf["base"] and conf["key"])
 
     def _is_deepseek(self, base: str) -> bool:
@@ -646,11 +738,74 @@ class SubtitleTranslator:
                 return data["text"].strip()
         return ""
 
-    def transcribe(self, video: Path, cancel=None) -> list[Cue]:
+    def transcribe_local(self, video: Path, conf: dict, cancel=None, progress=None) -> list[Cue]:
+        """本地 faster-whisper：CPU int8，整段识别，时间戳来自模型本身。"""
+        size = conf.get("local_model") or "small"
+        model = self._load_local_model(size, conf.get("hf_mirror", ""), progress)
+        duration = probe_duration(video) or 0.0
+        workdir = Path(tempfile.mkdtemp(prefix="sub_local_", dir=str(TMP_DIR)))
+        try:
+            audio = workdir / "all.wav"
+            if not extract_audio(video, audio, 0, 0, fmt="wav"):
+                raise SubtitleError(f"抽取音轨失败：{video.name}", "other")
+            t0 = time.time()
+            try:
+                segments, info = model.transcribe(
+                    str(audio),
+                    language=(conf.get("lang") or None),
+                    task="transcribe",
+                    beam_size=1,
+                    vad_filter=True,
+                    vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 200},
+                    condition_on_previous_text=False,
+                )
+            except Exception as exc:
+                raise SubtitleError(f"本地语音识别失败：{exc}", "other") from exc
+            lang = str(getattr(info, "language", "") or "")
+            total = float(getattr(info, "duration", 0) or duration or 0)
+            cues: list[Cue] = []
+            last_log = 0.0
+            for seg in segments:
+                if cancel and cancel():
+                    raise CanceledError()
+                body = str(getattr(seg, "text", "") or "").strip()
+                if body:
+                    cues.append(Cue(index=len(cues) + 1,
+                                    start=int(float(seg.start or 0) * 1000),
+                                    end=int(float(seg.end or 0) * 1000),
+                                    text=body))
+                ratio = min(1.0, float(seg.end or 0) / total) if total else 0.0
+                if progress:
+                    progress(ratio, len(cues), f"语音识别 {ratio * 100:.0f}% · {len(cues)} 句")
+                if time.time() - last_log > 15:
+                    last_log = time.time()
+                    logger.info("本地识别 %s：%.0f%% / %d 句（%.0fs）",
+                                video.name, ratio * 100, len(cues), time.time() - t0)
+            elapsed = max(0.1, time.time() - t0)
+            logger.info("本地识别完成 %s：%d 句，语言 %s，用时 %.1fs（%.1fx 实时）",
+                        video.name, len(cues), lang or "?", elapsed,
+                        (total / elapsed) if total else 0)
+            if not cues:
+                raise SubtitleError("本地识别没出结果（可能是无人声或纯音乐）", "other")
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+        for pos, cue in enumerate(cues, start=1):
+            cue.index = pos
+        return cues
+
+    def transcribe(self, video: Path, cancel=None, progress=None) -> list[Cue]:
         conf = self.asr_config()
+        kind = self.engine_kind(conf)
+        if kind == "local":
+            if not self.local_installed():
+                raise SubtitleError(
+                    "本地语音识别引擎未安装（缺 faster-whisper），"
+                    "请 pip install faster-whisper 或改用云端 ASR 接口", "config",
+                )
+            return self.transcribe_local(video, conf, cancel=cancel, progress=progress)
         if not conf["base"] or not conf["key"]:
             raise SubtitleError("视频没有内嵌字幕，且未配置语音识别接口", "config")
-        deepseek = self._is_deepseek(conf["base"])
+        deepseek = kind == "deepseek"
         if deepseek:
             url = ""
         else:
@@ -732,6 +887,30 @@ class SubtitleTranslator:
         for pos, cue in enumerate(cues, start=1):
             cue.index = pos
         return cues
+
+    def probe_asr(self, video: Path, seconds: float = 20.0, start: float = 15.0) -> dict:
+        """拿真实视频的一小段跑一遍识别，返回引擎/耗时/识别文本，用来验证可用性。"""
+        kind = self.engine_kind()
+        conf = self.asr_config()
+        workdir = Path(tempfile.mkdtemp(prefix="sub_probe_", dir=str(TMP_DIR)))
+        t0 = time.time()
+        try:
+            clip = workdir / "clip.wav"
+            if not extract_audio(video, clip, start, seconds, fmt="wav"):
+                raise SubtitleError("抽音轨失败，视频可能没有音轨", "other")
+            cues = self.transcribe(clip)
+            text = " ".join(c.text for c in cues).strip()
+            return {
+                "ok": bool(text),
+                "engine": kind,
+                "model": conf.get("local_model") if kind == "local" else conf.get("model"),
+                "cues": len(cues),
+                "seconds": round(time.time() - t0, 1),
+                "text": text[:300],
+                "source": str(video),
+            }
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
 
 
 # --------------------------------------------------------------------- 队列管理
@@ -934,10 +1113,25 @@ class SubtitleManager:
                     cues = parse_srt(out.read_text(encoding="utf-8", errors="replace"))
                     source_kind = f"embedded:{streams[0]['codec']}"
             if not cues and self.translator.asr_ready():
+                kind = self.translator.engine_kind()
+                label = {"local": "本地 Whisper", "deepseek": "DeepSeek ASR"}.get(kind, "云端 ASR")
                 self.db.update_subtitle_job(
-                    job_id, stage="asr", message="没有文本字幕，正在语音识别…",
+                    job_id, stage="asr", message=f"没有文本字幕，用{label}识别中…",
                 )
-                cues = self.translator.transcribe(video, cancel=lambda: self._canceled(job_id))
+                last_tick = [0.0]
+
+                def asr_progress(ratio: float, count: int, text: str) -> None:
+                    now = time.time()
+                    if now - last_tick[0] < 2 and ratio < 1.0:
+                        return
+                    last_tick[0] = now
+                    self.db.update_subtitle_job(
+                        job_id, stage="asr", done_cues=count, message=str(text)[:160],
+                    )
+
+                cues = self.translator.transcribe(
+                    video, cancel=lambda: self._canceled(job_id), progress=asr_progress,
+                )
                 source_kind = "asr"
             if not cues:
                 if streams:

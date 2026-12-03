@@ -186,7 +186,8 @@ class TranslatorTests(unittest.TestCase):
 
     def test_deepseek_asr_chunks_and_spreads(self):
         self.settings.update({"sub_llm_base": "https://api.deepseek.com/v1",
-                              "sub_llm_key": "k"})
+                              "sub_llm_key": "k",
+                              "sub_asr_engine": "deepseek"})
         self.settings.reload()
         video = self.root / "v.mp4"
         video.write_bytes(b"x")
@@ -214,7 +215,8 @@ class TranslatorTests(unittest.TestCase):
 
     def test_asr_404_is_config_error(self):
         self.settings.update({"sub_asr_base": "https://asr.example.com/v1",
-                              "sub_asr_key": "a"})
+                              "sub_asr_key": "a",
+                              "sub_asr_engine": "openai"})
         self.settings.reload()
         video = self.root / "v.mp4"
         video.write_bytes(b"x")
@@ -247,6 +249,87 @@ class TranslatorTests(unittest.TestCase):
         self.assertEqual(cues[0].target, "你好")
         self.assertEqual(cues[1].target, "再见")
         self.assertEqual(stats["translated"], 2)
+
+
+class LocalAsrTests(unittest.TestCase):
+    """本地 faster-whisper 分支：引擎决策、免 Key 可用、时间戳来自模型。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db = Database(self.root / "s.db")
+        self.settings = Settings(self.db)
+        self.tr = SubtitleTranslator(self.db, self.settings)
+        self.video = self.root / "v.mp4"
+        self.video.write_bytes(b"x")
+
+    def tearDown(self):
+        self.db.conn.close()
+        self.tmp.cleanup()
+
+    def test_engine_kind_prefers_local_when_installed(self):
+        with mock.patch.object(SubtitleTranslator, "local_installed", return_value=True):
+            self.assertEqual(self.tr.engine_kind({"engine": "auto", "base": "https://x/v1"}), "local")
+        with mock.patch.object(SubtitleTranslator, "local_installed", return_value=False):
+            self.assertEqual(
+                self.tr.engine_kind({"engine": "auto", "base": "https://api.deepseek.com/v1"}),
+                "deepseek")
+            self.assertEqual(
+                self.tr.engine_kind({"engine": "auto", "base": "https://asr.example.com/v1"}),
+                "openai")
+
+    def test_explicit_engine_wins(self):
+        with mock.patch.object(SubtitleTranslator, "local_installed", return_value=True):
+            self.assertEqual(self.tr.engine_kind({"engine": "openai", "base": "x"}), "openai")
+
+    def test_local_ready_without_any_key(self):
+        self.settings.update({"sub_asr_engine": "local", "sub_asr_base": "", "sub_asr_key": ""})
+        self.settings.reload()
+        with mock.patch.object(SubtitleTranslator, "local_installed", return_value=True):
+            self.assertTrue(self.tr.asr_ready())
+        with mock.patch.object(SubtitleTranslator, "local_installed", return_value=False):
+            self.assertFalse(self.tr.asr_ready())
+
+    def test_local_model_present_detects_snapshot(self):
+        model_dir = SubtitleTranslator.local_dir() / "models--Systran--faster-whisper-small"
+        created = not model_dir.exists()
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "model.bin").write_bytes(b"x")
+        try:
+            self.assertTrue(self.tr.local_model_present("small"))
+        finally:
+            if created:
+                import shutil
+                shutil.rmtree(model_dir, ignore_errors=True)
+
+    def test_transcribe_local_uses_model_timestamps(self):
+        class Seg:
+            def __init__(self, start, end, text):
+                self.start, self.end, self.text = start, end, text
+
+        class Info:
+            language = "en"
+            duration = 10.0
+
+        class Model:
+            def transcribe(self, path, **kwargs):
+                self.kwargs = kwargs
+                return iter([Seg(0.2, 2.0, " Hello there."), Seg(2.4, 4.0, " Where to?")]), Info()
+
+        model = Model()
+        seen = []
+        with mock.patch.object(SubtitleTranslator, "local_installed", return_value=True), \
+             mock.patch.object(SubtitleTranslator, "_load_local_model", return_value=model), \
+             mock.patch("app.subtitles.extract_audio", side_effect=lambda v, t, *a, **k: (Path(t).write_bytes(b"wav"), True)[1]), \
+             mock.patch("app.subtitles.probe_duration", return_value=10.0):
+            cues = self.tr.transcribe_local(self.video, {"local_model": "small", "lang": ""},
+                                            progress=lambda r, n, m: seen.append(n))
+        self.assertEqual([c.text for c in cues], ["Hello there.", "Where to?"])
+        self.assertEqual((cues[0].start, cues[0].end), (200, 2000))
+        self.assertEqual([c.index for c in cues], [1, 2])
+        self.assertEqual(model.kwargs.get("language"), None)
+        self.assertTrue(seen)
+
 
 
 class SettingsScopeTests(unittest.TestCase):
@@ -333,7 +416,9 @@ class ManagerTests(unittest.TestCase):
     def test_process_fails_cleanly_without_any_subtitle_source(self):
         self.manager.enqueue_episode(self.drama_id, 1, str(self.video))
         job = dict(self.db.next_queued_subtitle_job())
-        self.settings.update({"sub_llm_base": "", "sub_llm_key": ""})
+        # 云端没配、本地引擎也当作没装 → 走「什么源都没有」的提示
+        self.settings.update({"sub_llm_base": "", "sub_llm_key": "",
+                              "sub_asr_engine": "openai"})
         self.settings.reload()
         with mock.patch("app.subtitles.list_subtitle_streams", return_value=[]):
             with self.assertRaises(subtitles.SubtitleError) as ctx:

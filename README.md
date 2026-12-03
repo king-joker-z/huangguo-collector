@@ -40,6 +40,24 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 1.12.0 内置本地语音识别（faster-whisper），不依赖任何 ASR 接口
+
+**背景**：大部分片源没有内嵌字幕，必须靠语音识别。云端 `/audio/transcriptions` 走中转站（如 hapiopen.cc）会 404 —— 中转只代理 chat 模型，没有 ASR 路由；DeepSeek 官方 ASR 也不是 OpenAI 那套路径。所以加了本地引擎，装一次就能离线跑。
+
+- **引擎选择**：`自动`（装了 faster-whisper 就本地，否则云端）/ `本地 Whisper` / `云端 OpenAI 兼容` / `DeepSeek /v1/tools/asr`。
+- **本地实现**：`faster-whisper` + `ctranslate2`，CPU int8，整段识别，时间戳来自模型本身（不是按字数估算）。模型落在 `data/models`，重装不重下；下载源默认 `https://hf-mirror.com`（可改）。
+- **模型档位**：tiny / base / small（默认，~480MB）/ medium / large-v3，页面直接标出体积与速度差异。
+- **进度**：识别阶段实时写 `done_cues` 与「语音识别 42% · 37 句」，队列页 2 秒刷新能看到在动，不再是一句「识别中…」。
+- **测试按钮**：「测试语音识别（拿 20 秒真音频跑一遍）」会从库里已下载视频抽 15–35 秒真跑，回显引擎/模型/句数/耗时/识别文本。
+- **镜像**：`requirements.txt` 增加 `faster-whisper>=1.2`；Dockerfile 加 `libgomp1`，并且 faster-whisper 装失败时只降级（构建不失败，本地引擎显示未安装）。
+
+实测（本机 CPU，small int8，162 集库里的真实片源）：
+
+- 《白色运动系 大腿袜》559 秒：识别 4 句（VAD 判定几乎无人声），语言 zh，4.6 秒，直接跳过翻译，写出 `.zh.srt`。
+- 《Pale Blonde Cecelia…》1005 秒：识别 22 句，语言 en，7.5 秒；翻译 22/22（新译 22），合计约 33 秒出中文。
+- Malfoid S01E03 1214 秒：识别 61 句，语言 en，16.9 秒；翻译 61 句（新译 59 / 缓存 2），合计约 58 秒。
+- 「测试语音识别」20 秒片段：11.1 秒返回 `Oh, my God.`
+
 ## 1.11.23 修「点字幕翻译跳回首页」
 
 **根因**：`parseHash()` 里有一份「无参数页面」白名单，1.11.22 新增 `#/subtitles` 时漏加了它，于是 `#/subtitles` 落到 `return { name: 'hub' }` → 每次点侧边栏都跳首页。

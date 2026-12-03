@@ -44,6 +44,7 @@ from .runtime import (
 )
 from .scheduler import format_datetime, next_run_at
 from .scraper import ScrapeError
+from .subtitles import LOCAL_MODEL_CHOICES, LOCAL_MODEL_HINT
 
 router = APIRouter(prefix="/api")
 
@@ -1690,18 +1691,67 @@ def subtitle_config():
     """字幕模块自己的配置（跨分区生效，独立的字幕页用）。"""
     conf = subtitles.translator.config()
     asr = subtitles.translator.asr_config()
+    translator = subtitles.translator
+    kind = translator.engine_kind(asr)
     return ok(
         llm_base=conf["base"], llm_model=conf["model"], llm_key=conf["key"],
-        llm_ready=subtitles.translator.ready(),
+        llm_ready=translator.ready(),
+        asr_engine=asr["engine"], asr_kind=kind,
         asr_base=asr["base"], asr_model=asr["model"], asr_key=asr["key"],
-        asr_lang=asr["lang"], asr_ready=subtitles.translator.asr_ready(),
-        asr_kind="deepseek" if subtitles.translator._is_deepseek(asr["base"]) else "openai",
+        asr_lang=asr["lang"], asr_ready=translator.asr_ready(),
+        asr_local_model=asr["local_model"], asr_hf_mirror=asr["hf_mirror"],
+        local_installed=translator.local_installed(),
+        local_model_present=translator.local_model_present(asr["local_model"]),
+        local_models=list(LOCAL_MODEL_CHOICES), local_model_hint=LOCAL_MODEL_HINT,
         batch_lines=str(settings.get_effective("sub_batch_lines")),
         batch_chars=str(settings.get_effective("sub_batch_chars")),
         workers=str(settings.get_effective("sub_workers")),
         glossary=str(settings.get_effective("sub_glossary") or ""),
         auto=str(settings.get_effective("sub_auto") or "1"),
     )
+
+
+@router.post("/subtitles/test-asr")
+def subtitle_test_asr(payload: dict | None = Body(None)):
+    """实测语音识别：拿库里已下载视频的一小段真跑一遍，返回引擎/耗时/识别文本。"""
+    payload = payload or {}
+    translator = subtitles.translator
+    kind = translator.engine_kind()
+    info = {"engine": kind, "ok": False}
+    if not translator.asr_ready():
+        info["error"] = ("本地引擎未安装（缺 faster-whisper）" if kind == "local"
+                         else "未配置语音识别地址/Key")
+        return ok(**info)
+    video = ""
+    if str(payload.get("video") or "").strip():
+        video = str(payload["video"])
+    else:
+        group = str(payload.get("group") or "")
+        rows = subtitles.pending_episodes(group=group)
+        for row in rows:
+            path = Path(str(row["file_path"]))
+            if path.is_file():
+                video = str(path)
+                break
+        if not video:
+            rows = subtitles.db.query(
+                "SELECT e.file_path FROM episodes e WHERE e.state='done' AND e.file_path<>'' "
+                "ORDER BY e.id DESC LIMIT 20")
+            for row in rows:
+                path = Path(str(row["file_path"]))
+                if path.is_file():
+                    video = str(path)
+                    break
+    if not video:
+        info["error"] = "库里还没有已下载的视频可用来试识别"
+        return ok(**info)
+    try:
+        result = translator.probe_asr(Path(video), seconds=20.0, start=15.0)
+    except Exception as exc:
+        info.update(error=str(exc)[:400], video=video)
+        return ok(**info)
+    info.update(result, video=video)
+    return ok(**info)
 
 
 @router.post("/subtitles/test")
