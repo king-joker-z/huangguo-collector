@@ -1958,6 +1958,16 @@ class Database:
         params.append(max(1, min(int(limit or 60), 500)))
         return [dict(r) for r in self.query(sql, params)]
 
+    def subtitle_job_paths(self, states: list[str]) -> set[str]:
+        """队列里（含正在跑）的视频路径集合，用来按文件去重。"""
+        if not states:
+            return set()
+        rows = self.query(
+            f"SELECT video_path FROM subtitle_jobs WHERE state IN ({','.join('?' for _ in states)})",
+            states,
+        )
+        return {str(r["video_path"]) for r in rows if str(r["video_path"] or "").strip()}
+
     def subtitle_job_pairs(self, states: list[str]) -> set[tuple[int, int]]:
         if not states:
             return set()

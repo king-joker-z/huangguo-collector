@@ -1171,10 +1171,18 @@ class SubtitleManager:
             return False
         if zh_subtitle_path(path).exists() and not force:
             return False
-        return self.db.enqueue_subtitle_job(
+        # 同一个视频文件只允许一个任务在队列里：别的剧集/分集也指向同一路径时不再重复入队
+        busy = self.db.subtitle_job_paths(["queued", "running"])
+        if str(path) in busy:
+            return False
+        queued = self.db.enqueue_subtitle_job(
             int(drama_id), int(ep), str(path),
             force=force or not zh_subtitle_path(path).exists(),
         )
+        if queued:
+            logger.info("字幕入队 %s（剧集 %s 第 %s 集%s）", path.name, drama_id, ep,
+                        "，强制重做" if force else "")
+        return queued
 
     def enqueue(self, drama_ids: list[int] | None = None, group: str = "",
                 force: bool = False, limit: int = 0) -> tuple[int, str]:
@@ -1291,6 +1299,15 @@ class SubtitleManager:
         )
         if not video.is_file():
             raise SubtitleError(f"视频文件不存在：{video}", "other")
+        # 幂等保护：字幕已经在了就别再识别一遍（重复入队/多个入口重复触发都挡住）
+        existing = zh_subtitle_path(video)
+        if existing.exists() and existing.stat().st_size > 20:
+            self.db.update_subtitle_job(
+                job_id, state="done", stage="", out_path=str(existing),
+                message="已存在中文字幕，跳过重复处理", finished_at=now_str(),
+            )
+            logger.info("字幕已存在，跳过 %s", video.name)
+            return
 
         drama = self.db.get_drama(drama_id)
         token = set_group(module_group(str(drama["module"] or ""))) if drama else None
@@ -1373,6 +1390,8 @@ class SubtitleManager:
             temp_out.write_text(format_srt(cues), encoding="utf-8")
             os.replace(temp_out, target)
             part.unlink(missing_ok=True)
+            if not target.exists() or target.stat().st_size <= 20:
+                raise SubtitleError(f"中文字幕没写成功：{target}", "other")
             # 只保留中文字幕：清掉同名的其它语言字幕（自己抽的临时文件在 tempdir，已随目录删除）
             stem = video.with_suffix("")
             for sibling in stem.parent.glob(stem.name + ".*.srt"):

@@ -526,6 +526,30 @@ class ManagerTests(unittest.TestCase):
                                     finished_at="2026-12-03 21:01:30")
         self.assertAlmostEqual(self.db.subtitle_avg_seconds(), 90.0, places=0)
 
+    def test_enqueue_dedupes_by_video_path(self):
+        """同一文件被两部剧引用时，只排一个任务（防止一个文件被反复识别）。"""
+        other_id, _, _ = self.db.upsert_card({
+            "site_id": "ph_z2", "module": "ph_creator", "title": "Show 2",
+            "url": "https://x.example.com/view_video.php?viewkey=z2",
+            "total_ep": 1, "tags": [], "badges": [], "source": "ph",
+        })
+        self.assertTrue(self.manager.enqueue_episode(self.drama_id, 1, str(self.video)))
+        self.assertFalse(self.manager.enqueue_episode(other_id, 1, str(self.video)))
+        self.assertEqual(self.db.subtitle_counts()["queued"], 1)
+
+    def test_process_skips_when_subtitle_already_exists(self):
+        """字幕已在 → 直接 done 跳过，不会再花钱识别一遍。"""
+        zh_subtitle_path(self.video).write_text(
+            "1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
+        self.manager.enqueue_episode(self.drama_id, 1, str(self.video), force=True)
+        job = dict(self.db.next_queued_subtitle_job())
+        with mock.patch("app.subtitles.list_subtitle_streams") as streams:
+            self.manager._process(job)
+        streams.assert_not_called()
+        saved = self.db.get_subtitle_job(job["id"])
+        self.assertEqual(saved["state"], "done")
+        self.assertIn("已存在中文字幕", str(saved["message"]))
+
     def test_process_fails_cleanly_without_any_subtitle_source(self):
         self.manager.enqueue_episode(self.drama_id, 1, str(self.video))
         job = dict(self.db.next_queued_subtitle_job())
