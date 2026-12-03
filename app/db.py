@@ -1958,6 +1958,13 @@ class Database:
         params.append(max(1, min(int(limit or 60), 500)))
         return [dict(r) for r in self.query(sql, params)]
 
+    def subtitle_nospeech_pairs(self) -> set[tuple[int, int]]:
+        """上次判定为「无人声/纯音乐」而跳过的集，普通入队不再重复识别。"""
+        rows = self.query(
+            "SELECT drama_id,ep FROM subtitle_jobs WHERE state='skipped' AND error='nospeech'"
+        )
+        return {(int(r["drama_id"]), int(r["ep"])) for r in rows}
+
     def subtitle_job_paths(self, states: list[str]) -> set[str]:
         """队列里（含正在跑）的视频路径集合，用来按文件去重。"""
         if not states:

@@ -947,11 +947,13 @@ class SubtitleTranslator:
                 cues = fallback
             clamp_cues(cues)
             elapsed = max(0.1, time.time() - t0)
+            if not cues:
+                # 语言检测是拿开头 30 秒硬分类的，纯音乐/无声也会给个标签（常是错的），别当结论报
+                logger.info("本地识别完成 %s：未检测到人声（无字幕行），用时 %.1fs", video.name, elapsed)
+                raise SubtitleError("未检测到人声（可能是纯音乐或无声视频），已跳过", "empty")
             logger.info("本地识别完成 %s：%d 句，语言 %s，用时 %.1fs（%.1fx 实时）",
                         video.name, len(cues), lang or "?", elapsed,
                         (total / elapsed) if total else 0)
-            if not cues:
-                raise SubtitleError("本地识别没出结果（可能是无人声或纯音乐）", "other")
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
         for pos, cue in enumerate(cues, start=1):
@@ -1171,6 +1173,9 @@ class SubtitleManager:
             return False
         if zh_subtitle_path(path).exists() and not force:
             return False
+        # 上次判定「无人声/纯音乐」的，别再自动抓回来重跑 35 秒（要重做请显式强制）
+        if not force and (int(drama_id), int(ep)) in self.db.subtitle_nospeech_pairs():
+            return False
         # 同一个视频文件只允许一个任务在队列里：别的剧集/分集也指向同一路径时不再重复入队
         busy = self.db.subtitle_job_paths(["queued", "running"])
         if str(path) in busy:
@@ -1186,7 +1191,7 @@ class SubtitleManager:
 
     def enqueue(self, drama_ids: list[int] | None = None, group: str = "",
                 force: bool = False, limit: int = 0) -> tuple[int, str]:
-        rows = self.pending_episodes(drama_ids=drama_ids, group=group)
+        rows = self.pending_episodes(drama_ids=drama_ids, group=group, force=force)
         if not rows:
             return 0, "没有需要生成字幕的已下载视频"
         if limit:
@@ -1203,7 +1208,8 @@ class SubtitleManager:
             message += f"（队列仍处于暂停：{self.paused_reason}）"
         return queued, message
 
-    def pending_episodes(self, drama_ids: list[int] | None = None, group: str = "") -> list[dict]:
+    def pending_episodes(self, drama_ids: list[int] | None = None, group: str = "",
+                         force: bool = False) -> list[dict]:
         table = self.db.scope_table(group)
         params: list = []
         sql = f"""SELECT e.drama_id,e.ep,e.file_path,e.duration,d.title,d.module
@@ -1215,6 +1221,7 @@ class SubtitleManager:
         sql += " ORDER BY d.id DESC, e.ep"
         rows = [dict(row) for row in self.db.query(sql, params)]
         busy = self.db.subtitle_job_pairs(["queued", "running"])
+        nospeech = set() if force else self.db.subtitle_nospeech_pairs()
         out = []
         for row in rows:
             video = Path(str(row["file_path"]))
@@ -1222,7 +1229,8 @@ class SubtitleManager:
                 continue
             if zh_subtitle_path(video).exists():
                 continue
-            if (int(row["drama_id"]), int(row["ep"])) in busy:
+            pair = (int(row["drama_id"]), int(row["ep"]))
+            if pair in busy or pair in nospeech:
                 continue
             out.append(row)
         return out
@@ -1252,6 +1260,14 @@ class SubtitleManager:
                 self.db.update_subtitle_job(int(job["id"]), state="canceled",
                                             message="已取消", finished_at=now_str())
             except SubtitleError as exc:
+                if exc.kind == "empty":
+                    # 无人声/纯音乐不是失败，标跳过；普通入队不再反复抓它
+                    self.db.update_subtitle_job(
+                        int(job["id"]), state="skipped", stage="",
+                        message=str(exc)[:300], error="nospeech", finished_at=now_str(),
+                    )
+                    logger.info("字幕跳过 id=%s：%s", job["id"], exc)
+                    continue
                 state = "skipped" if exc.kind == "config" and "未配置" in str(exc) else "failed"
                 self.db.update_subtitle_job(
                     int(job["id"]), state=state, stage="",
@@ -1347,12 +1363,14 @@ class SubtitleManager:
             if not cues:
                 if streams:
                     hint = "视频有字幕轨但没能抽成文本（可能是图形字幕 PGS 或加密）"
+                    kind = "other"
                 else:
                     hint = "视频没有文本字幕" + (
                         "，语音识别也没出结果" if self.translator.asr_ready()
                         else "，且未配置语音识别（可在设置里填 ASR 接口）"
                     )
-                raise SubtitleError(hint, "other")
+                    kind = "empty" if self.translator.asr_ready() else "other"
+                raise SubtitleError(hint, kind)
             if self._canceled(job_id):
                 raise CanceledError()
 

@@ -411,6 +411,27 @@ class LocalAsrTests(unittest.TestCase):
         self.assertEqual(model.kwargs.get("language"), None)
         self.assertTrue(seen)
 
+    def test_no_speech_reports_empty_kind(self):
+        """纯音乐/无声：没有字幕行时报 empty（语言标签不可信，别当失败）。"""
+        class Info:
+            language = "ko"
+            duration = 10.0
+
+        class Model:
+            def transcribe(self, path, **kwargs):
+                return iter([]), Info()
+
+        with mock.patch.object(SubtitleTranslator, "local_installed", return_value=True), \
+             mock.patch.object(SubtitleTranslator, "_load_local_model", return_value=Model()), \
+             mock.patch("app.subtitles.extract_audio", side_effect=lambda v, t, *a, **k: (Path(t).write_bytes(b"wav"), True)[1]), \
+             mock.patch("app.subtitles.read_wav_float32", return_value=object()), \
+             mock.patch("app.subtitles.probe_duration", return_value=10.0):
+            with self.assertRaises(subtitles.SubtitleError) as ctx:
+                self.tr.transcribe_local(self.video, {"local_model": "small", "lang": ""})
+        self.assertEqual(ctx.exception.kind, "empty")
+        self.assertIn("未检测到人声", str(ctx.exception))
+        self.assertNotIn("ko", str(ctx.exception))
+
     def test_read_wav_float32_decodes_and_downmixes(self):
         import numpy as np
 
@@ -549,6 +570,16 @@ class ManagerTests(unittest.TestCase):
         saved = self.db.get_subtitle_job(job["id"])
         self.assertEqual(saved["state"], "done")
         self.assertIn("已存在中文字幕", str(saved["message"]))
+
+    def test_nospeech_pair_is_not_requeued(self):
+        """跳过为「无人声」的集，普通入队不再抓它；强制才重做。"""
+        self.manager.enqueue_episode(self.drama_id, 1, str(self.video))
+        job_id = int(self.db.next_queued_subtitle_job()["id"])
+        self.db.update_subtitle_job(job_id, state="skipped", error="nospeech")
+        self.assertEqual(len(self.manager.pending_episodes()), 0)
+        self.assertFalse(self.manager.enqueue_episode(self.drama_id, 1, str(self.video)))
+        self.assertEqual(len(self.manager.pending_episodes(force=True)), 1)
+        self.assertTrue(self.manager.enqueue_episode(self.drama_id, 1, str(self.video), force=True))
 
     def test_process_fails_cleanly_without_any_subtitle_source(self):
         self.manager.enqueue_episode(self.drama_id, 1, str(self.video))
