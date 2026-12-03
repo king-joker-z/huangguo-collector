@@ -169,6 +169,7 @@ def stats(group: str = ""):
     data = db.stats(ttl=0, group=group)
     data["scan"] = scan.status()
     data["tasks"] = downloads.summary(group=group)
+    data["subtitles"] = subtitles.status()
     return ok(**data)
 
 

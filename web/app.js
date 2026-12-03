@@ -218,7 +218,7 @@
     if (parts[0] === 'hub' || parts[0] === 'home') return { name: 'hub' };
     if (parts[0] === 'module' && parts[1]) return { name: 'module', module: parts[1] };
     if (parts[0] === 'drama' && parts[1]) return { name: 'drama', id: Number(parts[1]) };
-    if (['library', 'updates', 'downloads', 'tags', 'settings', 'subscriptions', 'schedules', 'duplicates', 'scans', 'creators'].includes(parts[0])) return { name: parts[0] };
+    if (['library', 'updates', 'downloads', 'subtitles', 'tags', 'settings', 'subscriptions', 'schedules', 'duplicates', 'scans', 'creators'].includes(parts[0])) return { name: parts[0] };
     return { name: 'hub' };
   }
 
@@ -304,6 +304,9 @@
     const queuedTasks = ((state.activity && state.activity.summary) || {}).queued || 0;
     $('#nav-tasks').textContent = activeTasks + queuedTasks;
     $('#nav-subs').textContent = s.subscriptions || 0;
+    const subCounts = (s.subtitles && s.subtitles.counts) || {};
+    const subBusy = (subCounts.queued || 0) + (subCounts.running || 0);
+    if ($('#nav-subs-n')) $('#nav-subs-n').textContent = subBusy || '';
     $('#nav-dups').textContent = s.duplicates || 0;
     const creatorsCount = $('#nav-creators-count');
     if (creatorsCount) creatorsCount.textContent = (state.creators || []).length || '';
