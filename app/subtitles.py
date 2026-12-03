@@ -285,10 +285,10 @@ class SubtitleTranslator:
     # ------------------------------------------------------------- configuration
     def config(self) -> dict:
         def pick(name: str, fallback: str = "") -> str:
-            value = str(self.settings.get(name) or "").strip()
+            value = str(self.settings.get_effective(name) or "").strip()
             if value:
                 return value
-            return str(self.settings.get(fallback) or "").strip() if fallback else ""
+            return str(self.settings.get_effective(fallback) or "").strip() if fallback else ""
         return {
             "base": pick("sub_llm_base", "translate_llm_base").rstrip("/"),
             "key": pick("sub_llm_key", "translate_llm_key"),
@@ -301,13 +301,13 @@ class SubtitleTranslator:
 
     def asr_config(self) -> dict:
         def pick(name: str, fallback: str, fallback2: str = "") -> str:
-            value = str(self.settings.get(name) or "").strip()
+            value = str(self.settings.get_effective(name) or "").strip()
             if value:
                 return value
             for other in (fallback, fallback2):
                 if not other:
                     continue
-                value = str(self.settings.get(other) or "").strip()
+                value = str(self.settings.get_effective(other) or "").strip()
                 if value:
                     return value
             return ""
@@ -315,8 +315,8 @@ class SubtitleTranslator:
         return {
             "base": pick("sub_asr_base", "sub_llm_base", "translate_llm_base").rstrip("/"),
             "key": pick("sub_asr_key", "sub_llm_key", "translate_llm_key"),
-            "model": str(self.settings.get("sub_asr_model") or "").strip() or "whisper-1",
-            "lang": str(self.settings.get("sub_asr_lang") or "").strip(),
+            "model": str(self.settings.get_effective("sub_asr_model") or "").strip() or "whisper-1",
+            "lang": str(self.settings.get_effective("sub_asr_lang") or "").strip(),
         }
 
     def asr_ready(self) -> bool:
@@ -494,10 +494,10 @@ class SubtitleTranslator:
                 pending.append(cue)
 
         total = len(cues)
-        batch_lines = max(4, min(60, self.settings.get_int("sub_batch_lines", 20)))
-        batch_chars = max(300, min(4000, self.settings.get_int("sub_batch_chars", 1200)))
-        workers = max(1, min(4, self.settings.get_int("sub_workers", 2)))
-        glossary = str(self.settings.get("sub_glossary") or "")
+        batch_lines = max(4, min(60, int(self.settings.get_effective("sub_batch_lines") or 20)))
+        batch_chars = max(300, min(4000, int(self.settings.get_effective("sub_batch_chars") or 1200)))
+        workers = max(1, min(4, int(self.settings.get_effective("sub_workers") or 2)))
+        glossary = str(self.settings.get_effective("sub_glossary") or "")
         batches = plan_batches(pending, batch_lines, batch_chars)
 
         lock = threading.Lock()

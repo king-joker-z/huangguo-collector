@@ -40,6 +40,26 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 1.11.22 修「字幕大模型明明是通的却显示不可用」+ 字幕独立成页
+
+**根因**：设置页保存时前端 `gurl()` 会带 `?group=film`，于是 `sub_llm_*` 被写成 `film/sub_llm_base`；而 `/subtitles/test` 与后台线程没有分区上下文，`settings.get()` 只读全局键 → 读到空 → 判「未配置」。翻译功能其实一次都没被调用过。
+
+**修复**：
+
+- `Settings.get_effective()`：当前分区 → 全局 → 任意分区，取第一个非空。字幕的地址/Key/模型/批量/术语/ASR 全部改用它，分区怎么存都能读到。
+- `/subtitles/test` 改成诊断式返回：`base / url / model / key_set / finish / error`，失败时直接显示实际请求地址、模型名、是否缺 Key，不再只有一句「不可用」。
+- 新增 `GET /subtitles/config` 返回跨分区生效值，字幕页用它回填。
+
+**独立模块**：侧边栏新增「字幕翻译」页（`#/subtitles`），设置页只留一个入口按钮。
+
+- ① 大模型：地址/模型/Key + 测试连接（显示真实请求地址与返回）
+- ② 语音识别：显示当前走 `DeepSeek /v1/tools/asr` 还是 `OpenAI /audio/transcriptions`
+- ③ 批量与术语 + 自动生成开关
+- ④ 队列：概要、进度条、取消、暂停/继续、重试失败、最近 80 行字幕日志
+- 该页保存走全局键（不带 group），以后不会再出现「按分区存、按全局读」的问题。
+
+单测新增 2 例分区读取（`film/...` 存的配置在无分区上下文时也能读到），字幕合计 23 例。
+
 ## 1.11.21 适配 DeepSeek（翻译 + ASR）
 
 - **模型名**：DeepSeek V4.1 Flash 的正式 API 名是 `deepseek-flash`，不是 `deepseek-v4.1-flash`；旧名 `deepseek-v4-flash` 仍被接受并路由到 V4.1 Flash。地址 `https://api.deepseek.com/v1`。

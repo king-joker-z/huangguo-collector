@@ -1684,23 +1684,49 @@ def subtitle_resume():
     return ok(message="已继续", subtitles=subtitles.status())
 
 
+@router.get("/subtitles/config")
+def subtitle_config():
+    """字幕模块自己的配置（跨分区生效，独立的字幕页用）。"""
+    conf = subtitles.translator.config()
+    asr = subtitles.translator.asr_config()
+    return ok(
+        llm_base=conf["base"], llm_model=conf["model"], llm_key=conf["key"],
+        llm_ready=subtitles.translator.ready(),
+        asr_base=asr["base"], asr_model=asr["model"], asr_key=asr["key"],
+        asr_lang=asr["lang"], asr_ready=subtitles.translator.asr_ready(),
+        asr_kind="deepseek" if subtitles.translator._is_deepseek(asr["base"]) else "openai",
+        batch_lines=str(settings.get_effective("sub_batch_lines")),
+        batch_chars=str(settings.get_effective("sub_batch_chars")),
+        workers=str(settings.get_effective("sub_workers")),
+        glossary=str(settings.get_effective("sub_glossary") or ""),
+        auto=str(settings.get_effective("sub_auto") or "1"),
+    )
+
+
 @router.post("/subtitles/test")
 def subtitle_test():
-    """用一句话实测大模型接口，顺便报告 ASR 是否配置。"""
+    """实测大模型：把地址/模型/HTTP 状态都摊开，失败时能直接看出卡在哪一步。"""
     translator = subtitles.translator
-    if not translator.ready():
-        return ok(ok=False, error="未配置大模型接口（地址 / API Key）",
-                  asr=translator.asr_ready(), model="")
+    conf = translator.config()
+    info = {
+        "base": conf["base"], "model": conf["model"],
+        "key_set": bool(conf["key"]), "asr": translator.asr_ready(),
+    }
+    if not conf["base"] or not conf["key"]:
+        info.update(ok=False, error="未配置大模型地址或 API Key")
+        return ok(**info)
+    url = conf["base"] if conf["base"].endswith("/chat/completions") else f"{conf['base']}/chat/completions"
+    info["url"] = url
     try:
-        text, _finish = translator._chat([
+        text, finish = translator._chat([
             {"role": "system", "content": "把用户这句话翻译成简体中文，只输出译文。"},
             {"role": "user", "content": "Good morning, detective."},
-        ], 80)
+        ], 120)
     except Exception as exc:
-        return ok(ok=False, error=str(exc)[:300], asr=translator.asr_ready(),
-                  model=translator.config()["model"])
-    return ok(ok=bool(text), sample=text[:120], asr=translator.asr_ready(),
-              model=translator.config()["model"])
+        info.update(ok=False, error=str(exc)[:400], finish="")
+        return ok(**info)
+    info.update(ok=bool(text), sample=text[:200], finish=finish)
+    return ok(**info)
 
 
 @router.get("/subtitles/logs")

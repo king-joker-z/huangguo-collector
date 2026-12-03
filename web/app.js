@@ -232,6 +232,7 @@
     if (r.name === 'hub') document.title = '导航 · 黄果媒体库';
     else if (r.name === 'drama') document.title = `${state.detail ? state.detail.title : '剧集详情'} · 黄果媒体库`;
     else if (r.name === 'downloads') document.title = '下载队列 · 黄果媒体库';
+    else if (r.name === 'subtitles') document.title = '字幕翻译 · 黄果媒体库';
     else if (r.name === 'updates') document.title = '更新提醒 · 黄果媒体库';
     else if (r.name === 'tags') document.title = '标签管理 · 黄果媒体库';
     else if (r.name === 'settings') document.title = '设置 · 黄果媒体库';
@@ -1778,6 +1779,91 @@
   }
 
   // ----------------------------------------------------------------- settings
+  // ------------------------------------------------------------- 字幕翻译（独立页）
+  async function renderSubtitlesView() {
+    let conf = {};
+    try { conf = await api('/subtitles/config'); } catch (_) {}
+    const s = conf || {};
+    const asrKind = s.asr_kind === 'deepseek' ? 'DeepSeek /v1/tools/asr' : 'OpenAI /audio/transcriptions';
+    $('#view').innerHTML = `
+      <div class="page-head">
+        <h1>字幕翻译</h1>
+        <p>抽内嵌字幕（没有就语音识别）→ 大模型逐句译成中文 → 只保留 <code>&lt;视频&gt;.zh.srt</code>。配置跨分区生效。</p>
+        <div class="right">
+          <button class="btn" data-action="sub-save">保存配置</button>
+          <button class="btn pri" data-action="subtitle-queue">生成全部缺失字幕</button>
+        </div>
+      </div>
+      <div class="summary-row" id="subtitle-summary"><span>读取中…</span></div>
+
+      <div class="panel" style="margin-top:12px">
+        <h2>① 大模型（翻译）<span class="site-pill ${s.llm_ready ? 'ok' : 'warn'}">${s.llm_ready ? '已配置' : '未配置'}</span></h2>
+        <div class="field">
+          <label>接口地址</label>
+          <input type="text" data-sub="llm_base" value="${h(s.llm_base || '')}" placeholder="https://api.deepseek.com/v1">
+        </div>
+        <div class="field" style="display:flex;gap:8px">
+          <div style="flex:1"><label>模型名</label>
+            <input type="text" data-sub="llm_model" value="${h(s.llm_model || '')}" placeholder="deepseek-flash"></div>
+          <div style="flex:1"><label>API Key</label>
+            <input type="password" data-sub="llm_key" value="${h(s.llm_key || '')}" placeholder="sk-..."></div>
+        </div>
+        <div class="help">DeepSeek：地址 <code>https://api.deepseek.com/v1</code>，模型 <code>deepseek-flash</code>（V4.1 Flash 的正式 API 名；<code>deepseek-v4.1-flash</code> 会 400）。检测到 deepseek 地址会自动关思考模式。留空则复用设置页里那套 OpenAI 兼容配置。</div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+          <button class="btn sm" data-action="sub-test">测试连接</button>
+          <span class="help" id="subtitle-test-result" style="margin:0"></span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>② 语音识别（视频没有内嵌字幕时）<span class="site-pill ${s.asr_ready ? 'ok' : 'warn'}">${s.asr_ready ? '已配置' : '未配置'}</span></h2>
+        <div class="field" style="display:flex;gap:8px">
+          <div style="flex:1"><label>接口地址</label>
+            <input type="text" data-sub="asr_base" value="${h(s.asr_base || '')}" placeholder="留空复用上面的地址"></div>
+          <div style="flex:1"><label>模型</label>
+            <input type="text" data-sub="asr_model" value="${h(s.asr_model || '')}" placeholder="whisper-1 / FunAudioLLM/SenseVoiceSmall"></div>
+        </div>
+        <div class="field" style="display:flex;gap:8px">
+          <div style="flex:1"><label>API Key</label>
+            <input type="password" data-sub="asr_key" value="${h(s.asr_key || '')}" placeholder="留空复用上面的 Key"></div>
+          <div style="flex:1"><label>语言</label>
+            <input type="text" data-sub="asr_lang" value="${h(s.asr_lang || '')}" placeholder="留空自动（zh / en）"></div>
+        </div>
+        <div class="help">当前走：<b>${h(asrKind)}</b>。地址留空时会复用大模型那套；DeepSeek 会自动切 110 秒切片 + 16k WAV（它不给时间戳，字幕时间按字数估算）。想要精确时间轴，就单独填 OpenAI Whisper 或硅基流动 SenseVoice。</div>
+      </div>
+
+      <div class="panel">
+        <h2>③ 批量与术语</h2>
+        <div class="switch-row"><div><div class="label">新下载自动生成中文字幕</div><div class="desc">下载完成后自动进队列</div></div><button class="switch ${s.auto !== '0' ? 'on' : ''}" data-sub="auto"></button></div>
+        <div class="field"><label>每批句数 / 每批字符 / 并发</label>
+          <div style="display:flex;gap:8px">
+            <input type="number" min="4" max="60" data-sub="batch_lines" value="${h(s.batch_lines || '20')}">
+            <input type="number" min="300" max="4000" data-sub="batch_chars" value="${h(s.batch_chars || '1200')}">
+            <input type="number" min="1" max="4" data-sub="workers" value="${h(s.workers || '2')}">
+          </div>
+          <div class="help">句数越少越稳越慢；并发高更容易被限流。</div>
+        </div>
+        <div class="field"><label>术语表（一行一个：原名=译名）</label>
+          <textarea data-sub="glossary" rows="4" placeholder="原名=译名，一行一个">${h(s.glossary || '')}</textarea>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>④ 队列与日志</h2>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+          <button class="btn sm" data-action="subtitle-retry">重试失败 / 已取消</button>
+          <button class="btn sm" data-action="subtitle-pause">暂停队列</button>
+          <button class="btn sm" data-action="subtitle-resume">继续队列</button>
+          <span class="hint" style="align-self:center">进度每 2 秒自动刷新</span>
+        </div>
+        <div id="subtitle-board"><div class="hint">读取中…</div></div>
+        <details style="margin-top:10px"><summary class="hint" style="cursor:pointer">字幕运行日志（最近 80 行）</summary>
+          <pre id="subtitle-log" style="max-height:260px;overflow:auto;font-size:11px;line-height:1.6;color:var(--dim);white-space:pre-wrap"></pre>
+        </details>
+      </div>`;
+    setTimeout(() => { loadSubtitleBoard(); }, 20);
+  }
+
   async function renderSettingsView() {
     await loadHealth();
     try { state.settings = (await api(gurl('/settings'))).settings || {}; } catch (_) {}
@@ -1880,36 +1966,9 @@
             <button class="btn sm" data-action="translate-all">翻译全部标题</button>
           </div>
           <div class="panel">
-            <h2>字幕翻译（AI）</h2>
-            <div class="switch-row"><div><div class="label">新下载自动生成中文字幕</div><div class="desc">下载完成后自动进队列：抽内嵌字幕 → 译成中文 → 写 &lt;视频&gt;.zh.srt</div></div><button class="switch ${s.sub_auto !== '0' ? 'on' : ''}" data-switch="sub_auto"></button></div>
-            <div class="field" style="margin-top:10px"><label>字幕大模型（留空复用上面的 OpenAI 兼容配置）</label>
-              <input type="text" data-setting="sub_llm_base" value="${h(s.sub_llm_base || '')}" placeholder="https://api.deepseek.com/v1">
-              <input type="text" data-setting="sub_llm_model" value="${h(s.sub_llm_model || '')}" placeholder="deepseek-flash / deepseek-v4-pro">
-              <input type="password" data-setting="sub_llm_key" value="${h(s.sub_llm_key || '')}" placeholder="API Key">
-              <div class="help">DeepSeek：地址填 https://api.deepseek.com/v1，模型名填 <b>deepseek-flash</b>（V4.1 Flash 的正式 API 名，不叫 deepseek-v4.1-flash）。检测到 DeepSeek 地址会自动关闭思考模式，逐句翻译更快更省。</div>
-            </div>
-            <div class="field"><label>每批句数 / 每批字符 / 并发</label>
-              <div style="display:flex;gap:8px">
-                <input type="number" min="4" max="60" data-setting="sub_batch_lines" value="${h(s.sub_batch_lines || '20')}">
-                <input type="number" min="300" max="4000" data-setting="sub_batch_chars" value="${h(s.sub_batch_chars || '1200')}">
-                <input type="number" min="1" max="4" data-setting="sub_workers" value="${h(s.sub_workers || '2')}">
-              </div>
-              <div class="help">句数越少越稳、越慢；并发越高越容易被限流。</div>
-            </div>
-            <div class="field"><label>术语表（一行一个：原名=译名）</label>
-              <textarea data-setting="sub_glossary" rows="3" placeholder="OnlyFans= OnlyFans&#10;Hey=嘿">${h(s.sub_glossary || '')}</textarea>
-            </div>
-            <div class="field"><label>语音识别（视频没有内嵌字幕时用；地址/Key 留空则复用上面的，模型按需改）</label>
-              <input type="text" data-setting="sub_asr_base" value="${h(s.sub_asr_base || '')}" placeholder="https://api.openai.com/v1（留空复用）">
-              <input type="text" data-setting="sub_asr_model" value="${h(s.sub_asr_model || 'whisper-1')}" placeholder="whisper-1 / SenseVoiceSmall">
-              <input type="password" data-setting="sub_asr_key" value="${h(s.sub_asr_key || '')}" placeholder="ASR API Key（留空复用）">
-              <input type="text" data-setting="sub_asr_lang" value="${h(s.sub_asr_lang || '')}" placeholder="语言，留空自动（zh / en）">
-            </div>
-            <div class="help">流程：优先抽内嵌文本字幕（图形字幕 PGS 不支持）→ 没有就语音识别 → 大模型逐句译中文。DeepSeek 用户把 ASR 地址/Key 留空即可：会自动走 <code>/v1/tools/asr</code>（110 秒切片、16k WAV，返回无时间戳，按字数铺时间轴）。翻译失败的句子保留原文并在任务里标出来；同一句译文会缓存复用，重跑不重复花钱。</div>
-            <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
-              <button class="btn sm" data-action="subtitle-test">测试大模型</button>
-              <span class="help" id="subtitle-test-result" style="margin:0"></span>
-            </div>
+            <h2>字幕翻译</h2>
+            <p class="hint">抽内嵌字幕 / 语音识别 → 大模型译中文 → 只保留 <code>.zh.srt</code>。配置、队列、进度和日志都已独立成页面。</p>
+            <button class="btn" data-action="open-subtitles">打开字幕翻译 →</button>
           </div>
           <div class="panel">
             <h2>运行状态</h2>
@@ -1944,34 +2003,30 @@
             <div class="hint" id="nfo-rebuild-status"></div>
             <div class="hint" id="art-refresh-status"></div>
           </div>
-          <div class="panel" style="margin-top:14px">
-            <h2>字幕队列</h2>
-            <div class="summary-row" id="subtitle-summary"><span>加载中…</span></div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0">
-              <button class="btn sm pri" data-action="subtitle-queue">生成全部缺失字幕</button>
-              <button class="btn sm" data-action="subtitle-retry">重试失败 / 已取消</button>
-              <button class="btn sm" data-action="subtitle-pause">暂停队列</button>
-              <button class="btn sm" data-action="subtitle-resume">继续队列</button>
-            </div>
-            <div id="subtitle-board"><div class="hint">读取中…</div></div>
-            <details style="margin-top:10px"><summary class="hint" style="cursor:pointer">字幕运行日志（最近 60 行）</summary>
-              <pre id="subtitle-log" style="max-height:220px;overflow:auto;font-size:11px;line-height:1.6;color:var(--dim);white-space:pre-wrap"></pre>
-            </details>
-          </div>
           <div class="panel" style="margin-top:14px;color:var(--dim);font-size:11px;line-height:1.8">
             本地采集器，仅用于个人媒体库整理。请遵守站点条款与当地法律法规，不要公开传播下载内容。
           </div>
         </div>
       </div>`;
-    setTimeout(() => { loadSubtitleBoard(); }, 30);
   }
 
-  // 字幕队列面板：概要 + 任务列表 + 日志，设置页停留期间每 2 秒刷新
+  // 字幕队列面板：概要 + 任务列表 + 日志，字幕页停留期间每 2 秒刷新
   let subtitleTimer = null;
   const SUB_STATE_LABEL = {
     queued: '排队', running: '进行中', done: '完成', failed: '失败',
     canceled: '已取消', skipped: '跳过',
   };
+
+  function subtitlePayload() {
+    const payload = {};
+    $$('[data-sub]').forEach((el) => {
+      if (el.dataset.sub === 'auto') return;
+      payload['sub_' + el.dataset.sub] = el.value;
+    });
+    const auto = $('[data-sub="auto"]');
+    if (auto) payload.sub_auto = auto.classList.contains('on') ? '1' : '0';
+    return payload;
+  }
 
   function subtitleJobRow(job) {
     const label = SUB_STATE_LABEL[job.state] || job.state;
@@ -2020,7 +2075,7 @@
         ? jobs.slice(0, 30).map(subtitleJobRow).join('')
         : '<div class="hint">还没有字幕任务。点上面「生成全部缺失字幕」，或到影片详情里单独生成。</div>';
       try {
-        const log = await api(gurl('/subtitles/logs?lines=60'));
+        const log = await api(gurl('/subtitles/logs?lines=80'));
         const pre = $('#subtitle-log');
         if (pre) pre.textContent = (log.lines || []).join('\n') || '（暂无字幕日志）';
       } catch (_) {}
@@ -3146,21 +3201,35 @@
         }
         break;
       }
-      case 'subtitle-test': {
+      case 'open-subtitles': navigate('/subtitles'); break;
+      case 'sub-save': {
+        el.disabled = true;
+        try {
+          await api('/settings', { method: 'PUT', body: subtitlePayload() });
+          toast('字幕配置已保存', 'ok');
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'sub-test': {
         el.disabled = true;
         const out = $('#subtitle-test-result');
-        if (out) out.textContent = '保存配置并测试中…';
+        if (out) out.textContent = '保存配置并请求中…';
         try {
-          const payload = {};
-          $$('[data-setting]').forEach((input) => { payload[input.dataset.setting] = input.value; });
-          await api(gurl('/settings'), { method: 'PUT', body: payload });
-          const res = await api(gurl('/subtitles/test'), { method: 'POST', body: {} });
-          if (out) {
-            out.textContent = res.ok
-              ? `可用（${res.model}）：${res.sample}｜语音识别${res.asr ? '已配置' : '未配置'}`
-              : `不可用：${res.error || '未知原因'}`;
+          await api('/settings', { method: 'PUT', body: subtitlePayload() });
+          const res = await api('/subtitles/test', { method: 'POST', body: {} });
+          if (res.ok) {
+            if (out) out.textContent = `可用 · 模型 ${res.model} · 返回：${res.sample}`;
+            toast('字幕大模型可用', 'ok');
+          } else {
+            if (out) {
+              out.textContent = `失败：${res.error || '未知原因'}`
+                + (res.url ? `｜实际请求 ${res.url}` : '')
+                + (res.model ? `｜模型 ${res.model}` : '')
+                + (res.key_set === false ? '｜Key 未填' : '');
+            }
+            toast('字幕大模型不可用', 'err');
           }
-          toast(res.ok ? '字幕大模型可用' : '字幕大模型不可用', res.ok ? 'ok' : 'err');
         } catch (err) {
           if (out) out.textContent = `失败：${err.message}`;
           toast(err.message, 'err');
@@ -3705,6 +3774,8 @@
       await renderUpdatesView();
     } else if (r.name === 'downloads') {
       await renderDownloadsView();
+    } else if (r.name === 'subtitles') {
+      await renderSubtitlesView();
     } else if (r.name === 'tags') {
       await renderTagsView();
     } else if (r.name === 'subscriptions') {

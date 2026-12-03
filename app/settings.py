@@ -51,6 +51,27 @@ class Settings:
                 return value
             return fallback
 
+    def get_effective(self, key: str, default: str | None = None) -> str:
+        """全局型功能（如字幕）用：当前分区 → 全局 → 任意分区，取第一个非空。
+
+        设置页保存时带 ``?group=xx``，会写成 ``xx/key``；字幕任务在后台线程里跑，
+        分区上下文不一定一致，所以不能只读当前分区。
+        """
+        fallback = DEFAULT_SETTINGS.get(key, default if default is not None else "")
+        with self.lock:
+            group_key = self._resolve_group(None)
+            if group_key:
+                value = self._data.get(f"{group_key}/{key}")
+                if value:
+                    return value
+            value = self._data.get(key)
+            if value:
+                return value
+            for storage_key in sorted(self._data):
+                if storage_key.endswith("/" + key) and self._data[storage_key]:
+                    return self._data[storage_key]
+            return fallback
+
     def get_int(self, key: str, default: int = 0, group: str | None = None) -> int:
         try:
             return int(float(self.get(key, str(default), group=group)))

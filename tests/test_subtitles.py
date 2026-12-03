@@ -249,6 +249,35 @@ class TranslatorTests(unittest.TestCase):
         self.assertEqual(stats["translated"], 2)
 
 
+class SettingsScopeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self.tmp.name) / "s.db")
+        self.settings = Settings(self.db)
+
+    def tearDown(self):
+        self.db.conn.close()
+        self.tmp.cleanup()
+
+    def test_effective_reads_group_value_without_group_context(self):
+        self.settings.update({"sub_llm_base": "https://api.deepseek.com/v1",
+                              "sub_llm_model": "deepseek-flash",
+                              "sub_llm_key": "sk-x"}, group="film")
+        # 后台线程/接口没有分区上下文时也要读得到（这正是「明明是通的却显示未配置」的原因）
+        self.assertEqual(self.settings.get_effective("sub_llm_base"),
+                         "https://api.deepseek.com/v1")
+        self.assertEqual(self.settings.get_effective("sub_llm_model"), "deepseek-flash")
+        self.assertEqual(self.settings.get_effective("sub_llm_key"), "sk-x")
+        self.assertEqual(self.settings.get("sub_llm_base"), "")   # 普通 get 仍按分区语义
+
+    def test_effective_prefers_global_then_any(self):
+        self.settings.update({"sub_workers": "3"}, group="original")
+        self.settings.update({"sub_workers": "2"})
+        self.assertEqual(self.settings.get_effective("sub_workers"), "2")
+        self.settings.update({"sub_workers": ""})
+        self.assertEqual(self.settings.get_effective("sub_workers"), "3")
+
+
 class ManagerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
