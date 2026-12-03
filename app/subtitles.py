@@ -287,6 +287,91 @@ def extract_audio(video: Path, target: Path, start: float = 0, duration: float =
     return proc.returncode == 0 and target.exists() and target.stat().st_size > 1024
 
 
+# ------------------------------------------------------- 词级时间戳 → 字幕行
+def _join_words(parts: list[str]) -> str:
+    text = ""
+    for raw in parts:
+        word = str(raw or "")
+        if not word.strip():
+            continue
+        if not text:
+            text = word.strip()
+        elif word.startswith(" ") or text.endswith(" "):
+            text += word
+        elif CJK_RE.search(word) or CJK_RE.search(text[-1]):
+            text += word.strip()
+        else:
+            text += " " + word.strip()
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def cues_from_words(words, max_chars: int = 42, max_seconds: float = 7.0,
+                    gap: float = 1.0) -> list[Cue]:
+    """把 whisper 的词级时间戳拼成一行行字幕。
+
+    whisper 经常把隔着十几秒沉默的两句话塞进同一个 segment，直接用 segment
+    的 start/end 会出现「话说完了字幕还挂着」。这里按词切：静音超过 ``gap``、
+    单行超过 ``max_seconds`` 或字符数超过 ``max_chars`` 就断行。
+    """
+    lines: list[tuple[float, float, str]] = []
+    buf: list[str] = []
+    start = end = 0.0
+
+    def flush() -> None:
+        nonlocal buf, start, end
+        if buf:
+            text = _join_words(buf)
+            if text:
+                lines.append((start, end, text))
+        buf = []
+        start = end = 0.0
+
+    for item in words:
+        word = str(getattr(item, "word", "") or "")
+        if not word.strip():
+            continue
+        w_start = float(getattr(item, "start", 0.0) or 0.0)
+        w_end = float(getattr(item, "end", w_start) or w_start)
+        w_end = max(w_end, w_start + 0.05)
+        if not buf:
+            buf, start, end = [word], w_start, w_end
+            continue
+        too_long = (w_start - end) >= gap or (w_end - start) > max_seconds
+        too_wide = len(_join_words(buf)) + len(word.strip()) > max_chars
+        if too_long or too_wide:
+            flush()
+            buf, start, end = [word], w_start, w_end
+        else:
+            buf.append(word)
+            end = max(end, w_end)
+    flush()
+    # 单个字的碎片并回上一行（间隔 2 秒内），避免出现孤零零一个「都」
+    merged: list[tuple[float, float, str]] = []
+    for start_s, end_s, text in lines:
+        if (merged and len(text) <= 1
+                and start_s - merged[-1][1] <= 2.0
+                and len(merged[-1][2]) + len(text) <= max_chars):
+            prev = merged[-1]
+            merged[-1] = (prev[0], max(prev[1], end_s), prev[2] + text)
+        else:
+            merged.append((start_s, end_s, text))
+    return [Cue(index=i, start=int(s * 1000), end=int(e * 1000), text=t)
+            for i, (s, e, t) in enumerate(merged, start=1)]
+
+
+def clamp_cues(cues: list[Cue], max_seconds: float = 10.0) -> None:
+    """保险：任何一行超过 ``max_seconds`` 就按字数收紧尾部，并避免压住下一行。"""
+    for pos, cue in enumerate(cues):
+        limit = max_seconds
+        char_hint = max(1.5, min(limit, len(cue.text) * 0.32 + 0.8))
+        if cue.end - cue.start > char_hint * 1000:
+            cue.end = cue.start + int(min(char_hint, limit) * 1000)
+        if pos + 1 < len(cues):
+            nxt = cues[pos + 1].start
+            if cue.end > nxt - 60:
+                cue.end = max(cue.start + 400, nxt - 60)
+
+
 # --------------------------------------------------------------------- 翻译器
 class SubtitleTranslator:
     def __init__(self, db: Database, settings: Settings) -> None:
@@ -332,6 +417,8 @@ class SubtitleTranslator:
             "lang": str(self.settings.get_effective("sub_asr_lang") or "").strip(),
             "local_model": (str(self.settings.get_effective("sub_asr_local_model") or "").strip()
                             or "small"),
+            "local_threads": str(self.settings.get_effective("sub_asr_threads") or "0").strip(),
+            "local_workers": str(self.settings.get_effective("sub_asr_workers") or "2").strip(),
             "hf_mirror": str(self.settings.get_effective("sub_asr_hf_mirror") or "").strip(),
         }
 
@@ -371,10 +458,17 @@ class SubtitleTranslator:
             return "local"
         return "deepseek" if self._is_deepseek(conf["base"]) else "openai"
 
-    def _load_local_model(self, size: str, mirror: str = "", progress=None):
+    def _load_local_model(self, size: str, mirror: str = "", progress=None,
+                          threads: int = 0, workers: int = 1):
         size = str(size or "small")
+        threads = int(threads or 0)
+        if threads <= 0:
+            # 多路并发时把 CPU 核数按路数切开，避免两个实例各抢满 16 核互相拖慢
+            cpus = os.cpu_count() or 4
+            threads = max(1, cpus // max(1, int(workers or 1)))
+        cache_key = f"{size}/{threads}"
         with _MODEL_LOCK:
-            cached = _MODEL_CACHE.get(size)
+            cached = _MODEL_CACHE.get(cache_key)
             if cached is not None:
                 return cached
             if not self.local_installed():
@@ -399,12 +493,13 @@ class SubtitleTranslator:
             try:
                 model = WhisperModel(size, device="cpu", compute_type="int8",
                                      download_root=str(self.local_dir()),
+                                     cpu_threads=int(threads or 0),
                                      local_files_only=False)
             except Exception as exc:
                 raise SubtitleError(
                     f"加载本地识别模型 {size} 失败：{exc}（模型下载源可改 {endpoint}）", "config",
                 ) from exc
-            _MODEL_CACHE[size] = model
+            _MODEL_CACHE[cache_key] = model
             logger.info("本地识别模型 %s 就绪，用时 %.1fs%s", size, time.time() - t0,
                         "" if present else "（含下载）")
             return model
@@ -741,7 +836,9 @@ class SubtitleTranslator:
     def transcribe_local(self, video: Path, conf: dict, cancel=None, progress=None) -> list[Cue]:
         """本地 faster-whisper：CPU int8，整段识别，时间戳来自模型本身。"""
         size = conf.get("local_model") or "small"
-        model = self._load_local_model(size, conf.get("hf_mirror", ""), progress)
+        model = self._load_local_model(size, conf.get("hf_mirror", ""), progress,
+                                       int(conf.get("local_threads") or 0),
+                                       int(conf.get("local_workers") or 1))
         duration = probe_duration(video) or 0.0
         workdir = Path(tempfile.mkdtemp(prefix="sub_local_", dir=str(TMP_DIR)))
         try:
@@ -758,29 +855,39 @@ class SubtitleTranslator:
                     vad_filter=True,
                     vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 200},
                     condition_on_previous_text=False,
+                    word_timestamps=True,
                 )
             except Exception as exc:
                 raise SubtitleError(f"本地语音识别失败：{exc}", "other") from exc
             lang = str(getattr(info, "language", "") or "")
             total = float(getattr(info, "duration", 0) or duration or 0)
-            cues: list[Cue] = []
+            words: list = []
+            fallback: list[Cue] = []
             last_log = 0.0
             for seg in segments:
                 if cancel and cancel():
                     raise CanceledError()
+                seg_words = list(getattr(seg, "words", None) or [])
+                words.extend(seg_words)
                 body = str(getattr(seg, "text", "") or "").strip()
                 if body:
-                    cues.append(Cue(index=len(cues) + 1,
-                                    start=int(float(seg.start or 0) * 1000),
-                                    end=int(float(seg.end or 0) * 1000),
-                                    text=body))
+                    fallback.append(Cue(index=len(fallback) + 1,
+                                        start=int(float(seg.start or 0) * 1000),
+                                        end=int(float(seg.end or 0) * 1000),
+                                        text=body))
                 ratio = min(1.0, float(seg.end or 0) / total) if total else 0.0
                 if progress:
-                    progress(ratio, len(cues), f"语音识别 {ratio * 100:.0f}% · {len(cues)} 句")
+                    progress(ratio, len(fallback),
+                             f"语音识别 {ratio * 100:.0f}% · {len(fallback)} 句")
                 if time.time() - last_log > 15:
                     last_log = time.time()
                     logger.info("本地识别 %s：%.0f%% / %d 句（%.0fs）",
-                                video.name, ratio * 100, len(cues), time.time() - t0)
+                                video.name, ratio * 100, len(fallback), time.time() - t0)
+            # 词级时间戳拼行：静音断开、单行限长，避免「话说完了字幕还挂着」
+            cues = cues_from_words(words) if words else []
+            if not cues:
+                cues = fallback
+            clamp_cues(cues)
             elapsed = max(0.1, time.time() - t0)
             logger.info("本地识别完成 %s：%d 句，语言 %s，用时 %.1fs（%.1fx 实时）",
                         video.name, len(cues), lang or "?", elapsed,
@@ -886,6 +993,7 @@ class SubtitleTranslator:
             shutil.rmtree(workdir, ignore_errors=True)
         for pos, cue in enumerate(cues, start=1):
             cue.index = pos
+        clamp_cues(cues)
         return cues
 
     def probe_asr(self, video: Path, seconds: float = 20.0, start: float = 15.0) -> dict:
@@ -919,7 +1027,7 @@ def zh_subtitle_path(video: Path) -> Path:
 
 
 class SubtitleManager:
-    """单线程消费 subtitle_jobs；翻译内部按批并发，避免把接口打爆。"""
+    """多线程消费 subtitle_jobs（默认 2 路，可配），翻译内部再按批并发。"""
 
     def __init__(self, db: Database, settings: Settings, autostart: bool = True) -> None:
         self.db = db
@@ -929,20 +1037,37 @@ class SubtitleManager:
         self.stop_event = threading.Event()
         self.paused = threading.Event()
         self.paused_reason = ""
-        self.thread: threading.Thread | None = None
-        self.current: int | None = None
+        self.threads: list[threading.Thread] = []
+        self.currents: set[int] = set()
         self.fail_streak = 0
         if autostart:
             self.start()
 
     # ------------------------------------------------------------------ lifecycle
+    def _worker_count(self) -> int:
+        try:
+            raw = int(float(self.settings.get_effective("sub_asr_workers") or 2))
+        except (TypeError, ValueError):
+            raw = 2
+        cpus = os.cpu_count() or 2
+        return max(1, min(raw, 4, max(1, cpus // 2)))
+
+    def _alive(self) -> bool:
+        return any(t.is_alive() for t in self.threads)
+
     def start(self) -> None:
-        if self.thread and self.thread.is_alive():
+        if self._alive():
             return
         self.stop_event.clear()
         self.db.requeue_running_subtitles()
-        self.thread = threading.Thread(target=self._loop, name="subtitles", daemon=True)
-        self.thread.start()
+        count = self._worker_count()
+        self.threads = [
+            threading.Thread(target=self._loop, name=f"subtitles-{i + 1}", daemon=True)
+            for i in range(count)
+        ]
+        for thread in self.threads:
+            thread.start()
+        logger.info("字幕队列启动，%d 路并发", count)
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -959,16 +1084,26 @@ class SubtitleManager:
     def status(self) -> dict:
         counts = self.db.subtitle_counts()
         with self.lock:
-            current = self.current
-        job = self.db.get_subtitle_job(current) if current else None
+            currents = sorted(self.currents)
+        jobs = []
+        for job_id in currents:
+            row = self.db.get_subtitle_job(job_id)
+            if row:
+                jobs.append(dict(row))
+        avg = self.db.subtitle_avg_seconds()
+        queued = int(counts.get("queued") or 0)
         return {
             "counts": counts,
             "paused": self.paused.is_set(),
             "paused_reason": self.paused_reason,
-            "current": dict(job) if job else None,
+            "current": jobs[0] if jobs else None,
+            "currents": jobs,
+            "workers": len(self.threads),
+            "avg_seconds": round(avg, 1),
+            "eta_seconds": int(avg * queued / max(1, len(self.threads))) if avg and queued else 0,
             "llm": self.translator.ready(),
             "asr": self.translator.asr_ready(),
-            "queue_running": bool(self.thread and self.thread.is_alive()),
+            "queue_running": self._alive(),
         }
 
     # -------------------------------------------------------------------- 入队
@@ -1039,12 +1174,12 @@ class SubtitleManager:
             if self.paused.is_set():
                 self.stop_event.wait(2)
                 continue
-            job = self.db.next_queued_subtitle_job()
+            job = self.db.claim_next_subtitle_job()
             if not job:
                 self.stop_event.wait(3)
                 continue
             with self.lock:
-                self.current = int(job["id"])
+                self.currents.add(int(job["id"]))
             try:
                 self._process(dict(job))
             except CanceledError:
@@ -1072,10 +1207,11 @@ class SubtitleManager:
                 logger.exception("字幕任务异常 id=%s", job["id"])
             finally:
                 with self.lock:
-                    self.current = None
+                    self.currents.discard(int(job["id"]))
                 done = self.db.get_subtitle_job(int(job["id"]))
                 if done is not None and str(done["state"]) == "done":
-                    self.fail_streak = 0
+                    with self.lock:
+                        self.fail_streak = 0
 
     def _canceled(self, job_id: int) -> bool:
         if self.stop_event.is_set():

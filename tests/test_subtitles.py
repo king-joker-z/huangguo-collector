@@ -251,6 +251,47 @@ class TranslatorTests(unittest.TestCase):
         self.assertEqual(stats["translated"], 2)
 
 
+class CueBuildTests(unittest.TestCase):
+    """词级时间戳拼行：静音断开、单行限长，避免字幕挂在画面上不走。"""
+
+    class W:
+        def __init__(self, start, end, word):
+            self.start, self.end, self.word = start, end, word
+
+    def _words(self, items):
+        return [self.W(s, e, w) for s, e, w in items]
+
+    def test_gap_splits_cues(self):
+        words = self._words([(0.0, 0.5, " Hello"), (0.6, 1.0, " there."),
+                             (8.0, 8.5, " Bye"), (8.6, 9.0, " now.")])
+        cues = subtitles.cues_from_words(words)
+        self.assertEqual(len(cues), 2)
+        self.assertEqual(cues[0].text, "Hello there.")
+        self.assertEqual(cues[0].end, 1000)
+        self.assertEqual(cues[1].start, 8000)
+
+    def test_long_segment_is_split(self):
+        words = self._words([(i * 3.0, i * 3.0 + 2.8, f" word{i}") for i in range(6)])
+        cues = subtitles.cues_from_words(words, max_seconds=7.0)
+        self.assertGreater(len(cues), 1)
+        self.assertTrue(all(c.end - c.start <= 7200 for c in cues))
+
+    def test_char_limit_splits_cjk(self):
+        words = self._words([(i * 0.3, i * 0.3 + 0.3, "字") for i in range(60)])
+        cues = subtitles.cues_from_words(words, max_chars=20)
+        self.assertTrue(all(len(c.text) <= 20 for c in cues))
+
+    def test_clamp_cues_trims_lingering_line(self):
+        cues = [Cue(1, 7320, 170980, "都不用像以前那样打过来")]
+        subtitles.clamp_cues(cues)
+        self.assertLess(cues[0].end - cues[0].start, 11000)
+
+    def test_clamp_cues_respects_next_cue(self):
+        cues = [Cue(1, 0, 30000, "Hello"), Cue(2, 5000, 6000, "Bye")]
+        subtitles.clamp_cues(cues)
+        self.assertLessEqual(cues[0].end, 5000)
+
+
 class LocalAsrTests(unittest.TestCase):
     """本地 faster-whisper 分支：引擎决策、免 Key 可用、时间戳来自模型。"""
 
@@ -412,6 +453,22 @@ class ManagerTests(unittest.TestCase):
         self.db.update_subtitle_job(job_id, state="failed")
         self.assertEqual(self.manager.retry(job_id), 1)
         self.assertEqual(self.db.subtitle_counts()["queued"], 1)
+
+    def test_claim_next_job_is_exclusive(self):
+        self.manager.enqueue_episode(self.drama_id, 1, str(self.video))
+        first = self.db.claim_next_subtitle_job()
+        second = self.db.claim_next_subtitle_job()
+        self.assertIsNotNone(first)
+        self.assertIsNone(second)
+        self.assertEqual(self.db.subtitle_counts()["running"], 1)
+
+    def test_avg_seconds_from_finished_jobs(self):
+        self.manager.enqueue_episode(self.drama_id, 1, str(self.video))
+        job_id = int(self.db.next_queued_subtitle_job()["id"])
+        self.db.update_subtitle_job(job_id, state="done",
+                                    started_at="2026-12-03 21:00:00",
+                                    finished_at="2026-12-03 21:01:30")
+        self.assertAlmostEqual(self.db.subtitle_avg_seconds(), 90.0, places=0)
 
     def test_process_fails_cleanly_without_any_subtitle_source(self):
         self.manager.enqueue_episode(self.drama_id, 1, str(self.video))

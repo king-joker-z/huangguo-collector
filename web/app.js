@@ -1838,6 +1838,14 @@
           <div style="flex:1"><label>模型下载源</label>
             <input type="text" data-sub="asr_hf_mirror" value="${h(s.asr_hf_mirror || '')}" placeholder="https://hf-mirror.com"></div>
         </div>
+        <div class="field" style="display:flex;gap:8px">
+          <div style="flex:1"><label>同时跑几集（并发）</label>
+            <input type="number" min="1" max="4" data-sub="asr_workers" value="${h(s.asr_workers || '2')}"></div>
+          <div style="flex:1"><label>每路 CPU 线程（0=自动）</label>
+            <input type="number" min="0" max="32" data-sub="asr_threads" value="${h(s.asr_threads || '0')}"></div>
+          <div style="flex:1.4"><label>说明</label>
+            <div class="help" style="line-height:34px">并发 2 路大约快 1.8 倍；核少就调到 1，否则互相抢 CPU 会更慢。改完点「保存配置」并重启程序生效。</div></div>
+        </div>
         <details style="margin:6px 0 8px"><summary class="hint" style="cursor:pointer">云端接口（选了本地引擎就不用填）</summary>
         <div class="field" style="display:flex;gap:8px;margin-top:8px">
           <div style="flex:1"><label>接口地址</label>
@@ -1882,6 +1890,11 @@
           <button class="btn sm" data-action="subtitle-pause">暂停队列</button>
           <button class="btn sm" data-action="subtitle-resume">继续队列</button>
           <span class="hint" style="align-self:center">进度每 2 秒自动刷新</span>
+        </div>
+        <div class="field" style="display:flex;gap:8px;align-items:flex-end;margin-bottom:8px">
+          <div style="width:180px"><label>这次最多入队多少集</label>
+            <input type="number" min="0" id="sub-queue-limit" value="0" placeholder="0 = 全部"></div>
+          <div class="help" style="flex:1;line-height:34px">库太大时先跑最近 N 集（0 = 全部缺失的）。按剧集倒序，最新入库的优先。</div>
         </div>
         <div id="subtitle-board"><div class="hint">读取中…</div></div>
         <details style="margin-top:10px"><summary class="hint" style="cursor:pointer">字幕运行日志（最近 80 行）</summary>
@@ -2086,13 +2099,18 @@
       const st = res.subtitles || {};
       const counts = st.counts || {};
       const summary = $('#subtitle-summary');
+      const eta = Number(st.eta_seconds || 0);
+      const etaText = eta > 0
+        ? (eta >= 3600 ? `约 ${(eta / 3600).toFixed(1)} 小时` : `约 ${Math.ceil(eta / 60)} 分钟`)
+        : '';
       if (summary) {
         summary.innerHTML = `
           <span>待处理 <b>${counts.queued || 0}</b></span>
-          <span class="${counts.running ? 'ok' : ''}">进行中 <b>${counts.running || 0}</b></span>
+          <span class="${counts.running ? 'ok' : ''}">进行中 <b>${counts.running || 0}</b>${st.workers ? `/${st.workers} 路` : ''}</span>
           <span>完成 <b>${counts.done || 0}</b></span>
           <span class="${counts.failed ? 'warn' : ''}">失败 <b>${counts.failed || 0}</b></span>
           <span>未生成 <b>${res.pending || 0}</b></span>
+          ${etaText ? `<span>预计剩余 <b>${etaText}</b>${st.avg_seconds ? `（单集均 ${Math.round(st.avg_seconds)}s）` : ''}</span>` : ''}
           <span>大模型 <b style="color:${st.llm ? 'var(--ok)' : 'var(--accent)'}">${st.llm ? '已配置' : '未配置'}</b></span>
           <span>语音识别 <b style="color:${st.asr ? 'var(--ok)' : 'var(--dim)'}">${st.asr ? '已配置' : '未配置'}</b></span>
           ${st.paused ? `<span class="warn">已暂停：${h(st.paused_reason || '')}</span>` : ''}`;
@@ -3289,7 +3307,11 @@
       case 'subtitle-queue': {
         el.disabled = true;
         try {
-          const res = await api(gurl('/subtitles/queue'), { method: 'POST', body: { group: state.group } });
+          const limitEl = $('#sub-queue-limit');
+          const limit = limitEl ? Math.max(0, parseInt(limitEl.value, 10) || 0) : 0;
+          const res = await api(gurl('/subtitles/queue'), {
+            method: 'POST', body: { group: state.group, limit },
+          });
           toast(res.message || '已加入字幕队列', 'ok');
           loadSubtitleBoard();
         } catch (err) { toast(err.message, 'err'); }

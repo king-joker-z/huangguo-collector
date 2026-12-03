@@ -1975,6 +1975,24 @@ class Database:
             "SELECT * FROM subtitle_jobs WHERE state='queued' ORDER BY id LIMIT 1"
         )
 
+    def claim_next_subtitle_job(self) -> sqlite3.Row | None:
+        """原子领取一条队列任务（多线程消费时防重复）。"""
+        with self.lock:
+            row = self.query_one(
+                "SELECT id FROM subtitle_jobs WHERE state='queued' ORDER BY id LIMIT 1"
+            )
+            if not row:
+                return None
+            job_id = int(row["id"])
+            cur = self.conn.execute(
+                "UPDATE subtitle_jobs SET state='running', started_at=?, message='开始处理…' "
+                "WHERE id=? AND state='queued'", (now_str(), job_id),
+            )
+            self.conn.commit()
+            if cur.rowcount != 1:
+                return None
+            return self.get_subtitle_job(job_id)
+
     def update_subtitle_job(self, job_id: int, **fields: Any) -> None:
         allowed = {
             "state", "stage", "source_kind", "total_cues", "done_cues", "out_path",
@@ -2017,6 +2035,18 @@ class Database:
                updated_at=? WHERE state='running'""",
             (now_str(),),
         )
+
+    def subtitle_avg_seconds(self, sample: int = 20) -> float:
+        """最近若干条完成任务的平均耗时（秒），用于估算剩余时间。"""
+        rows = self.query(
+            """SELECT (julianday(finished_at)-julianday(started_at))*86400 AS s
+               FROM subtitle_jobs
+               WHERE state='done' AND finished_at<>'' AND started_at<>''
+               ORDER BY id DESC LIMIT ?""",
+            (max(1, int(sample)),),
+        )
+        values = [float(r["s"]) for r in rows if r["s"] and float(r["s"]) > 0]
+        return sum(values) / len(values) if values else 0.0
 
     def subtitle_counts(self) -> dict:
         rows = self.query("SELECT state,COUNT(*) AS n FROM subtitle_jobs GROUP BY state")

@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "1.12.0"
+VERSION = "1.12.1"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -156,9 +156,9 @@ DEFAULT_SETTINGS = {
     "ph_min_duration": "1",       # 欧美影视自动下载最短时长（分钟），0 = 不过滤
     # ---- 字幕：抽内嵌字幕 / 语音识别 → 大模型译成中文，只留 <视频>.zh.srt ----
     "sub_auto": "1",              # 新下载完成自动加入字幕队列
-    "sub_workers": "2",           # 同时翻译的批次数
-    "sub_batch_lines": "20",      # 每次请求最多几句
-    "sub_batch_chars": "1200",    # 每次请求的最大字符数
+    "sub_workers": "1",           # 同时翻译的批次数
+    "sub_batch_lines": "30",      # 每次请求最多几句
+    "sub_batch_chars": "1800",    # 每次请求的最大字符数
     "sub_llm_base": "",           # 留空则复用 translate_llm_*
     "sub_llm_key": "",
     "sub_llm_model": "",
@@ -169,6 +169,8 @@ DEFAULT_SETTINGS = {
     "sub_asr_lang": "",           # 留空自动识别，可填 zh / en
     "sub_asr_engine": "auto",     # auto（装了本地就本地）/ local / openai / deepseek
     "sub_asr_local_model": "small",   # 本地 faster-whisper 模型：tiny/base/small/medium/large-v3
+    "sub_asr_threads": "0",       # 每个识别实例的 CPU 线程数，0=自动
+    "sub_asr_workers": "2",       # 同时跑几路子幕任务（本地识别很吃 CPU，默认 2）
     "sub_asr_hf_mirror": "https://hf-mirror.com",  # 本地模型下载源
 }
 

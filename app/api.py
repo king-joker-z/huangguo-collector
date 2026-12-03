@@ -1700,6 +1700,7 @@ def subtitle_config():
         asr_base=asr["base"], asr_model=asr["model"], asr_key=asr["key"],
         asr_lang=asr["lang"], asr_ready=translator.asr_ready(),
         asr_local_model=asr["local_model"], asr_hf_mirror=asr["hf_mirror"],
+        asr_threads=asr["local_threads"], asr_workers=asr["local_workers"],
         local_installed=translator.local_installed(),
         local_model_present=translator.local_model_present(asr["local_model"]),
         local_models=list(LOCAL_MODEL_CHOICES), local_model_hint=LOCAL_MODEL_HINT,
