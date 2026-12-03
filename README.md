@@ -40,6 +40,15 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 1.11.21 适配 DeepSeek（翻译 + ASR）
+
+- **模型名**：DeepSeek V4.1 Flash 的正式 API 名是 `deepseek-flash`，不是 `deepseek-v4.1-flash`；旧名 `deepseek-v4-flash` 仍被接受并路由到 V4.1 Flash。地址 `https://api.deepseek.com/v1`。
+- **关思考模式**：V4.1 默认开思考（effort=high），逐句翻译又慢又贵且 `temperature` 失效。检测到地址含 `deepseek.com` 时自动带 `"thinking": {"type": "disabled"}`。
+- **DeepSeek ASR**：`POST /v1/tools/asr`（multipart，单条 ≤120 秒 / 8MB，16-bit PCM WAV 或 Ogg Opus，无时间戳）。ASR 地址/Key 留空时复用大模型那套，自动识别 DeepSeek 并走这个接口：110 秒切片、16k 单声道 WAV、按标点断句再按字数把时间轴铺到分片区间。
+- 出错提示：401/403 判 Key/权限；404 提示检查地址；413 提示分片超限；429/5xx 走限流重试。
+- 注意：DeepSeek ASR 不给时间戳，字幕时间是估算的（按字数比例分配），能看但不会逐词精确；要精确时间轴还是用 OpenAI Whisper / 硅基流动 SenseVoice 那类返回 segments 的接口。
+- 单测新增 DeepSeek 分支 3 例（thinking 关闭、ASR 切片/铺时间轴/URL 拼接），字幕合计 21 例，全量 163 例。
+
 ## 1.11.20 字幕流水线：抽字幕 → 大模型译中文 → 只留 `.zh.srt`
 
 **流程**

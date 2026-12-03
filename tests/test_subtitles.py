@@ -170,6 +170,48 @@ class TranslatorTests(unittest.TestCase):
         self.assertEqual(conf["key"], "k")
         self.assertTrue(self.tr.asr_ready())
 
+    def test_deepseek_chat_disables_thinking(self):
+        self.settings.update({"sub_llm_base": "https://api.deepseek.com/v1",
+                              "sub_llm_model": "deepseek-flash"})
+        self.settings.reload()
+        captured = {}
+
+        def handler(url, **kwargs):
+            captured.update(kwargs["json"])
+            return chat_reply("1|||你好")
+
+        self._session(handler)
+        self.tr.translate([Cue(1, 0, 1000, "Hello")])
+        self.assertEqual(captured.get("thinking"), {"type": "disabled"})
+
+    def test_deepseek_asr_chunks_and_spreads(self):
+        self.settings.update({"sub_llm_base": "https://api.deepseek.com/v1",
+                              "sub_llm_key": "k"})
+        self.settings.reload()
+        video = self.root / "v.mp4"
+        video.write_bytes(b"x")
+        fmts = []
+
+        def fake_extract(v, target, start=0, duration=0, fmt="mp3"):
+            fmts.append((start, duration, fmt))
+            Path(target).write_bytes(b"audio")
+            return True
+
+        fake = mock.Mock()
+        fake.post.return_value = FakeResponse(200, {"text": "Hello there. Where are you going?"})
+        self.tr.session = fake
+        with mock.patch("app.subtitles.extract_audio", side_effect=fake_extract), \
+             mock.patch("app.subtitles.probe_duration", return_value=230):
+            cues = self.tr.transcribe(video)
+        self.assertEqual(len(fmts), 3)
+        self.assertTrue(all(f == "wav" for _, _, f in fmts))
+        self.assertEqual([c.index for c in cues], list(range(1, len(cues) + 1)))
+        self.assertGreater(len(cues), 3)
+        self.assertTrue(all(c.end > c.start for c in cues))
+        self.assertEqual(cues[0].start, 0)
+        self.assertEqual(fake.post.call_args[0][0], "https://api.deepseek.com/v1/tools/asr")
+        self.assertEqual(cues[-1].text[-1], "?")
+
     def test_asr_404_is_config_error(self):
         self.settings.update({"sub_asr_base": "https://asr.example.com/v1",
                               "sub_asr_key": "a"})
@@ -179,7 +221,7 @@ class TranslatorTests(unittest.TestCase):
         fake = mock.Mock()
         fake.post.return_value = FakeResponse(404)
         self.tr.session = fake
-        def fake_extract(video, target, start=0, duration=0):
+        def fake_extract(video, target, start=0, duration=0, fmt="mp3"):
             Path(target).write_bytes(b"audio")
             return True
 

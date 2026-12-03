@@ -253,15 +253,19 @@ def extract_stream(video: Path, stream_index: int, target: Path) -> bool:
     return proc.returncode == 0 and target.exists() and target.stat().st_size > 0
 
 
-def extract_audio(video: Path, target: Path, start: float = 0, duration: float = 0) -> bool:
+def extract_audio(video: Path, target: Path, start: float = 0, duration: float = 0,
+                  fmt: str = "mp3") -> bool:
     target.parent.mkdir(parents=True, exist_ok=True)
     cmd = [_ffmpeg(), "-y", "-v", "error"]
     if start:
         cmd += ["-ss", f"{start:.3f}"]
     if duration:
         cmd += ["-t", f"{duration:.3f}"]
-    cmd += ["-i", str(video), "-vn", "-ac", "1", "-ar", "16000",
-            "-c:a", "libmp3lame", "-b:a", "48k", str(target)]
+    cmd += ["-i", str(video), "-vn", "-ac", "1", "-ar", "16000"]
+    if fmt == "wav":
+        cmd += ["-c:a", "pcm_s16le", "-f", "wav", str(target)]
+    else:
+        cmd += ["-c:a", "libmp3lame", "-b:a", "48k", str(target)]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800,
                               creationflags=NO_WINDOW)
@@ -319,6 +323,9 @@ class SubtitleTranslator:
         conf = self.asr_config()
         return bool(conf["base"] and conf["key"])
 
+    def _is_deepseek(self, base: str) -> bool:
+        return "deepseek.com" in str(base or "").lower()
+
     def _proxies(self):
         proxy = str(self.settings.get("proxy") or "").strip()
         return {"http": proxy, "https": proxy} if proxy else None
@@ -335,6 +342,9 @@ class SubtitleTranslator:
             "max_tokens": int(max_tokens),
             "messages": messages,
         }
+        # DeepSeek V4.1 默认开思考模式，字幕逐句翻译要的是快和稳，显式关掉
+        if self._is_deepseek(conf["base"]):
+            payload["thinking"] = {"type": "disabled"}
         last: SubtitleError | None = None
         for attempt in range(4):
             try:
@@ -576,13 +586,78 @@ class SubtitleTranslator:
         return stats
 
     # ---------------------------------------------------------------------- ASR
+    @staticmethod
+    def _spread_text(text: str, start_s: float, span_s: float) -> list[Cue]:
+        """没有时间戳的 ASR（如 DeepSeek）按字数把一句话铺到分片时间里。"""
+        body = re.sub(r"\s+", " ", str(text or "")).strip()
+        if not body:
+            return []
+        parts = [p.strip() for p in re.findall(r"[^。！？!?….…\n]+[。！？!?….…]?", body) if p.strip()]
+        if not parts:
+            parts = [body]
+        total = sum(len(p) for p in parts) or 1
+        cues: list[Cue] = []
+        cursor = float(start_s)
+        for part in parts:
+            share = span_s * len(part) / total
+            end = cursor + max(0.6, share)
+            cues.append(Cue(index=0, start=int(cursor * 1000), end=int(end * 1000), text=part))
+            cursor = end
+        return cues
+
+    def _post_deepseek_asr(self, audio: Path, conf: dict) -> str:
+        base = conf["base"]
+        if base.endswith("/tools/asr"):
+            url = base
+        elif base.endswith("/v1"):
+            url = f"{base}/tools/asr"
+        else:
+            url = f"{base}/v1/tools/asr"
+        try:
+            with audio.open("rb") as handle:
+                response = self.session.post(
+                    url, files={"file": (audio.name, handle, "audio/wav")},
+                    headers={"Authorization": f"Bearer {conf['key']}"},
+                    timeout=300, proxies=self._proxies(),
+                )
+        except requests.RequestException as exc:
+            raise SubtitleError(f"DeepSeek 语音识别连接失败：{exc}", "rate_limit") from exc
+        if response.status_code in (401, 403):
+            raise SubtitleError("DeepSeek API Key 无效或无 ASR 权限（HTTP 401/403）", "config")
+        if response.status_code == 404:
+            raise SubtitleError("DeepSeek ASR 接口不存在（HTTP 404），检查地址是否为 "
+                                "https://api.deepseek.com/v1", "config")
+        if response.status_code == 413:
+            raise SubtitleError("DeepSeek ASR 音频分片过大（上限 8MB / 120 秒）", "other")
+        if response.status_code >= 400:
+            kind = "rate_limit" if response.status_code == 429 or response.status_code >= 500 else "other"
+            detail = str(response.text or "")[:160]
+            raise SubtitleError(f"DeepSeek 语音识别失败 HTTP {response.status_code}：{detail}", kind)
+        try:
+            payload = response.json()
+        except ValueError:
+            return str(response.text or "").strip()
+        if isinstance(payload, dict):
+            for key in ("text", "transcript", "result"):
+                if isinstance(payload.get(key), str) and payload[key].strip():
+                    return payload[key].strip()
+            data = payload.get("data")
+            if isinstance(data, dict) and isinstance(data.get("text"), str):
+                return data["text"].strip()
+        return ""
+
     def transcribe(self, video: Path, cancel=None) -> list[Cue]:
         conf = self.asr_config()
         if not conf["base"] or not conf["key"]:
             raise SubtitleError("视频没有内嵌字幕，且未配置语音识别接口", "config")
-        url = conf["base"] if conf["base"].endswith("/audio/transcriptions") else f"{conf['base']}/audio/transcriptions"
+        deepseek = self._is_deepseek(conf["base"])
+        if deepseek:
+            url = ""
+        else:
+            url = conf["base"] if conf["base"].endswith("/audio/transcriptions") else f"{conf['base']}/audio/transcriptions"
         duration = probe_duration(video)
-        chunk = 900.0
+        # DeepSeek ASR 单条上限 120 秒 / 8MB，切成 110 秒的 16k 单声道 WAV
+        chunk = 110.0 if deepseek else 900.0
         pieces = max(1, int((duration + chunk - 1) // chunk)) if duration else 1
         cues: list[Cue] = []
         workdir = Path(tempfile.mkdtemp(prefix="sub_asr_", dir=str(TMP_DIR)))
@@ -591,9 +666,18 @@ class SubtitleTranslator:
                 if cancel and cancel():
                     raise CanceledError()
                 start = piece * chunk
-                audio = workdir / f"part{piece}.mp3"
-                if not extract_audio(video, audio, start, chunk if duration else 0):
+                span = min(chunk, max(1.0, duration - start)) if duration else chunk
+                audio = workdir / (f"part{piece}.wav" if deepseek else f"part{piece}.mp3")
+                if not extract_audio(video, audio, start, chunk if duration else 0,
+                                     fmt="wav" if deepseek else "mp3"):
                     raise SubtitleError(f"抽取音轨失败（第 {piece + 1} 段）", "other")
+                if deepseek:
+                    body = self._post_deepseek_asr(audio, conf)
+                    piece_cues = self._spread_text(body, start, span)
+                    cues.extend(piece_cues)
+                    logger.info("DeepSeek ASR %s 第 %d/%d 段：%d 条",
+                                video.name, piece + 1, pieces, len(piece_cues))
+                    continue
                 data = {"model": conf["model"], "response_format": "verbose_json"}
                 if conf["lang"]:
                     data["language"] = conf["lang"]
@@ -645,6 +729,8 @@ class SubtitleTranslator:
                 logger.info("语音识别 %s 第 %d/%d 段：%d 条", video.name, piece + 1, pieces, len(cues))
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
+        for pos, cue in enumerate(cues, start=1):
+            cue.index = pos
         return cues
 
 

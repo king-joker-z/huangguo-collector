@@ -1884,8 +1884,9 @@
             <div class="switch-row"><div><div class="label">新下载自动生成中文字幕</div><div class="desc">下载完成后自动进队列：抽内嵌字幕 → 译成中文 → 写 &lt;视频&gt;.zh.srt</div></div><button class="switch ${s.sub_auto !== '0' ? 'on' : ''}" data-switch="sub_auto"></button></div>
             <div class="field" style="margin-top:10px"><label>字幕大模型（留空复用上面的 OpenAI 兼容配置）</label>
               <input type="text" data-setting="sub_llm_base" value="${h(s.sub_llm_base || '')}" placeholder="https://api.deepseek.com/v1">
-              <input type="text" data-setting="sub_llm_model" value="${h(s.sub_llm_model || '')}" placeholder="模型名，如 deepseek-chat">
+              <input type="text" data-setting="sub_llm_model" value="${h(s.sub_llm_model || '')}" placeholder="deepseek-flash / deepseek-v4-pro">
               <input type="password" data-setting="sub_llm_key" value="${h(s.sub_llm_key || '')}" placeholder="API Key">
+              <div class="help">DeepSeek：地址填 https://api.deepseek.com/v1，模型名填 <b>deepseek-flash</b>（V4.1 Flash 的正式 API 名，不叫 deepseek-v4.1-flash）。检测到 DeepSeek 地址会自动关闭思考模式，逐句翻译更快更省。</div>
             </div>
             <div class="field"><label>每批句数 / 每批字符 / 并发</label>
               <div style="display:flex;gap:8px">
@@ -1904,7 +1905,7 @@
               <input type="password" data-setting="sub_asr_key" value="${h(s.sub_asr_key || '')}" placeholder="ASR API Key（留空复用）">
               <input type="text" data-setting="sub_asr_lang" value="${h(s.sub_asr_lang || '')}" placeholder="语言，留空自动（zh / en）">
             </div>
-            <div class="help">流程：优先抽内嵌文本字幕（图形字幕 PGS 不支持）→ 没有就语音识别 → 大模型逐句译中文。翻译失败的句子保留原文并在任务里标出来；同一句译文会缓存复用，重跑不重复花钱。</div>
+            <div class="help">流程：优先抽内嵌文本字幕（图形字幕 PGS 不支持）→ 没有就语音识别 → 大模型逐句译中文。DeepSeek 用户把 ASR 地址/Key 留空即可：会自动走 <code>/v1/tools/asr</code>（110 秒切片、16k WAV，返回无时间戳，按字数铺时间轴）。翻译失败的句子保留原文并在任务里标出来；同一句译文会缓存复用，重跑不重复花钱。</div>
             <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
               <button class="btn sm" data-action="subtitle-test">测试大模型</button>
               <span class="help" id="subtitle-test-result" style="margin:0"></span>
