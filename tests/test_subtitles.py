@@ -83,6 +83,7 @@ class TranslatorTests(unittest.TestCase):
             "sub_llm_model": "m",
             "sub_workers": "1",
             "sub_batch_lines": "10",
+            "sub_trans_engine": "llm",
         })
         self.settings.reload()
         self.tr = SubtitleTranslator(self.db, self.settings)
@@ -287,6 +288,83 @@ class TranslatorTests(unittest.TestCase):
         self.assertEqual(stats["translated"], 2)
 
 
+class GoogleEngineTests(unittest.TestCase):
+    """谷歌优先：命中的直接用，缺的/可疑的才交给大模型。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db = Database(self.root / "t.db")
+        self.settings = Settings(self.db)
+        self.settings.update({
+            "sub_llm_base": "https://api.example.com/v1",
+            "sub_llm_key": "k",
+            "sub_llm_model": "m",
+            "sub_trans_engine": "google",
+            "sub_trans_review": "off",
+            "sub_trans_workers": "2",
+            "sub_batch_lines": "10",
+        })
+        self.settings.reload()
+        self.tr = SubtitleTranslator(self.db, self.settings)
+        self.llm_calls = []
+
+    def tearDown(self):
+        self.db.conn.close()
+        self.tmp.cleanup()
+
+    @staticmethod
+    def gtx(text: str) -> FakeResponse:
+        return FakeResponse(200, [[[text, "src", None, None, 10]], None, "en"])
+
+    def _session(self, get_handler, llm_text="1|||走开"):
+        def post(url, **kwargs):
+            self.llm_calls.append(kwargs["json"]["messages"][1]["content"])
+            return chat_reply(llm_text)
+
+        fake = mock.Mock()
+        fake.get.side_effect = get_handler
+        fake.post.side_effect = post
+        self.tr.session = fake
+        return fake
+
+    def test_google_hit_skips_llm_for_good_lines(self):
+        def get(url, **kwargs):
+            return self.gtx("你好") if kwargs["params"]["q"] == "Hello" else self.gtx("")
+
+        self._session(get)
+        cues = [Cue(1, 0, 1000, "Hello"), Cue(2, 1000, 2000, "Go away")]
+        stats = self.tr.translate(cues)
+        self.assertEqual(cues[0].target, "你好")
+        self.assertEqual(cues[1].target, "走开")
+        self.assertEqual(stats["google"], 1)
+        self.assertEqual(stats["llm"], 1)
+        self.assertEqual(len(self.llm_calls), 1)          # 只有缺口那句发了大模型
+        self.assertNotIn("Hello", self.llm_calls[0])
+
+    def test_google_echo_is_suspect_and_gets_reviewed(self):
+        def get(url, **kwargs):
+            return self.gtx(kwargs["params"]["q"])        # 原样返回英文 = 可疑
+
+        self._session(get, llm_text="1|||早上好")
+        cues = [Cue(1, 0, 1000, "Good morning")]
+        stats = self.tr.translate(cues)
+        self.assertEqual(cues[0].target, "早上好")
+        self.assertEqual(stats["llm"], 1)
+        self.assertIn("Good morning", self.llm_calls[0])
+
+    def test_google_429_cools_down_and_falls_back(self):
+        def get(url, **kwargs):
+            return FakeResponse(429)
+
+        self._session(get)
+        cues = [Cue(1, 0, 1000, "Go away")]
+        stats = self.tr.translate(cues)
+        self.assertEqual(cues[0].target, "走开")
+        self.assertEqual(stats["llm"], 1)
+        self.assertFalse(self.tr.google_available())      # 端点进冷却，下一句不再撞墙
+
+
 class CueBuildTests(unittest.TestCase):
     """词级时间戳拼行：静音断开、单行限长，避免字幕挂在画面上不走。"""
 
@@ -489,6 +567,7 @@ class ManagerTests(unittest.TestCase):
             "download_root": str(self.root / "lib"),
             "sub_llm_base": "https://api.example.com/v1",
             "sub_llm_key": "k",
+            "sub_trans_engine": "llm",
         })
         self.settings.reload()
         self.manager = SubtitleManager(self.db, self.settings, autostart=False)

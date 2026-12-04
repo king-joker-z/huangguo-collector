@@ -1707,6 +1707,10 @@ def subtitle_config():
         batch_lines=str(settings.get_effective("sub_batch_lines")),
         batch_chars=str(settings.get_effective("sub_batch_chars")),
         workers=str(settings.get_effective("sub_workers")),
+        trans_engine=translator.trans_conf()["engine"],
+        trans_review=translator.trans_conf()["review"],
+        trans_workers=str(translator.trans_conf()["workers"]),
+        google_available=translator.google_available(),
         glossary=str(settings.get_effective("sub_glossary") or ""),
         auto=str(settings.get_effective("sub_auto") or "1"),
     )

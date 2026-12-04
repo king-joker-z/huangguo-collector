@@ -43,6 +43,13 @@ TAG_RE = re.compile(r"<[^>]{1,20}>|\{\\[^}]{1,40}\}")
 TIME_RE = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})")
 NUM_LINE_RE = re.compile(r"^\s*[\[\(]?(\d{1,4})[\]\)]?\s*(?:\|\|\||\t|[:：]|\s-\s|\.|\))\s*(.*)$")
 
+# 免费谷歌翻译端点（按顺序试；被 429/验证码页拦就冷却 10 分钟）
+GOOGLE_TRANS_URLS = (
+    "https://translate.googleapis.com/translate_a/single",
+    "https://translate.google.com/translate_a/single",
+    "https://clients5.google.com/translate_a/t",
+)
+
 # 本地语音识别（faster-whisper，CPU int8，免费离线，带时间戳）
 LOCAL_MODEL_CHOICES = ("tiny", "base", "small", "medium", "large-v3")
 LOCAL_MODEL_HINT = {
@@ -77,6 +84,7 @@ class Cue:
     text: str
     target: str = ""
     status: str = "pending"   # pending | ok | cached | skipped | echo | failed
+    via: str = ""             # google | llm（这句译文最终来自谁）
 
 
 def _to_ms(hour: str, minute: str, second: str, frac: str) -> int:
@@ -404,6 +412,8 @@ class SubtitleTranslator:
         self.db = db
         self.settings = settings
         self.session = requests.Session()
+        self._g_lock = threading.Lock()
+        self._g_cool: dict[str, float] = {}
 
     # ------------------------------------------------------------- configuration
     def config(self) -> dict:
@@ -419,6 +429,8 @@ class SubtitleTranslator:
         }
 
     def ready(self) -> bool:
+        if self.trans_conf()["engine"] == "google":
+            return True
         conf = self.config()
         return bool(conf["base"] and conf["key"])
 
@@ -543,6 +555,135 @@ class SubtitleTranslator:
         proxy = str(self.settings.get("proxy") or "").strip()
         return {"http": proxy, "https": proxy} if proxy else None
 
+    def trans_conf(self) -> dict:
+        engine = str(self.settings.get_effective("sub_trans_engine") or "google").strip().lower()
+        if engine not in ("google", "llm"):
+            engine = "google"
+        review = str(self.settings.get_effective("sub_trans_review") or "suspect").strip().lower()
+        if review not in ("off", "suspect", "all"):
+            review = "suspect"
+        try:
+            workers = int(str(self.settings.get_effective("sub_trans_workers") or "4"))
+        except (TypeError, ValueError):
+            workers = 4
+        return {"engine": engine, "review": review, "workers": max(1, min(8, workers))}
+
+    # --------------------------------------------------- 谷歌免费翻译（逐句）
+    def google_available(self) -> bool:
+        now = time.monotonic()
+        return any(now >= self._g_cool.get(url, 0.0) for url in GOOGLE_TRANS_URLS)
+
+    @staticmethod
+    def _join_google(payload) -> str:
+        """兼容两种返回：gtx 的 [[[译文, 原文…], …], …] 和 clients5 的 [[译文, 语言], …]。"""
+        if isinstance(payload, str):
+            return payload.strip()
+        if not isinstance(payload, list) or not payload:
+            return ""
+        head = payload[0]
+        parts: list[str] = []
+        if isinstance(head, list) and head and isinstance(head[0], list):
+            for seg in head:
+                if isinstance(seg, list) and seg and isinstance(seg[0], str):
+                    parts.append(seg[0])
+        elif isinstance(head, list) and head and isinstance(head[0], str):
+            for item in payload:
+                if isinstance(item, list) and item and isinstance(item[0], str):
+                    parts.append(item[0])
+        elif isinstance(head, str):
+            parts.append(head)
+        return "".join(parts).strip()
+
+    def google_text(self, text: str) -> str:
+        """单句走谷歌免费接口；端点被限流/拦截会冷却 10 分钟，返回空串交给大模型。"""
+        source = str(text or "").strip()
+        if not source:
+            return ""
+        proxies = self._proxies()
+        errors: list[str] = []
+        for url in GOOGLE_TRANS_URLS:
+            if time.monotonic() < self._g_cool.get(url, 0.0):
+                continue
+            params = (
+                {"client": "gtx", "sl": "auto", "tl": "zh-CN", "dt": "t", "q": source}
+                if "translate_a/single" in url
+                else {"client": "dict-chrome-ex", "sl": "auto", "tl": "zh-CN", "q": source}
+            )
+            try:
+                response = self.session.get(url, params=params, timeout=15,
+                                            proxies=proxies, allow_redirects=False)
+            except requests.RequestException as exc:
+                # 连不上（被墙/DNS 失败）也短暂冷却，否则每句都要白等 15 秒
+                self._g_cool[url] = time.monotonic() + 60
+                errors.append(f"{url} 连接失败 {exc}")
+                continue
+            location = str((getattr(response, "headers", None) or {}).get("location") or "")
+            if response.status_code in (301, 302, 303, 307, 308) and "/sorry/" in location:
+                self._g_cool[url] = time.monotonic() + 600
+                errors.append(f"{url} 被 Google 验证码页拦截")
+                continue
+            if response.status_code == 429:
+                self._g_cool[url] = time.monotonic() + 600
+                errors.append(f"{url} 被限流 HTTP 429")
+                continue
+            if response.status_code >= 500:
+                self._g_cool[url] = time.monotonic() + 60
+                errors.append(f"{url} HTTP {response.status_code}")
+                continue
+            if response.status_code >= 400:
+                errors.append(f"{url} HTTP {response.status_code}")
+                continue
+            try:
+                payload = response.json()
+            except ValueError:
+                errors.append(f"{url} 返回非 JSON")
+                continue
+            out = self._join_google(payload)
+            if out and out != source:
+                return out
+            if out == source:
+                return ""   # 原样返回等于没翻，交大模型
+            errors.append(f"{url} 返回空结果")
+        if errors:
+            logger.debug("谷歌翻译不可用：%s（%s）", errors[0], source[:40])
+        return ""
+
+    def google_batch(self, batch: list[Cue], workers: int = 4) -> dict[int, str]:
+        """并发逐句调谷歌；返回 {批内序号: 译文}，缺的就是失败/原样返回。"""
+        out: dict[int, str] = {}
+        if not batch:
+            return out
+        if not self.google_available():
+            return out
+
+        def one(pos: int, cue: Cue) -> None:
+            text = self.google_text(plain_text(cue.text))
+            if text:
+                with self._g_lock:
+                    out[pos] = text
+
+        pairs = list(enumerate(batch, start=1))
+        with ThreadPoolExecutor(max_workers=max(1, min(int(workers or 4), len(batch)))) as pool:
+            for _ in pool.map(lambda pair: one(*pair), pairs):
+                pass
+        return out
+
+    @staticmethod
+    def suspect_translation(source: str, draft: str) -> bool:
+        """谷歌结果是否可疑：空、没中文、照抄原文、残留太多英文、长度离谱。"""
+        body = str(draft or "").strip()
+        if not body:
+            return True
+        if not is_chinese(body):
+            return True
+        if SubtitleTranslator._norm(body) == SubtitleTranslator._norm(source):
+            return True
+        latin = len(re.findall(r"[A-Za-z]", body))
+        if latin >= max(16, len(body) // 3):
+            return True
+        ratio = len(body) / max(1, len(plain_text(source)))
+        return ratio > 3.0 or ratio < 0.15
+
     # ---------------------------------------------------------------- chat 调用
     def _chat(self, messages: list[dict], max_tokens: int = 1500) -> tuple[str, str]:
         conf = self.config()
@@ -657,6 +798,44 @@ class SubtitleTranslator:
             )
         return mapping
 
+    def _review_batch(self, batch: list[Cue], drafts: dict[int, str],
+                      glossary: str) -> dict[int, str]:
+        """大模型审校谷歌译文：给出「原文 + 机翻」，逐条校对；没有机翻的就直接翻。"""
+        if not drafts:
+            return self._translate_batch(batch, glossary)
+        system = (
+            "你在校对机器翻译的影视字幕。用户每行给出 `编号|||原文|||机翻`，"
+            "请逐条输出简体中文字幕，格式严格为 `编号|||译文`，行数与编号必须与输入一致，"
+            "不合并、不拆分、不省略、不解释；机翻已经通顺的照用，错的、漏译的、夹英文的改对。"
+        )
+        if glossary.strip():
+            system += "\n术语表（必须遵守）：\n" + glossary.strip()[:1500]
+        lines = []
+        total_chars = 0
+        for pos, cue in enumerate(batch, start=1):
+            source = plain_text(cue.text)
+            draft = str(drafts.get(pos) or "").strip()
+            total_chars += len(source) + len(draft)
+            lines.append(f"{pos}|||{source}|||{draft}")
+        max_tokens = min(8192, 1500 + total_chars * 3)
+        try:
+            text, _finish = self._chat(
+                [{"role": "system", "content": system},
+                 {"role": "user", "content": "\n".join(lines)}],
+                max_tokens,
+            )
+        except SubtitleError as exc:
+            if exc.kind in ("config", "rate_limit"):
+                raise
+            logger.warning("字幕审校失败（%d 句）：%s，改为直接重翻", len(batch), exc)
+            return self._translate_batch(batch, glossary)
+        mapping = parse_numbered(text, len(batch))
+        if len(mapping) < len(batch):
+            fixed = self._translate_batch(batch, glossary)
+            fixed.update(mapping)
+            return fixed
+        return mapping
+
     # ------------------------------------------------------------------ 主流程
     @staticmethod
     def _norm(text: str) -> str:
@@ -668,7 +847,8 @@ class SubtitleTranslator:
     def translate(self, cues: list[Cue], progress=None, cancel=None,
                   part_path: Path | None = None) -> dict:
         """逐句翻译。progress(done, total, stats) 回调；cancel() 返回 True 时中止。"""
-        stats = {"translated": 0, "cached": 0, "skipped": 0, "echo": 0, "failed": 0}
+        stats = {"translated": 0, "cached": 0, "skipped": 0, "echo": 0, "failed": 0,
+                 "google": 0, "llm": 0}
         todo: list[Cue] = []
         for cue in cues:
             body = plain_text(cue.text)
@@ -716,6 +896,9 @@ class SubtitleTranslator:
         batch_chars = max(300, min(4000, int(self.settings.get_effective("sub_batch_chars") or 1200)))
         workers = max(1, min(4, int(self.settings.get_effective("sub_workers") or 2)))
         glossary = str(self.settings.get_effective("sub_glossary") or "")
+        tc = self.trans_conf()
+        if tc["engine"] == "google" and not self.google_available():
+            logger.info("谷歌翻译端点都在冷却中，本批直接用大模型")
         batches = plan_batches(pending, batch_lines, batch_chars)
 
         lock = threading.Lock()
@@ -742,13 +925,43 @@ class SubtitleTranslator:
         def work(batch: list[Cue]) -> None:
             if cancel and cancel():
                 raise CanceledError()
-            try:
-                mapping = self._translate_batch(batch, glossary)
-            except SubtitleError as exc:
-                if exc.kind in ("config", "rate_limit"):
-                    raise
-                logger.warning("字幕翻译整批失败（%d 句）：%s，改为逐句重试", len(batch), exc)
-                mapping = {}
+            mapping: dict[int, str] = {}
+            google_map: dict[int, str] = {}
+            if tc["engine"] == "google":
+                google_map = self.google_batch(batch, tc["workers"])
+                mapping = dict(google_map)
+                need: list[int] = []
+                for pos in range(1, len(batch) + 1):
+                    draft = str(mapping.get(pos) or "")
+                    if tc["review"] == "off":
+                        if not draft:
+                            need.append(pos)
+                    elif tc["review"] == "all" or self.suspect_translation(
+                            plain_text(batch[pos - 1].text), draft):
+                        need.append(pos)
+                if need:
+                    sub = [batch[pos - 1] for pos in need]
+                    drafts = {i + 1: google_map.get(pos, "") for i, pos in enumerate(need)}
+                    try:
+                        fixed = self._review_batch(sub, drafts, glossary)
+                    except SubtitleError as exc:
+                        if exc.kind in ("config", "rate_limit") and not google_map:
+                            raise
+                        # 谷歌已经给出译文时，审校失败不能把整集拖死，先用谷歌的结果
+                        logger.warning("字幕审校失败（%d 句）：%s，先用谷歌译文", len(sub), exc)
+                        fixed = {}
+                    for i, pos in enumerate(need, start=1):
+                        value = str(fixed.get(i) or "").strip()
+                        if value:
+                            mapping[pos] = value
+            else:
+                try:
+                    mapping = self._translate_batch(batch, glossary)
+                except SubtitleError as exc:
+                    if exc.kind in ("config", "rate_limit"):
+                        raise
+                    logger.warning("字幕翻译整批失败（%d 句）：%s，改为逐句重试", len(batch), exc)
+                    mapping = {}
             # 批量还缺的行，逐句补翻一次，别让整段留在原文
             gaps = [pos for pos in range(1, len(batch) + 1)
                     if not str(mapping.get(pos) or "").strip()]
@@ -759,7 +972,10 @@ class SubtitleTranslator:
                     try:
                         single = self._translate_batch([batch[pos - 1]], glossary)
                     except SubtitleError as exc:
-                        if exc.kind in ("config", "rate_limit"):
+                        if exc.kind == "rate_limit":
+                            logger.warning("字幕翻译被限流，放弃剩余 %d 句", len(gaps))
+                            break
+                        if exc.kind == "config":
                             raise
                         logger.warning("字幕翻译逐句失败（第 %d/%d 句）：%s",
                                        pos, len(batch), exc)
@@ -781,6 +997,7 @@ class SubtitleTranslator:
                     continue
                 cue.target = value
                 cue.status = "ok"
+                cue.via = "google" if str(google_map.get(pos) or "") == value else "llm"
             if echoes:
                 try:
                     again = self._translate_batch(echoes, glossary, echo_hint=True)
@@ -794,6 +1011,12 @@ class SubtitleTranslator:
                     else:
                         cue.target = plain_text(cue.text)
                         cue.status = "echo"
+            # 统计这一批里有多少句是谷歌直出、多少句是大模型兜底/审校过的
+            ok_total = sum(1 for cue in batch if cue.status == "ok")
+            from_google = sum(1 for cue in batch if cue.status == "ok" and cue.via == "google")
+            with lock:
+                stats["google"] += from_google
+                stats["llm"] += ok_total - from_google
 
         try:
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1422,7 +1645,8 @@ class SubtitleManager:
                     except OSError:
                         pass
             message = (f"完成：{total} 句（新译 {stats['translated']} · 缓存 {stats['cached']}"
-                       f" · 跳过 {stats['skipped']} · 回显 {stats['echo']}）")
+                       f" · 跳过 {stats['skipped']} · 回显 {stats['echo']}"
+                       f" · 谷歌 {stats.get('google', 0)} · 大模型 {stats.get('llm', 0)}）")
             if stats["failed"]:
                 message += f"，{stats['failed']} 句保留原文"
             self.db.update_subtitle_job(

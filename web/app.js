@@ -1870,6 +1870,21 @@
       <div class="panel">
         <h2>③ 批量与术语</h2>
         <div class="switch-row"><div><div class="label">新下载自动生成中文字幕</div><div class="desc">下载完成后自动进队列</div></div><button class="switch ${s.auto !== '0' ? 'on' : ''}" data-sub="auto"></button></div>
+        <div class="field"><label>翻译引擎</label>
+          <div style="display:flex;gap:8px">
+            <select data-sub="trans_engine">
+              <option value="google"${s.trans_engine !== 'llm' ? ' selected' : ''}>谷歌翻译优先（大模型兜底）</option>
+              <option value="llm"${s.trans_engine === 'llm' ? ' selected' : ''}>只用大模型</option>
+            </select>
+            <select data-sub="trans_review">
+              <option value="suspect"${s.trans_review !== 'off' && s.trans_review !== 'all' ? ' selected' : ''}>可疑行交大模型审校</option>
+              <option value="off"${s.trans_review === 'off' ? ' selected' : ''}>不审校（最快）</option>
+              <option value="all"${s.trans_review === 'all' ? ' selected' : ''}>全部交大模型审校（最准最慢）</option>
+            </select>
+            <input type="number" min="1" max="8" data-sub="trans_workers" value="${h(s.trans_workers || '4')}" title="谷歌接口并发">
+          </div>
+          <div class="help">谷歌逐句免费翻，快且不花 token；空结果、没中文、照抄原文、夹太多英文、长度离谱的行才送大模型重译/校对。冷却状态：${s.google_available === false ? '谷歌端点全部冷却中，暂时全走大模型' : '谷歌可用'}。</div>
+        </div>
         <div class="field"><label>每批句数 / 每批字符 / 并发</label>
           <div style="display:flex;gap:8px">
             <input type="number" min="4" max="60" data-sub="batch_lines" value="${h(s.batch_lines || '20')}">
