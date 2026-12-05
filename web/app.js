@@ -11,6 +11,7 @@
   const DEFAULT_GROUPS = [
     { key: 'duanju', label: '短剧', icon: '▶', desc: 'AI 短剧 / 漫剧 / 原创' },
     { key: 'film', label: '欧美影视', icon: '▷', desc: '博主 / 创作者影片，按演员订阅采集' },
+    { key: 'photo', label: '写真采集', icon: '◫', desc: '写真套图采集，合并为 PDF 后清理原图' },
   ];
   const DEFAULT_MODULES = [
     { key: 'original', label: '原创', icon: '◆', group: 'duanju', desc: '黄果原创', media_type: 'tv' },
@@ -18,6 +19,7 @@
     { key: 'manju', label: '漫剧', icon: '✦', group: 'duanju', desc: 'AI 漫剧', media_type: 'tv' },
     { key: 'yeguo', label: '野果短剧', icon: '🍑', group: 'duanju', desc: 'yeguodj.com', media_type: 'tv' },
     { key: 'ph_creator', label: '博主影片', icon: '▷', group: 'film', desc: '按演员订阅采集博主影片', media_type: 'movie' },
+    { key: 'xr', label: '写真套图', icon: '◫', group: 'photo', desc: '秀人网写真套图', media_type: 'photo' },
   ];
   // 启动时用 /api/modules 覆盖：后端注册新模块后前端无需改动。
   let GROUPS = DEFAULT_GROUPS.slice();
@@ -80,6 +82,27 @@
     quality: localStorage.getItem('hg_quality') || 'hevc',
     density: localStorage.getItem('hg_density') || 'comfortable',
     savedViews: [],
+    photo: {
+      categories: [],
+      tree: [],
+      tags: [],
+      stats: {},
+      items: [],
+      total: 0,
+      page: 1,
+      pages: 1,
+      per_page: 30,
+      category: '',
+      tag: '',
+      q: '',
+      state: 'all',
+      sort: 'published',
+      selected: new Set(),
+      job: null,
+      scan: null,
+      tagJob: null,
+      loaded: false,
+    },
   };
 
   // ------------------------------------------------------------------ utils
@@ -218,6 +241,7 @@
   function enterGroup(key) {
     setGroup(key);
     updateBatchBar();
+    if (key === 'photo') { navigate('/photos'); return; }
     if (location.hash === '#/library') render();
     else navigate('/library');
   }
@@ -241,7 +265,7 @@
     if (parts[0] === 'hub' || parts[0] === 'home') return { name: 'hub' };
     if (parts[0] === 'module' && parts[1]) return { name: 'module', module: parts[1] };
     if (parts[0] === 'drama' && parts[1]) return { name: 'drama', id: Number(parts[1]) };
-    if (['library', 'updates', 'downloads', 'subtitles', 'tags', 'settings', 'subscriptions', 'schedules', 'duplicates', 'scans', 'creators', 'tasks', 'health'].includes(parts[0])) return { name: parts[0] };
+    if (['library', 'updates', 'downloads', 'subtitles', 'tags', 'settings', 'subscriptions', 'schedules', 'duplicates', 'scans', 'creators', 'tasks', 'health', 'photos'].includes(parts[0])) return { name: parts[0] };
     return { name: 'hub' };
   }
 
@@ -266,6 +290,7 @@
     else if (r.name === 'duplicates') document.title = '重复剧 · 黄果媒体库';
     else if (r.name === 'scans') document.title = '扫描历史 · 黄果媒体库';
     else if (r.name === 'schedules') document.title = '定时任务 · 黄果媒体库';
+    else if (r.name === 'photos') document.title = '写真采集 · 黄果媒体库';
     else document.title = '黄果媒体库 · Huangguo Library';
   }
 
@@ -285,11 +310,18 @@
   function updateHeader() {
     const s = state.stats || {};
     const status = s.status || {};
-    const episodesDone = s.episodes_done || 0;
-    $('#hs-total').textContent = s.total || 0;
-    $('#hs-done').textContent = episodesDone;
-    $('#hs-updates').textContent = status.update || 0;
-    $('#hs-subs').textContent = s.subscriptions || 0;
+    const photo = s.photos || state.photo.stats || {};
+    if (state.group === 'photo') {
+      if ($('#hs-total-box')) $('#hs-total-box').innerHTML = `共 <b id="hs-total">${photo.total || 0}</b> 套`;
+      if ($('#hs-done-box')) $('#hs-done-box').innerHTML = `已生成 <b id="hs-done">${photo.done || 0}</b> 份`;
+      if ($('#hs-updates-box')) $('#hs-updates-box').innerHTML = `待采集 <b id="hs-updates">${photo.pending || 0}</b>`;
+      if ($('#hs-subs-box')) $('#hs-subs-box').innerHTML = `PDF <b id="hs-subs">${fmtBytes(photo.pdf_bytes || 0)}</b>`;
+    } else {
+      if ($('#hs-total-box')) $('#hs-total-box').innerHTML = `共 <b id="hs-total">${s.total || 0}</b> 部`;
+      if ($('#hs-done-box')) $('#hs-done-box').innerHTML = `已下载 <b id="hs-done">${s.episodes_done || 0}</b> 集`;
+      if ($('#hs-updates-box')) $('#hs-updates-box').innerHTML = `更新 <b id="hs-updates">${status.update || 0}</b>`;
+      if ($('#hs-subs-box')) $('#hs-subs-box').innerHTML = `订阅 <b id="hs-subs">${s.subscriptions || 0}</b>`;
+    }
     const updated = s.last_scraped_at ? `更新于 ${shortTime(s.last_scraped_at)}` : '等待首次采集';
     $('#updated-at').textContent = updated;
     const count = filterCount();
@@ -351,7 +383,9 @@
       if (!row) return;
       row.classList.toggle('on', state.module === mod.key);
       const count = row.querySelector('i');
-      if (count) count.textContent = byModule[mod.key] || 0;
+      if (count) count.textContent = mod.key === 'xr'
+        ? (((state.stats || {}).photos || state.photo.stats || {}).total || '')
+        : (byModule[mod.key] || 0);
     });
     $$('#tag-list [data-tag]').forEach((row) => {
       row.classList.toggle('on', !state.siteTag && state.tag === row.dataset.tag);
@@ -368,6 +402,8 @@
     if ($('#nav-downloads')) $('#nav-downloads').textContent = busyTasks || '';
     if ($('#bnav-tasks')) $('#bnav-tasks').textContent = busyTasks || '';
     $('#nav-subs').textContent = s.subscriptions || 0;
+    const photoStats = s.photos || state.photo.stats || {};
+    if ($('#nav-photos')) $('#nav-photos').textContent = photoStats.pending || '';
     const subCounts = (s.subtitles && s.subtitles.counts) || {};
     const subBusy = (subCounts.queued || 0) + (subCounts.running || 0);
     if ($('#nav-subs-n')) $('#nav-subs-n').textContent = subBusy || '';
@@ -410,6 +446,13 @@
 
   function renderSidebar() {
     const status = (state.stats && state.stats.status) || {};
+    const photoMode = state.group === 'photo';
+    const libraryNav = $('.snav[data-nav="library"]');
+    const subsNav = $('.snav[data-nav="subscriptions"]');
+    if (libraryNav) libraryNav.style.display = photoMode ? 'none' : '';
+    if (subsNav) subsNav.style.display = photoMode ? 'none' : '';
+    if ($('#btn-filter')) $('#btn-filter').style.display = photoMode ? 'none' : '';
+    if ($('#search-input')) $('#search-input').placeholder = photoMode ? '搜索套图标题 / 标签…' : '搜索标题 / 标签 / 站点 ID…';
     const statusBox = $('#status-list');
     if (statusBox) {
       statusBox.innerHTML = STATUSES.map((item) => `
@@ -426,8 +469,8 @@
     if (dupsNav) dupsNav.style.display = state.group === 'film' ? 'none' : '';
 
     const byModule = (state.stats && state.stats.by_module) || {};
-    const cross = (state.stats && state.stats.cross_listed) || 0;
-    const duplicates = (state.stats && state.stats.duplicates) || 0;
+    const cross = state.group === 'photo' ? 0 : ((state.stats && state.stats.cross_listed) || 0);
+    const duplicates = state.group === 'photo' ? 0 : ((state.stats && state.stats.duplicates) || 0);
     $('#module-list').innerHTML = modulesOfGroup(state.group).map((mod) => `
       <button class="smod ${state.module === mod.key ? 'on' : ''}" data-action="set-module" data-module="${mod.key}">
         <span class="ic">${mod.icon}</span><span>${mod.label}</span><i>${byModule[mod.key] || 0}</i>
@@ -1440,6 +1483,7 @@
       tcTile('已暂停', s.download_paused || 0, s.download_paused ? '可逐条恢复' : '没有暂停', s.download_paused ? 'warn' : '', '#/downloads'),
       tcTile('维护任务', s.jobs_active || 0, s.jobs_active ? '后台执行中' : '空闲', s.jobs_active ? 'blue' : '', '#/tasks'),
       tcTile('采集', s.scan_state === 'running' ? '进行中' : '空闲', s.scan_state === 'running' ? '正在扫描站点' : '等待下次扫描', s.scan_state === 'running' ? 'blue' : '', '#/scans'),
+      tcTile('写真', s.photo_state === 'running' ? '采集中' : `待采 ${s.photo_pending || 0}`, s.photo_failed ? `失败 ${s.photo_failed}` : (s.photo_queue ? `队列 ${s.photo_queue}` : 'PDF 队列正常'), s.photo_failed ? 'bad' : (s.photo_state === 'running' ? 'blue' : ''), '#/photos'),
       tcTile('字幕', s.subtitles_busy || 0, s.subtitles_failed ? `失败 ${s.subtitles_failed}` : '队列正常', s.subtitles_failed ? 'warn' : '', '#/subtitles'),
     ].join('');
   }
@@ -2276,9 +2320,9 @@
         <div class="field"><label>采集模块</label><div class="scan-options">
           ${modulesOfGroup(state.group).map((m) => `<label class="check-card"><input type="checkbox" class="sched-module" value="${m.key}" ${modules.has(m.key) ? 'checked' : ''}><span class="name">${m.label}</span></label>`).join('')}
         </div></div>
-        <label class="checkbox-line" style="margin-bottom:8px"><input type="checkbox" id="sched-details" ${current.details ? 'checked' : ''}> 同步详情与分集（自动下载必需）</label>
+        <label class="checkbox-line" style="margin-bottom:8px"><input type="checkbox" id="sched-details" ${current.details ? 'checked' : ''}> ${state.group === 'photo' ? '同步详情与标签（写真采集必需，用于按标签筛选）' : '同步详情与分集（自动下载必需）'}</label>
         <label class="checkbox-line"><input type="checkbox" id="sched-enabled" ${current.enabled ? 'checked' : ''}> 创建后立即启用</label>
-        <div class="scan-note" style="margin-top:12px">定时任务执行的是全量扫库（最新 + 热播 + 精选 / 演员订阅），会按订阅设置自动下载新集。</div>
+        <div class="scan-note" style="margin-top:12px">${state.group === 'photo' ? '写真定时任务只扫最新 1 页，扫描完成后自动入队新套图（最多 50 本），生成 PDF 后删除原图。写真任务需要单独创建，不能和短剧/欧美模块混排。' : '定时任务执行的是全量扫库（最新 + 热播 + 精选 / 演员订阅），会按订阅设置自动下载新集。'}</div>
       </div>
       <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="sched-save">保存</button></div>
     `, { wide: true });
@@ -2303,6 +2347,380 @@
         renderSchedulesView();
       } catch (err) { toast(err.message, 'err'); }
     });
+  }
+
+  // --------------------------------------------------------------------- photos
+  const PHOTO_STATES = [
+    { key: 'all', label: '全部' },
+    { key: 'pending', label: '待采集' },
+    { key: 'done', label: '已生成' },
+    { key: 'failed', label: '失败' },
+    { key: 'favorite', label: '收藏' },
+  ];
+  const PHOTO_STATE_LABEL = { new: '待采集', downloading: '下载中', done: '已生成', failed: '失败', partial: '部分完成' };
+  let photoTimer = null;
+
+  function photoStatsHTML(stats = {}) {
+    return `<div class="photo-kpis">
+      <div><b>${stats.total || 0}</b><span>套图</span></div>
+      <div class="ok"><b>${stats.done || 0}</b><span>已生成 PDF</span></div>
+      <div class="warn"><b>${stats.pending || 0}</b><span>待采集</span></div>
+      <div class="bad"><b>${stats.failed || 0}</b><span>失败</span></div>
+      <div><b>${stats.images || 0}</b><span>图片</span></div>
+      <div><b>${fmtBytes(stats.pdf_bytes || 0)}</b><span>PDF 体积</span></div>
+    </div>`;
+  }
+
+  function photoJobHTML(label, job, tone = '') {
+    if (!job || job.state !== 'running') return '';
+    const total = Number(job.current_total || job.total || 0);
+    const done = Number(job.current_done || job.done || 0);
+    const message = job.current || job.message || '准备中…';
+    const extra = job.state === 'running' && job.queue ? ` · 队列 ${job.queue}` : '';
+    return `<div class="photo-banner ${tone}">
+      <div class="photo-pulse"></div>
+      <div class="photo-banner-text"><b>${h(label)}</b><span>${h(message)}${extra}</span></div>
+      <div class="photo-banner-bar"><span style="width:${pct(done, total)}%"></span></div>
+      <div class="photo-banner-count">${done} / ${total || '—'}</div>
+    </div>`;
+  }
+
+  function photoBannersHTML() {
+    const p = state.photo;
+    return [
+      photoJobHTML('正在扫描写真分类', p.scan),
+      photoJobHTML('正在下载并合并 PDF', p.job, 'busy'),
+      photoJobHTML('正在同步写真标签', p.tagJob, 'soft'),
+    ].join('');
+  }
+
+  function photoCatsHTML() {
+    const p = state.photo;
+    const roots = (p.tree || []);
+    const all = `<button class="photo-cat ${!p.category ? 'on' : ''}" data-action="photo-cat" data-cat="">全部<span>${(p.stats || {}).total || 0}</span></button>`;
+    const rootHTML = roots.map((root) => {
+      const key = String(root.key || '');
+      const selected = p.category === key || p.category.startsWith(key + '-') && root.kind === 'group';
+      if (root.kind === 'external') {
+        return `<a class="photo-cat ext" href="${h(root.url || '#')}" target="_blank" rel="noopener" title="外站，不在本站采集范围">${h(root.label)}<span>外站</span></a>`;
+      }
+      return `<button class="photo-cat ${selected ? 'on' : ''}" data-action="photo-cat" data-cat="${h(key)}">${h(root.label)}<span>${root.sets_count || 0}</span></button>`;
+    }).join('');
+    const root = roots.find((item) => item.key === p.category
+      || (item.children || []).some((child) => child.key === p.category));
+    const children = root && root.children && root.children.length
+      ? `<div class="photo-subcats">
+          <button class="photo-sub ${p.category === root.key ? 'on' : ''}" data-action="photo-cat" data-cat="${h(root.key)}">全部 ${h(root.label)}</button>
+          ${root.children.map((child) => `<button class="photo-sub ${p.category === child.key ? 'on' : ''}" data-action="photo-cat" data-cat="${h(child.key)}">${h(child.label)}<i>${child.sets_count || 0}</i></button>`).join('')}
+        </div>`
+      : '';
+    return `<div class="photo-cats">${all}${rootHTML}</div>${children}`;
+  }
+
+  function photoFiltersHTML() {
+    const p = state.photo;
+    const chips = PHOTO_STATES.map((item) => {
+      const count = item.key === 'favorite' ? '' : (p.stats || {})[item.key] || (item.key === 'pending' ? (p.stats || {}).pending : '');
+      return `<button class="photo-chip ${p.state === item.key ? 'on' : ''}" data-action="photo-state" data-state="${item.key}">${item.label}${count ? `<i>${count}</i>` : ''}</button>`;
+    }).join('');
+    const tagOptions = ['<option value="">全部标签</option>']
+      .concat((p.tags || []).map((tag) => `<option value="${h(tag.name)}" ${p.tag === tag.name ? 'selected' : ''}>${h(tag.name)}（${tag.count}）</option>`))
+      .join('');
+    return `<div class="photo-controls">
+      <div class="photo-chips">${chips}</div>
+      <select class="select sm" id="photo-tag-filter" title="按标签筛选">${tagOptions}</select>
+      <select class="select sm" id="photo-sort-filter" title="排序">
+        <option value="published" ${p.sort === 'published' ? 'selected' : ''}>按发布时间</option>
+        <option value="updated" ${p.sort === 'updated' ? 'selected' : ''}>按更新时间</option>
+        <option value="images" ${p.sort === 'images' ? 'selected' : ''}>按图片数</option>
+        <option value="title" ${p.sort === 'title' ? 'selected' : ''}>按标题</option>
+      </select>
+    </div>`;
+  }
+
+  function photoToolbarHTML() {
+    const p = state.photo;
+    return `<div class="photo-toolbar">
+      <label class="photo-checkall"><input type="checkbox" id="photo-check-all"> 全选本页</label>
+      <span class="photo-total" id="photo-toolbar-count">共 ${p.total || 0} 套</span>
+      <span class="spacer"></span>
+      <button class="btn sm pri" data-action="photo-collect-selected">采集选中 <b id="photo-selected-count">${p.selected.size}</b></button>
+      <button class="btn sm" data-action="photo-collect-filter">按当前筛选采集</button>
+      <button class="btn sm ghost" data-action="photo-tag-sync">同步标签</button>
+      <button class="btn sm ghost" data-action="photo-stop">停止队列</button>
+    </div>`;
+  }
+
+  function photoCardHTML(item) {
+    const p = state.photo;
+    const selected = p.selected.has(Number(item.id));
+    const stateKey = String(item.state || 'new');
+    const cls = stateKey === 'done' ? 'ok' : stateKey === 'failed' ? 'bad' : stateKey === 'downloading' ? 'busy' : '';
+    const tags = (item.tags || []).slice(0, 3).map((tag) => `<span>${h(tag)}</span>`).join('');
+    const cover = item.cover || '';
+    const fallback = item.cover_url && item.cover_url !== cover ? item.cover_url : '';
+    const onerr = fallback ? `if(this.dataset.fb){this.src=this.dataset.fb;this.removeAttribute('data-fb')}else{this.style.display='none'}` : `this.style.display='none'`;
+    const pdf = item.pdf_url ? `<a class="photo-pdf" href="${h(item.pdf_url)}" target="_blank" rel="noopener" title="打开 PDF">PDF</a>` : '';
+    const progress = stateKey === 'downloading' && item.total_images
+      ? `<span class="photo-progress">${item.downloaded_images || 0}/${item.total_images}</span>` : '';
+    return `<article class="photo-card ${selected ? 'selected' : ''}" data-photo-id="${item.id}">
+      <label class="photo-check"><input type="checkbox" data-photo-check="${item.id}" ${selected ? 'checked' : ''}></label>
+      <div class="photo-cover">
+        ${cover ? `<img src="${h(cover)}" data-fb="${h(fallback)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="${onerr}">` : '<div class="photo-ph">◫</div>'}
+        <span class="photo-state ${cls}">${h(PHOTO_STATE_LABEL[stateKey] || stateKey)}</span>
+        ${progress}
+        ${pdf}
+      </div>
+      <div class="photo-body">
+        <div class="photo-title" title="${h(item.title || '')}">${h(item.title || '未命名')}</div>
+        <div class="photo-meta"><span>${h(item.category_label || item.category_key || '未分类')}</span><span>${h(item.published_at || '')}</span></div>
+        <div class="photo-tags">${tags || '<span class="dim">未同步标签</span>'}<em>${item.total_images ? `${item.total_images} 图` : '待同步'}</em></div>
+        <div class="photo-actions">
+          <button class="btn sm ${stateKey === 'done' ? '' : 'pri'}" data-action="photo-collect" data-id="${item.id}" ${stateKey === 'downloading' ? 'disabled' : ''}>${stateKey === 'done' ? '重新生成' : '采集 PDF'}</button>
+          <button class="photo-fav ${item.favorite ? 'on' : ''}" data-action="photo-fav" data-id="${item.id}" title="${item.favorite ? '取消收藏' : '收藏'}">${item.favorite ? '★' : '☆'}</button>
+        </div>
+      </div>
+    </article>`;
+  }
+
+  function photoPagerHTML() {
+    const p = state.photo;
+    if ((p.pages || 1) <= 1) return '';
+    const current = p.page;
+    const pages = p.pages;
+    const nums = [];
+    const start = Math.max(1, current - 2);
+    const end = Math.min(pages, start + 4);
+    for (let i = start; i <= end; i += 1) nums.push(i);
+    return `<div class="photo-pager">
+      <button class="btn sm" data-action="photo-page" data-page="${current - 1}" ${current <= 1 ? 'disabled' : ''}>上一页</button>
+      ${nums.map((n) => `<button class="photo-page ${n === current ? 'on' : ''}" data-action="photo-page" data-page="${n}">${n}</button>`).join('')}
+      <button class="btn sm" data-action="photo-page" data-page="${current + 1}" ${current >= pages ? 'disabled' : ''}>下一页</button>
+      <span>第 ${current} / ${pages} 页</span>
+    </div>`;
+  }
+
+  async function loadPhotoCategories() {
+    const res = await api('/photos/categories');
+    const p = state.photo;
+    p.categories = res.items || [];
+    p.tree = res.tree || [];
+    p.tags = res.tags || [];
+    p.stats = res.stats || {};
+    state.stats.photos = p.stats;
+  }
+
+  function photoQuery() {
+    const p = state.photo;
+    const params = new URLSearchParams({
+      category: p.category || '', tag: p.tag || '', q: p.q || '', state: p.state || 'all',
+      sort: p.sort || 'published', page: String(p.page || 1), per_page: String(p.per_page || 30),
+    });
+    if (p.state === 'favorite') params.set('favorite', '1');
+    return params.toString();
+  }
+
+  async function loadPhotoList() {
+    const p = state.photo;
+    const token = renderToken;
+    try {
+      const res = await api(`/photos?${photoQuery()}`);
+      if (token !== renderToken) return;
+      p.items = res.items || [];
+      p.total = res.total || 0;
+      p.page = res.page || 1;
+      p.pages = res.pages || 1;
+      p.stats = res.stats || p.stats;
+      state.stats.photos = p.stats;
+      updateHeader();
+      const results = $('#photo-results');
+      if (results) {
+        results.innerHTML = p.items.length
+          ? p.items.map(photoCardHTML).join('')
+          : emptyHTML('还没有写真套图', '先点「刷新分类」拉取站点导航，再点「扫描套图」抓列表。', '扫描套图', 'photo-scan-open');
+        const count = $('#photo-toolbar-count');
+        if (count) count.textContent = `共 ${p.total} 套`;
+        const pager = $('#photo-pager');
+        if (pager) pager.innerHTML = photoPagerHTML();
+        syncPhotoSelection();
+      }
+      const kpis = $('#photo-kpis');
+      if (kpis) kpis.innerHTML = photoStatsHTML(p.stats);
+    } catch (err) {
+      toast(`写真列表加载失败：${err.message}`, 'err');
+    }
+  }
+
+  async function renderPhotosView() {
+    const token = ++renderToken;
+    const p = state.photo;
+    if ($('#search-input')) $('#search-input').value = p.q || '';
+    if ($('#search-wrap')) $('#search-wrap').classList.toggle('has', !!p.q);
+    $('#view').innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
+    try {
+      if (!p.tree.length) await loadPhotoCategories();
+      if (token !== renderToken) return;
+      $('#view').innerHTML = `
+        <div class="page-head photo-head">
+          <div><h1>写真采集</h1><p>秀人网 xiurenai.com · 按分类抓套图，合并 PDF 后自动删除原图</p></div>
+          <div class="right">
+            <button class="btn sm" data-action="photo-nav-refresh">刷新分类</button>
+            <button class="btn sm" data-action="photo-scan-open">扫描套图</button>
+            <button class="btn sm pri" data-action="photo-scan-open">＋ 开始采集</button>
+            ${p.scan && p.scan.state === 'running' ? '<button class="btn sm ghost" data-action="photo-scan-stop">停止扫描</button>' : ''}
+          </div>
+        </div>
+        <div id="photo-kpis">${photoStatsHTML(p.stats)}</div>
+        <div id="photo-banners">${photoBannersHTML()}</div>
+        <div class="photo-filterbar">${photoCatsHTML()}${photoFiltersHTML()}</div>
+        ${photoToolbarHTML()}
+        <div id="photo-results" class="photo-grid"><div class="skeleton" style="height:260px"></div></div>
+        <div id="photo-pager"></div>`;
+      await loadPhotoList();
+      if (token === renderToken) startPhotoPolling();
+    } catch (err) {
+      if (token === renderToken) $('#view').innerHTML = emptyHTML('写真采集加载失败', err.message, '重试', 'reload');
+    }
+  }
+
+  function syncPhotoSelection() {
+    const p = state.photo;
+    $$('#photo-results .photo-card').forEach((card) => {
+      const id = Number(card.dataset.photoId);
+      const selected = p.selected.has(id);
+      card.classList.toggle('selected', selected);
+      const check = card.querySelector('[data-photo-check]');
+      if (check) check.checked = selected;
+    });
+    const count = $('#photo-selected-count');
+    if (count) count.textContent = String(p.selected.size);
+    $$('[data-action="photo-collect-selected"]').forEach((btn) => { btn.disabled = p.selected.size === 0; });
+    const all = $('#photo-check-all');
+    if (all) all.checked = p.items.length > 0 && p.items.every((item) => p.selected.has(Number(item.id)));
+  }
+
+  async function refreshPhotoStatus() {
+    if (state.route.name !== 'photos') return;
+    try {
+      const res = await api('/photos/status');
+      const p = state.photo;
+      const wasRunning = [p.scan, p.job, p.tagJob].some((job) => job && job.state === 'running');
+      p.scan = res.jobs.scan;
+      p.job = res.jobs.collect;
+      p.tagJob = res.jobs.tag;
+      p.stats = res.stats || p.stats;
+      p.tags = res.tags || p.tags;
+      const banners = $('#photo-banners');
+      if (banners) banners.innerHTML = photoBannersHTML();
+      const kpis = $('#photo-kpis');
+      if (kpis) kpis.innerHTML = photoStatsHTML(p.stats);
+      state.stats.photos = p.stats;
+      updateHeader();
+      const nowRunning = [p.scan, p.job, p.tagJob].some((job) => job && job.state === 'running');
+      if (wasRunning && !nowRunning) {
+        await loadPhotoCategories();
+        await loadPhotoList();
+      }
+    } catch (_) {}
+  }
+
+  function startPhotoPolling() {
+    if (photoTimer) clearInterval(photoTimer);
+    photoTimer = setInterval(refreshPhotoStatus, 2000);
+  }
+
+  async function photoScanStart(payload, close = null) {
+    try {
+      const res = await api('/photos/scan', { method: 'POST', body: payload, timeout: 60000 });
+      toast(res.message || '已开始扫描', 'ok');
+      if (close) close();
+      await loadPhotoCategories();
+      await renderPhotosView();
+      await refreshPhotoStatus();
+    } catch (err) { toast(err.message, 'err'); }
+  }
+
+  function openPhotoScanModal() {
+    const p = state.photo;
+    const leaves = [];
+    (p.tree || []).forEach((root) => {
+      if (root.kind === 'external') return;
+      if (root.children && root.children.length) {
+        root.children.forEach((child) => leaves.push({ key: child.key, label: `${root.label} / ${child.label}` }));
+      } else {
+        leaves.push({ key: root.key, label: root.label });
+      }
+    });
+    if (!leaves.length && p.categories.length) {
+      p.categories.filter((item) => item.kind !== 'group' && item.kind !== 'external')
+        .forEach((item) => leaves.push({ key: item.key, label: item.label }));
+    }
+    const selected = new Set(p.category ? [p.category] : leaves.map((item) => item.key));
+    const modal = openModal(`
+      ${modalHead('扫描写真套图')}
+      <div class="mbody">
+        <div class="field"><label>分类（可多选）</label>
+          <div class="photo-scan-cats">
+            ${leaves.map((item) => `<label class="check-card"><input type="checkbox" class="photo-scan-cat" value="${h(item.key)}" ${selected.has(item.key) ? 'checked' : ''}><span class="name">${h(item.label)}</span></label>`).join('')}
+          </div>
+        </div>
+        <div class="field"><label>每个分类页数上限（0 = 全部页）</label><input id="photo-scan-pages" type="number" min="0" value="0"></div>
+        <label class="checkbox-line"><input type="checkbox" id="photo-scan-details"> 同时同步详情与标签（慢，会逐本打开详情页）</label>
+        <label class="checkbox-line"><input type="checkbox" id="photo-scan-auto"> 扫描完成后自动入队采集新套图（最多 50 本）</label>
+        <div class="scan-note" style="margin-top:12px">首次会按 ${leaves.length} 个叶子分类逐页抓列表；如果全部分类都选、页数填 0，会翻完站点全部分页，耗时较长。采集时每本 4 线程下载图片，生成 PDF 后删除原图。</div>
+      </div>
+      <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="photo-scan-start">开始扫描</button></div>
+    `, { wide: true });
+    modal.q('#photo-scan-start').addEventListener('click', () => {
+      const categories = $$('.photo-scan-cat', modal.mask).filter((box) => box.checked).map((box) => box.value);
+      if (!categories.length) { toast('至少选择一个分类', 'err'); return; }
+      photoScanStart({
+        categories,
+        pages: Number(modal.q('#photo-scan-pages').value || 0),
+        details: modal.q('#photo-scan-details').checked,
+        auto_collect: modal.q('#photo-scan-auto').checked,
+      }, modal.close);
+    });
+  }
+
+  async function photoCollectSelected() {
+    const p = state.photo;
+    const ids = Array.from(p.selected);
+    if (!ids.length) { toast('先勾选要采集的套图', 'err'); return; }
+    if (!confirm(`将把 ${ids.length} 本写真加入采集队列，生成 PDF 后删除原图。继续？`)) return;
+    try {
+      const res = await api('/photos/collect', { method: 'POST', body: { ids } });
+      toast(res.message || '已加入采集队列', 'ok');
+      p.selected.clear();
+      syncPhotoSelection();
+      await refreshPhotoStatus();
+    } catch (err) { toast(err.message, 'err'); }
+  }
+
+  async function photoCollectFilter() {
+    const p = state.photo;
+    if (!confirm('将按当前分类 / 标签 / 状态筛选，采集最多 30 本。继续？')) return;
+    try {
+      const res = await api('/photos/collect', {
+        method: 'POST',
+        body: { filters: { category: p.category, tag: p.tag, q: p.q, state: p.state === 'favorite' ? 'all' : p.state, favorite: p.state === 'favorite' }, limit: 30 },
+      });
+      toast(res.message || '已加入采集队列', 'ok');
+      await refreshPhotoStatus();
+    } catch (err) { toast(err.message, 'err'); }
+  }
+
+  async function photoSyncTags() {
+    const p = state.photo;
+    if (!confirm('将按当前筛选同步前 200 本的详情标签，逐本打开详情页，耗时较长。继续？')) return;
+    try {
+      const res = await api('/photos/tags/sync', {
+        method: 'POST',
+        body: { filters: { category: p.category, tag: p.tag, q: p.q, state: p.state === 'favorite' ? 'all' : p.state }, limit: 200 },
+      });
+      toast(res.message || '已开始同步标签', 'ok');
+      await refreshPhotoStatus();
+    } catch (err) { toast(err.message, 'err'); }
   }
 
   // --------------------------------------------------------------------- scans
@@ -3777,6 +4195,14 @@
     state.page = 1;
     state.selected.clear();
     state.filteredIds = [];
+    if (state.route.name === 'photos') {
+      state.photo.q = state.q;
+      state.photo.page = 1;
+      state.photo.selected.clear();
+      updateHeader();
+      loadPhotoList();
+      return;
+    }
     updateBatchBar();
     updateHeader();
     updateSidebarCounts();
@@ -3827,6 +4253,65 @@
     switch (action) {
       case 'open-scan': openScanModal(); break;
       case 'open-filter': openFilterModal(); break;
+      case 'photo-cat': {
+        const p = state.photo;
+        p.category = el.dataset.cat || '';
+        p.page = 1;
+        p.selected.clear();
+        await renderPhotosView();
+        break;
+      }
+      case 'photo-state': {
+        const p = state.photo;
+        p.state = el.dataset.state || 'all';
+        p.page = 1;
+        p.selected.clear();
+        await renderPhotosView();
+        break;
+      }
+      case 'photo-page': {
+        const p = state.photo;
+        p.page = Math.max(1, Number(el.dataset.page || 1));
+        p.selected.clear();
+        await loadPhotoList();
+        break;
+      }
+      case 'photo-nav-refresh': {
+        try {
+          const res = await api('/photos/nav/refresh', { method: 'POST', timeout: 60000 });
+          toast(res.message || '分类已刷新', 'ok');
+          state.photo.category = '';
+          await loadPhotoCategories();
+          await renderPhotosView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'photo-scan-open': openPhotoScanModal(); break;
+      case 'photo-scan-stop':
+        try { await api('/photos/scan/stop', { method: 'POST' }); toast('已请求停止扫描', 'ok'); } catch (err) { toast(err.message, 'err'); }
+        break;
+      case 'photo-collect-selected': await photoCollectSelected(); break;
+      case 'photo-collect-filter': await photoCollectFilter(); break;
+      case 'photo-tag-sync': await photoSyncTags(); break;
+      case 'photo-stop':
+        try { await api('/photos/collect/stop', { method: 'POST' }); toast('已停止写真队列，当前这一本会完成', 'ok'); await refreshPhotoStatus(); } catch (err) { toast(err.message, 'err'); }
+        break;
+      case 'photo-collect': {
+        try {
+          const res = await api(`/photos/${id}/collect`, { method: 'POST', body: { force: true } });
+          toast(res.message || '已加入采集队列', 'ok');
+          await refreshPhotoStatus();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'photo-fav': {
+        try {
+          const res = await api(`/photos/${id}/favorite`, { method: 'POST' });
+          toast(res.message || '已更新收藏', 'ok');
+          await loadPhotoList();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
       case 'open-hub': navigate('/hub'); break;
       case 'enter-group': enterGroup(el.dataset.group); break;
       case 'open-creators': navigate('/creators'); break;
@@ -3841,6 +4326,7 @@
       case 'manage-tags': navigate('/tags'); break;
       case 'set-module': {
         const mod = el.dataset.module;
+        if (mod === 'xr') { navigate('/photos'); break; }
         state.module = mod; state.page = 1;
         state.selected.clear(); state.filteredIds = []; updateBatchBar();
         if (mod === 'all') {
@@ -5088,7 +5574,29 @@
   });
 
   document.addEventListener('change', (event) => {
-    if (event.target.id === 'q-sort') {
+    if (event.target.id === 'photo-check-all') {
+      const p = state.photo;
+      p.selected.clear();
+      if (event.target.checked) p.items.forEach((item) => p.selected.add(Number(item.id)));
+      syncPhotoSelection();
+    } else if (event.target.matches('[data-photo-check]')) {
+      const p = state.photo;
+      const id = Number(event.target.dataset.photoCheck);
+      if (event.target.checked) p.selected.add(id); else p.selected.delete(id);
+      syncPhotoSelection();
+    } else if (event.target.id === 'photo-tag-filter') {
+      const p = state.photo;
+      p.tag = event.target.value;
+      p.page = 1;
+      p.selected.clear();
+      renderPhotosView();
+    } else if (event.target.id === 'photo-sort-filter') {
+      const p = state.photo;
+      p.sort = event.target.value;
+      p.page = 1;
+      p.selected.clear();
+      renderPhotosView();
+    } else if (event.target.id === 'q-sort') {
       queueState().sort = event.target.value;
       queueState().page = 1;
       loadQueuePage();
@@ -5171,7 +5679,7 @@
     }
   });
 
-  $('#btn-scan').addEventListener('click', openScanModal);
+  $('#btn-scan').addEventListener('click', () => state.group === 'photo' ? openPhotoScanModal() : openScanModal());
   $('#btn-notify').addEventListener('click', (event) => {
     event.stopPropagation();
     const panel = $('#notify-panel');
@@ -5232,6 +5740,10 @@
   async function render(opts = {}) {
     updateDocumentTitle();
     updateHeader();
+    if (state.route.name !== 'photos' && photoTimer) {
+      clearInterval(photoTimer);
+      photoTimer = null;
+    }
     if (state.route.name !== 'tasks' && taskTimer) {
       clearInterval(taskTimer);
       taskTimer = null;
@@ -5241,6 +5753,7 @@
       renderSidebar();
       await renderHubView();
     } else if (r.name === 'library' || r.name === 'module') {
+      if (state.group === 'photo') { navigate('/photos'); return; }
       if (r.name === 'module') {
         const mod = MODULES.find((m) => m.key === r.module);
         if (mod) setGroup(mod.group);
@@ -5270,6 +5783,10 @@
       await renderDuplicatesView();
     } else if (r.name === 'schedules') {
       await renderSchedulesView();
+    } else if (r.name === 'photos') {
+      setGroup('photo');
+      await loadStats();
+      await renderPhotosView();
     } else if (r.name === 'scans') {
       await renderScansView();
     } else if (r.name === 'settings') {

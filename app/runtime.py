@@ -7,6 +7,7 @@ from .db import Database
 from .downloader import DownloadManager
 from .hlsproxy import HlsProxy
 from .jobs import JobManager
+from .photos import PhotoManager
 from .providers import build_providers
 from .scan import ScanManager
 from .scheduler import Scheduler
@@ -21,8 +22,9 @@ scraper = scrapers["huangguo"]
 translator = Translator(db, settings)
 subtitles = SubtitleManager(db, settings)
 downloads = DownloadManager(db, settings, scrapers, subtitles=subtitles)
+photos = PhotoManager(db, settings)
 scan = ScanManager(db, settings, scrapers, downloads, translator)
-scheduler = Scheduler(db, settings, scan)
+scheduler = Scheduler(db, settings, scan, photos)
 covers = CoverBackfillManager(db, settings)
 images = ImageRepairManager(db, settings, scrapers)
 title_translate = TitleTranslateManager(db, settings, translator)

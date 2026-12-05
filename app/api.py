@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from . import nfo
 from .actors import ensure_avatars
@@ -37,6 +37,7 @@ from .runtime import (
     hls,
     images,
     jobs,
+    photos,
     scan,
     scheduler,
     scraper,
@@ -196,6 +197,7 @@ def stats(group: str = ""):
     data["scan"] = scan.status()
     data["tasks"] = downloads.summary(group=group)
     data["subtitles"] = subtitles.status()
+    data["photos"] = photos.store.stats()
     return ok(**data)
 
 
@@ -220,6 +222,8 @@ def task_center(group: str = ""):
     sub_counts = sub.get("counts") or {}
     jobs_rows = jobs.list(limit=30)
     active_jobs = [j for j in jobs_rows if j.get("state") in ("queued", "running")]
+    photo_jobs = photos.status()
+    photo_stats = photos.store.stats()
     return ok(
         group=group,
         summary={
@@ -232,12 +236,17 @@ def task_center(group: str = ""):
             "subtitles_failed": int(sub_counts.get("failed") or 0),
             "subtitles_busy": int(sub_counts.get("running") or 0) + int(sub_counts.get("queued") or 0),
             "jobs_active": len(active_jobs),
+            "photo_state": (photo_jobs.get("collect") or {}).get("state") or "idle",
+            "photo_pending": int(photo_stats.get("pending") or 0),
+            "photo_failed": int(photo_stats.get("failed") or 0),
+            "photo_queue": int(photo_jobs.get("queue") or 0),
         },
         downloads=db.list_tasks(limit=30, group=group, sort="auto"),
         scan=scan.status(),
         covers=images.status(),
         subtitles=sub,
         jobs=jobs_rows,
+        photos=photo_jobs,
     )
 
 
@@ -1316,13 +1325,15 @@ def _schedule_payload(payload: dict) -> dict:
     if not weekdays:
         fail("至少选择一天")
     group = str(payload.get("group") or "")
-    default_modules = modules_in_group(group) if group else list(MODULES.keys())
+    default_modules = modules_in_group(group) if group else [m for m in MODULES if m != "xr"]
     modules = [m for m in (payload.get("modules") or default_modules) if m in MODULES]
     if group:
         allowed = set(default_modules)
         modules = [m for m in modules if m in allowed]
     if not modules:
         fail("至少选择一个模块")
+    if "xr" in modules and len(modules) > 1:
+        fail("写真采集需要单独建定时任务，不能和短剧/欧美模块混排")
     return {
         "name": name,
         "time": f"{hour:02d}:{minute:02d}",
@@ -1405,6 +1416,195 @@ def run_schedule(schedule_id: int):
 @router.get("/covers")
 def cover_status():
     return ok(covers=covers.status())
+
+
+# --------------------------------------------------------------------- photos
+def _photo_item(item: dict) -> dict:
+    data = dict(item)
+    data["tags"] = item.get("tags") or []
+    cover_path = Path(str(item.get("cover_path") or ""))
+    data["cover"] = f"/covers/photos/{item['id']}.jpg" if cover_path.is_file() else str(item.get("cover_url") or "")
+    pdf_path = Path(str(item.get("pdf_path") or ""))
+    data["pdf_url"] = f"/api/photos/{item['id']}/pdf" if pdf_path.is_file() else ""
+    data["pdf_ready"] = bool(data["pdf_url"])
+    return data
+
+
+def _photo_tree(items: list[dict]) -> list[dict]:
+    roots = [dict(item) for item in items if not item.get("parent_key")]
+    by_parent: dict[str, list[dict]] = {}
+    for item in items:
+        parent = str(item.get("parent_key") or "")
+        if parent:
+            by_parent.setdefault(parent, []).append(dict(item))
+    for root in roots:
+        root["children"] = by_parent.get(str(root.get("key")), [])
+    return roots
+
+
+@router.get("/photos/categories")
+def photo_categories():
+    try:
+        photos.ensure_nav()
+    except Exception:
+        pass
+    items = photos.store.categories()
+    return ok(
+        items=items,
+        tree=_photo_tree(items),
+        tags=photos.store.tags(),
+        stats=photos.store.stats(),
+        source="xiuren",
+        site="https://www.xiurenai.com/",
+    )
+
+
+@router.get("/photos/status")
+def photo_status():
+    return ok(
+        jobs=photos.status(),
+        stats=photos.store.stats(),
+        tags=photos.store.tags(),
+        categories=len(photos.store.categories()),
+    )
+
+
+@router.post("/photos/nav/refresh")
+def photo_nav_refresh():
+    try:
+        items = photos.refresh_nav()
+    except Exception as exc:
+        fail(f"刷新写真分类失败：{exc}", 502)
+    return ok(items=items, tree=_photo_tree(items), message=f"已更新 {len(items)} 个分类")
+
+
+@router.post("/photos/scan")
+def photo_scan(payload: dict = Body(default={})):
+    categories = [str(c) for c in (payload.get("categories") or []) if str(c).strip()]
+    started, message = photos.start_scan(
+        categories=categories,
+        pages=int(payload.get("pages") or 0),
+        details=bool(payload.get("details", False)),
+        auto_collect=bool(payload.get("auto_collect", False)),
+        incremental=bool(payload.get("incremental", False)),
+    )
+    if not started:
+        fail(message, 409)
+    return ok(message=message, jobs=photos.status())
+
+
+@router.post("/photos/scan/stop")
+def photo_scan_stop():
+    photos.stop_scan()
+    return ok(message="已请求停止写真扫描")
+
+
+@router.post("/photos/tags/sync")
+def photo_tags_sync(payload: dict = Body(default={})):
+    started, message = photos.start_sync_tags(
+        filters=payload.get("filters") or {},
+        limit=int(payload.get("limit") or 0),
+    )
+    if not started:
+        fail(message, 409)
+    return ok(message=message, jobs=photos.status())
+
+
+@router.get("/photos/tags")
+def photo_tags():
+    return ok(items=photos.store.tags())
+
+
+@router.post("/photos/collect")
+def photo_collect(payload: dict = Body(default={})):
+    ids = payload.get("ids") or []
+    if not ids:
+        limit = int(payload.get("limit") or settings.get_int("photo_batch_limit", 30) or 30)
+        started, message = photos.start_collect(
+            filters=payload.get("filters") or {"state": "pending"}, limit=limit,
+        )
+    else:
+        started, message = photos.start_collect(ids=ids, force=bool(payload.get("force")))
+    if not started:
+        fail(message, 409)
+    return ok(message=message, jobs=photos.status())
+
+
+@router.post("/photos/collect/stop")
+def photo_collect_stop():
+    photos.stop_collect()
+    return ok(message="已停止写真队列，当前这一本会完成")
+
+
+@router.get("/photos")
+def photo_list(
+    category: str = Query(""),
+    tag: str = Query(""),
+    q: str = Query(""),
+    state: str = Query("all"),
+    favorite: int = Query(0),
+    sort: str = Query("updated"),
+    page: int = Query(1),
+    per_page: int = Query(36),
+):
+    data = photos.store.list_sets(
+        category=category, tag=tag, q=q, state=state,
+        favorite=bool(favorite), sort=sort, page=page, per_page=per_page,
+    )
+    data["items"] = [_photo_item(item) for item in data["items"]]
+    data["stats"] = photos.store.stats()
+    return ok(**data)
+
+
+@router.post("/photos/{set_id}/favorite")
+def photo_favorite(set_id: int, payload: dict = Body(default={})):
+    row = photos.store.get_set(set_id)
+    if not row:
+        fail("写真套图不存在", 404)
+    value = payload.get("favorite")
+    favorite = (1 if not row.get("favorite") else 0) if value is None else (1 if value else 0)
+    photos.store.update_set(set_id, favorite=favorite)
+    return ok(favorite=bool(favorite), message="已收藏" if favorite else "已取消收藏")
+
+
+@router.post("/photos/{set_id}/collect")
+def photo_collect_one(set_id: int, payload: dict = Body(default={})):
+    if not photos.store.get_set(set_id):
+        fail("写真套图不存在", 404)
+    started, message = photos.start_collect(ids=[set_id], force=bool(payload.get("force")))
+    if not started:
+        fail(message, 409)
+    return ok(message=message, jobs=photos.status())
+
+
+@router.get("/photos/{set_id}")
+def photo_detail(set_id: int):
+    row = photos.store.get_set(set_id)
+    if not row:
+        fail("写真套图不存在", 404)
+    data = _photo_item(row)
+    data["images"] = [
+        {
+            "idx": int(image.get("idx") or 0),
+            "url": image.get("url") or "",
+            "bytes": int(image.get("bytes") or 0),
+            "content_type": image.get("content_type") or "",
+        }
+        for image in (row.get("images") or [])
+    ]
+    return ok(item=data)
+
+
+@router.get("/photos/{set_id}/pdf")
+def photo_pdf(set_id: int):
+    row = photos.store.get_set(set_id)
+    if not row:
+        fail("写真套图不存在", 404)
+    path = Path(str(row.get("pdf_path") or ""))
+    if not path.is_file():
+        fail("这本写真还没有生成 PDF", 404)
+    name = f"{row.get('title') or path.stem}.pdf"
+    return FileResponse(path, media_type="application/pdf", filename=name)
 
 
 # --------------------------------------------------------------- nfo rebuild

@@ -57,14 +57,32 @@ def format_datetime(value: datetime | None) -> str:
 
 
 class Scheduler:
-    def __init__(self, db: Database, settings: Settings, scan: ScanManager) -> None:
+    def __init__(self, db: Database, settings: Settings, scan: ScanManager, photos=None) -> None:
         self.db = db
         self.settings = settings
         self.scan = scan
+        self.photos = photos
         self.stop_event = threading.Event()
         self.lock = threading.RLock()
         self.thread: threading.Thread | None = None
         self.active_schedule_id: int | None = None
+
+    @staticmethod
+    def _photo_schedule(schedule: dict) -> bool:
+        return [str(m) for m in (schedule.get("modules") or [])] == ["xr"]
+
+    def _photo_status(self) -> tuple[bool, str, str]:
+        if not self.photos:
+            return False, "idle", "写真模块未启用"
+        status = self.photos.status()
+        for key in ("scan", "collect", "tag"):
+            job = status.get(key) or {}
+            if job.get("state") == "error":
+                errors = job.get("errors") or []
+                return False, "error", (errors[-1] if errors else job.get("message") or "写真任务失败")
+        message = self.photos.schedule_message()
+        busy = self.photos.busy()
+        return busy, ("running" if busy else "done"), message
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -124,16 +142,28 @@ class Scheduler:
     def tick(self) -> None:
         with self.lock:
             if self.active_schedule_id is not None:
-                status = self.scan.status()
-                if status.get("state") not in ("running", "idle"):
+                schedule = self.db.get_schedule(self.active_schedule_id) or {}
+                if self._photo_schedule(schedule):
+                    busy, state, message = self._photo_status()
+                    if busy:
+                        return
                     self.db.update_schedule(
                         self.active_schedule_id,
-                        last_status=status.get("state") or "",
-                        last_message=status.get("message") or "",
+                        last_status=state,
+                        last_message=message or "写真定时任务完成",
                     )
                     self.active_schedule_id = None
                 else:
-                    return
+                    status = self.scan.status()
+                    if status.get("state") not in ("running", "idle"):
+                        self.db.update_schedule(
+                            self.active_schedule_id,
+                            last_status=status.get("state") or "",
+                            last_message=status.get("message") or "",
+                        )
+                        self.active_schedule_id = None
+                    else:
+                        return
 
         if self.scan.status().get("state") == "running":
             now = datetime.now()
@@ -158,11 +188,22 @@ class Scheduler:
             due = parse_datetime(schedule.get("next_run_at"))
             if due is None or due > now:
                 continue
-            modules = schedule.get("modules") or ["original", "duanju", "manju", "yeguo"]
-            started, message = self.scan.start(
-                modules, details=bool(schedule.get("details", 1)), refresh=False,
-                incremental=True,
-            )
+            if self._photo_schedule(schedule):
+                if not self.photos:
+                    self.db.update_schedule(schedule["id"], last_status="error", last_message="写真模块未启用")
+                    continue
+                started, message = self.photos.start_scan(
+                    categories=[], pages=0, details=False,
+                    auto_collect=True, incremental=True,
+                )
+                success_message = "写真定时任务已启动（只扫最新页，自动入队采集）"
+            else:
+                modules = schedule.get("modules") or ["original", "duanju", "manju", "yeguo"]
+                started, message = self.scan.start(
+                    modules, details=bool(schedule.get("details", 1)), refresh=False,
+                    incremental=True,
+                )
+                success_message = "定时任务已启动（已全量过的模块只扫最新页）"
             if not started:
                 return
             target = next_run_at(schedule["time"], schedule.get("weekdays") or [], datetime.now() + timedelta(minutes=1))
@@ -171,7 +212,7 @@ class Scheduler:
                 last_run_at=now_str(),
                 next_run_at=format_datetime(target),
                 last_status="running",
-                last_message="定时任务已启动（已全量过的模块只扫最新页）",
+                last_message=success_message,
             )
             with self.lock:
                 self.active_schedule_id = int(schedule["id"])
@@ -182,11 +223,21 @@ class Scheduler:
         schedule = self.db.get_schedule(schedule_id)
         if not schedule:
             return False, "定时任务不存在"
-        modules = schedule.get("modules") or ["original", "duanju", "manju", "yeguo"]
-        started, message = self.scan.start(
-            modules, details=bool(schedule.get("details", 1)), refresh=False,
-            incremental=True,
-        )
+        if self._photo_schedule(schedule):
+            if not self.photos:
+                return False, "写真模块未启用"
+            started, message = self.photos.start_scan(
+                categories=[], pages=0, details=False,
+                auto_collect=True, incremental=True,
+            )
+            success_message = "手动执行写真定时任务"
+        else:
+            modules = schedule.get("modules") or ["original", "duanju", "manju", "yeguo"]
+            started, message = self.scan.start(
+                modules, details=bool(schedule.get("details", 1)), refresh=False,
+                incremental=True,
+            )
+            success_message = "手动执行定时任务"
         if not started:
             return False, message
         target = next_run_at(schedule["time"], schedule.get("weekdays") or [], datetime.now() + timedelta(minutes=1))
@@ -195,7 +246,7 @@ class Scheduler:
             last_run_at=now_str(),
             next_run_at=format_datetime(target),
             last_status="running",
-            last_message="手动执行定时任务",
+            last_message=success_message,
         )
         with self.lock:
             self.active_schedule_id = int(schedule_id)

@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>黄果媒体库 · Huangguo Library</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/style.css?v=1.14.1">
+  <link rel="stylesheet" href="/static/style.css?v=1.15.0">
 </head>
 <body>
   <header class="topbar">
@@ -24,10 +24,10 @@
     </label>
 
     <div class="hstats">
-      <span>共 <b id="hs-total">0</b> 部</span>
-      <span class="g">已下载 <b id="hs-done">0</b> 集</span>
-      <span class="r">更新 <b id="hs-updates">0</b></span>
-      <span class="s">订阅 <b id="hs-subs">0</b></span>
+      <span id="hs-total-box">共 <b id="hs-total">0</b> 部</span>
+      <span class="g" id="hs-done-box">已下载 <b id="hs-done">0</b> 集</span>
+      <span class="r" id="hs-updates-box">更新 <b id="hs-updates">0</b></span>
+      <span class="s" id="hs-subs-box">订阅 <b id="hs-subs">0</b></span>
     </div>
 
     <div class="hactions">
@@ -53,6 +53,7 @@
         <a class="snav" data-nav="library" href="#/library"><span class="ic">▦</span><span>媒体库</span></a>
         <a class="snav" data-nav="tasks" href="#/tasks"><span class="ic">◎</span><span>任务中心</span><i id="nav-tasks">0</i></a>
         <a class="snav" data-nav="subscriptions" href="#/subscriptions"><span class="ic">◉</span><span>订阅追更</span><i id="nav-subs">0</i></a>
+        <a class="snav" data-nav="photos" href="#/photos"><span class="ic">◫</span><span>写真采集</span><i id="nav-photos"></i></a>
         <a class="snav" data-nav="settings" href="#/settings"><span class="ic">⚙</span><span>工具与设置</span></a>
       </nav>
 
@@ -75,7 +76,7 @@
           <div class="storage-bar"><span id="storage-fill"></span></div>
           <div class="storage-bottom"><span id="storage-free">磁盘剩余 --</span><span id="storage-eps">0 集</span></div>
         </div>
-        <div class="side-version"><span class="dot online" id="health-dot"></span><span id="health-text">v1.14.1 · 本地服务</span></div>
+        <div class="side-version"><span class="dot online" id="health-dot"></span><span id="health-text">v1.15.0 · 本地服务</span></div>
       </div>
     </aside>
 
@@ -125,7 +126,7 @@
   </nav>
 
   <script src="/static/hls.min.js"></script>
-  <script src="/static/app.js?v=1.14.1"></script>
+  <script src="/static/app.js?v=1.15.0"></script>
 </body>
 </html>
 

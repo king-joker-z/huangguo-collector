@@ -1,0 +1,138 @@
+"""写真模块端到端测试：不联网，用假站点验证扫描 → 下载 → PDF → 清理原图。"""
+from __future__ import annotations
+
+import io
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from PIL import Image
+
+from app.db import Database
+from app.photos import PhotoManager
+from app.photos_pdf import page_count
+from app.settings import Settings
+
+
+class FakeXiuren:
+    source = "xiuren"
+    site_base = "https://example.test"
+
+    def __init__(self) -> None:
+        self.calls = []
+
+    def fetch_nav(self):
+        return [
+            {"key": "jigou", "parent_key": "", "label": "秀人旗下", "url": "/jigou", "kind": "group", "sort": 0},
+            {"key": "jigou-xingyan", "parent_key": "jigou", "label": "星颜社", "url": "/jigou/xingyan", "kind": "channel", "sort": 1},
+        ]
+
+    def fetch_listing(self, url: str, page: int = 1):
+        self.calls.append(("list", url, page))
+        return [{
+            "source": "xiuren", "site_id": "jigou/xingyan/1",
+            "title": "测试套图 01", "url": "https://example.test/set/1",
+            "cover_url": "https://example.test/cover.jpg", "published_at": "2026-12-01",
+            "tags": [], "total_images": 0,
+        }], 1, 1
+
+    def fetch_detail(self, url: str):
+        self.calls.append(("detail", url))
+        return {
+            "source": "xiuren", "site_id": "jigou/xingyan/1", "title": "测试套图 01",
+            "url": url, "cover_url": "https://example.test/cover.jpg",
+            "published_at": "2026-12-01", "tags": ["测试", "写真"],
+            "total_images": 3,
+            "images": [
+                {"idx": 1, "url": "https://example.test/1.jpg"},
+                {"idx": 2, "url": "https://example.test/2.jpg"},
+                {"idx": 3, "url": "https://example.test/3.jpg"},
+            ],
+        }
+
+    @staticmethod
+    def _jpeg(width: int = 320, height: int = 480) -> bytes:
+        image = Image.new("RGB", (width, height), (120, 80, 90))
+        buf = io.BytesIO()
+        image.save(buf, "JPEG", quality=80)
+        return buf.getvalue()
+
+    def get_bytes(self, url: str, timeout: int = 30):
+        return self._jpeg(), "image/jpeg"
+
+    def download_image(self, url: str, target: Path):
+        content = self._jpeg()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        return len(content), "image/jpeg"
+
+
+def wait_until(predicate, timeout=10.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+class PhotoManagerTests(unittest.TestCase):
+    def test_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = Database(root / "photo.db")
+            settings = Settings(db)
+            settings.update({"download_root": str(root / "lib"), "photo_workers": "2"})
+            settings.reload()
+            fake = FakeXiuren()
+            manager = PhotoManager(db, settings, scraper=fake)
+            manager.cover_dir = root / "covers"
+            manager.cover_dir.mkdir(parents=True, exist_ok=True)
+
+            started, _ = manager.start_scan(categories=["jigou-xingyan"], pages=1, details=False)
+            self.assertTrue(started)
+            self.assertTrue(wait_until(lambda: manager.status()["scan"]["state"] == "done"))
+            items = manager.store.list_sets(category="jigou-xingyan")["items"]
+            self.assertEqual(len(items), 1)
+            set_id = int(items[0]["id"])
+
+            started, _ = manager.start_collect(ids=[set_id])
+            self.assertTrue(started)
+            self.assertTrue(wait_until(lambda: manager.status()["collect"]["state"] == "done", timeout=20))
+
+            row = manager.store.get_set(set_id)
+            self.assertEqual(row["state"], "done")
+            self.assertEqual(row["page_count"], 3)
+            self.assertEqual(row["downloaded_images"], 3)
+            self.assertTrue(row["pdf_path"] and Path(row["pdf_path"]).is_file())
+            self.assertEqual(page_count(row["pdf_path"]), 3)
+            self.assertTrue(row["cover_path"] and Path(row["cover_path"]).is_file())
+            self.assertFalse((manager.root / ".work" / str(set_id)).exists())
+            self.assertEqual(row["tags"], ["测试", "写真"])
+            self.assertGreater(row["pdf_size"], 0)
+            db.conn.close()
+
+    def test_store_filters_and_favorite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "photo.db")
+            manager = PhotoManager(db, Settings(db), scraper=FakeXiuren())
+            for index in range(3):
+                set_id, _ = manager.store.upsert_set({
+                    "site_id": f"set/{index}", "title": f"套图 {index}", "url": f"https://example.test/{index}",
+                    "published_at": f"2026-12-0{index + 1}", "tags": ["A"] if index < 2 else ["B"],
+                }, "jigou-xingyan", "星颜社")
+                if index == 0:
+                    manager.store.update_set(set_id, state="done", favorite=1)
+            data = manager.store.list_sets(category="jigou-xingyan", tag="A", per_page=1)
+            self.assertEqual(data["total"], 2)
+            self.assertEqual(data["pages"], 2)
+            favorite = manager.store.list_sets(state="all", favorite=True)
+            self.assertEqual(favorite["total"], 1)
+            ids = manager.store.collect_ids(filters={"state": "pending"}, limit=10)
+            self.assertEqual(len(ids), 2)
+            db.conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
