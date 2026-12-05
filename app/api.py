@@ -12,7 +12,9 @@ from fastapi.responses import JSONResponse, Response
 
 from . import nfo
 from .actors import ensure_avatars
+from .assets import asset_health
 from .config import (
+    COVERS_DIR,
     GROUP_ORDER,
     LOG_DIR,
     MODULE_GROUPS,
@@ -22,7 +24,7 @@ from .config import (
     module_media_type,
     modules_in_group,
 )
-from .covers import recollect_drama
+from .covers import diagnose_cover, recollect_drama
 from .creators import CreatorManager, skip_short_video
 from .db import now_str
 from .groupctx import reset_group, set_group
@@ -34,6 +36,7 @@ from .runtime import (
     downloads,
     hls,
     images,
+    jobs,
     scan,
     scheduler,
     scraper,
@@ -135,11 +138,32 @@ def health(group: str = ""):
         free = shutil.disk_usage(str(root)).free
     except OSError:
         pass
+    log_path = LOG_DIR / "app.log"
+    log_writable = False
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8"):
+            log_writable = True
+    except OSError:
+        pass
+    cover_writable = False
+    try:
+        COVERS_DIR.mkdir(parents=True, exist_ok=True)
+        probe = COVERS_DIR / ".write_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        cover_writable = True
+    except OSError:
+        pass
     return ok(
         ffmpeg=bool(ffmpeg),
         ffmpeg_path=ffmpeg or "",
         disk_free=free,
         download_root=str(root),
+        log_path=str(log_path),
+        log_writable=log_writable,
+        covers_dir=str(COVERS_DIR),
+        covers_writable=cover_writable,
         workers=downloads.worker_count,
         version=VERSION,
         group=group,
@@ -186,6 +210,89 @@ def activity(group: str = ""):
         stats=db.stats(group=group),
         group=group,
     )
+
+
+@router.get("/task-center")
+def task_center(group: str = ""):
+    """把下载、扫描、补图、字幕和后台维护任务聚合成一个只读视图。"""
+    summary = downloads.summary(group=group)
+    sub = subtitles.status()
+    sub_counts = sub.get("counts") or {}
+    jobs_rows = jobs.list(limit=30)
+    active_jobs = [j for j in jobs_rows if j.get("state") in ("queued", "running")]
+    return ok(
+        group=group,
+        summary={
+            "download_active": int(summary.get("downloading") or 0),
+            "download_queued": int(summary.get("queued") or 0),
+            "download_failed": int(summary.get("failed") or 0),
+            "download_paused": int(summary.get("paused_tasks") or 0),
+            "scan_state": (scan.status() or {}).get("state") or "idle",
+            "covers_state": (images.status() or {}).get("state") or "idle",
+            "subtitles_failed": int(sub_counts.get("failed") or 0),
+            "subtitles_busy": int(sub_counts.get("running") or 0) + int(sub_counts.get("queued") or 0),
+            "jobs_active": len(active_jobs),
+        },
+        downloads=db.list_tasks(limit=30, group=group, sort="auto"),
+        scan=scan.status(),
+        covers=images.status(),
+        subtitles=sub,
+        jobs=jobs_rows,
+    )
+
+
+@router.get("/assets/health")
+def assets_health(group: str = Query(""), fresh: int = Query(0)):
+    return ok(**asset_health(db, settings, group, fresh=bool(fresh)))
+
+
+@router.get("/dramas/{drama_id}/cover/diagnose")
+def cover_diagnose(drama_id: int):
+    return ok(**diagnose_cover(db, settings, scrapers, drama_id))
+
+
+@router.get("/logs/tail")
+def logs_tail(limit: int = Query(300), q: str = Query(""), level: str = Query("")):
+    """读取 app.log 末尾，供「任务中心 → 日志」排查部署环境问题。"""
+    limit = max(1, min(int(limit or 300), 800))
+    path = LOG_DIR / "app.log"
+    if not path.is_file():
+        return ok(lines=[], path=str(path), size=0)
+    with path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        fh.seek(max(0, size - 256 * 1024))
+        raw = fh.read().decode("utf-8", errors="replace")
+    lines = [line for line in raw.splitlines() if line.strip()]
+    if q:
+        needle = q.strip().lower()
+        lines = [line for line in lines if needle in line.lower()]
+    if level:
+        lines = [line for line in lines if f" {level.upper()} " in line]
+    return ok(lines=lines[-limit:], path=str(path), size=size, total=len(lines))
+
+
+@router.post("/dramas/{drama_id}/recollect-job")
+def recollect_job(drama_id: int, payload: dict | None = Body(None)):
+    force = bool((payload or {}).get("force", True))
+    try:
+        job = jobs.start_recollect(drama_id, force=force)
+    except KeyError as exc:
+        fail(str(exc), 404)
+    return ok(job=job, message="已加入后台任务，可在任务中心查看进度")
+
+
+@router.get("/jobs")
+def jobs_list(limit: int = Query(50), kind: str = Query("")):
+    return ok(jobs=jobs.list(limit=limit, kind=kind))
+
+
+@router.get("/jobs/{job_id}")
+def jobs_detail(job_id: int):
+    job = jobs.get(job_id)
+    if not job:
+        fail("任务不存在或已过期", 404)
+    return ok(job=job)
 
 
 @router.get("/modules")
@@ -348,6 +455,8 @@ def download_drama(drama_id: int, payload: dict | None = Body(None)):
     if not numbers:
         return ok(queued=0, skipped=0, message="没有需要下载的分集")
     result = downloads.enqueue(drama_id, numbers, quality, force=force)
+    if result.get("error"):
+        fail(str(result["error"]), 409)
     return ok(
         **result,
         message=f"已加入队列 {result['queued']} 集，跳过 {result['skipped']} 集",
@@ -1048,21 +1157,6 @@ def update_settings(payload: dict = Body(...), group: str = ""):
     return ok(settings=settings.all(group=group), message="设置已保存", group=group)
 
 
-@router.get("/logs/tail")
-def logs_tail(lines: int = 300):
-    """读取运行日志尾部（data/logs/app.log），用于设置页排查问题。"""
-    path = LOG_DIR / "app.log"
-    if not path.exists():
-        return ok(lines=[], path=str(path), total=0, message="还没有日志")
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        fail(f"读取日志失败: {exc}", 500)
-    keep = max(1, min(int(lines or 300), 2000))
-    rows = text.splitlines()[-keep:]
-    return ok(lines=rows, path=str(path), total=len(rows), message="ok")
-
-
 # ---------------------------------------------------------------------- tasks
 @router.get("/tasks")
 def tasks(state: str = "all", limit: int = 300, group: str = "", offset: int = 0,
@@ -1079,6 +1173,27 @@ def tasks(state: str = "all", limit: int = 300, group: str = "", offset: int = 0
         offset=offset,
         group=group,
     )
+
+
+@router.post("/tasks/{task_id}/bump")
+def bump_task(task_id: int):
+    if not downloads.bump(task_id):
+        fail("只有排队中的任务可以置顶")
+    return ok(message="已置顶，下一集先下它")
+
+
+@router.post("/tasks/{task_id}/pause")
+def pause_task(task_id: int):
+    if not downloads.pause_task(task_id):
+        fail("任务无法暂停")
+    return ok(message="任务已暂停，可稍后恢复")
+
+
+@router.post("/tasks/{task_id}/resume")
+def resume_task(task_id: int):
+    if not downloads.resume_task(task_id):
+        fail("任务无法恢复")
+    return ok(message="任务已恢复，重新排队")
 
 
 @router.post("/tasks/{task_id}/cancel")

@@ -26,6 +26,7 @@ from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 from PIL import Image
+from urllib3.util import Timeout
 
 from ..config import COVERS_DIR, EPISODE_COVERS_DIR, USER_AGENT
 from ..scraper import ScrapeError, Scraper
@@ -132,7 +133,7 @@ class YouziHttp:
                     headers={"Content-Type": "application/json", "Origin": BASE,
                              "Referer": BASE + "/", "Accept": "application/json"},
                     data="{}",
-                    timeout=20,
+                    timeout=Timeout(total=20, connect=8),
                 )
             except requests.RequestException as exc:
                 raise ScrapeError(f"柚子游客身份初始化失败: {exc}") from exc
@@ -150,21 +151,34 @@ class YouziHttp:
         delay = self.settings.get_float("request_delay", 0.15)
         if delay > 0:
             time.sleep(delay)
-        timeout = kwargs.pop("timeout", 30)
+        timeout = kwargs.pop("timeout", 25)
+        if not isinstance(timeout, Timeout):
+            secs = float(timeout)
+            timeout = Timeout(total=secs, connect=min(8.0, secs), read=max(5.0, secs - 5))
         session = self._session()
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 response = session.request(method, url, timeout=timeout, **kwargs)
             except requests.RequestException as exc:
-                if attempt == 0:
-                    time.sleep(0.6)
+                if attempt < 2:
+                    logger.warning("请求重试 %d/3 %s：%s", attempt + 1, url, exc)
+                    time.sleep(1.0 + attempt)
                     continue
                 raise ScrapeError(f"请求失败: {exc}") from exc
-            if response.status_code in (401, 403) and attempt == 0 and "api/account" not in url:
+            if response.status_code in (401, 403) and attempt < 2 and "api/account" not in url:
                 response.close()
                 self.bootstrap(force=True)
                 session = self._session()
                 continue
+            if response.status_code >= 500 or response.status_code == 429:
+                if attempt < 2:
+                    wait = float(response.headers.get("Retry-After") or 0) or (1.5 + attempt * 1.5)
+                    logger.warning("站点临时不可用 HTTP %s，%.1fs 后重试 %d/3：%s",
+                                   response.status_code, wait, attempt + 1, url)
+                    response.close()
+                    time.sleep(min(wait, 8.0))
+                    continue
+                raise ScrapeError(f"HTTP {response.status_code}: {url}")
             if response.status_code >= 400:
                 raise ScrapeError(f"HTTP {response.status_code}: {url}")
             return response
@@ -782,7 +796,8 @@ class YouziScraper(Scraper):
         return False, str(getattr(self._tls, "error", "") or "下载失败")
 
     def download_stream(self, payload: dict, site_id: str, ep: int, quality: str,
-                        workdir: Path, progress=None, should_cancel=None) -> dict:
+                        workdir: Path, progress=None, should_cancel=None,
+                        max_speed_kbps: int = 0) -> dict:
         """HLS 分片并行下载 + 断点续传；Cookie 失效自动重新引导后重试。"""
         workdir = Path(workdir)
         workdir.mkdir(parents=True, exist_ok=True)
@@ -873,13 +888,21 @@ class YouziScraper(Scraper):
                 target.unlink(missing_ok=True)
         done = len(cached)
         bytes_done = sum(seg_file(i).stat().st_size for i in cached)
-        state = {"done": done, "bytes": bytes_done}
+        state = {"done": done, "bytes": bytes_done,
+                 "base": bytes_done, "started": time.time()}
         if callable(progress) and done:
             progress(done, total, bytes_done)
 
         def report(index: int) -> None:
             state["done"] += 1
             state["bytes"] += seg_file(index).stat().st_size
+            if max_speed_kbps > 0:
+                # 按累计平均速度节流：分片仍并行抓取，但整体不长期超过设定带宽。
+                rate = max(1.0, max_speed_kbps * 1024 / 8)
+                expected = (state["bytes"] - state["base"]) / rate
+                elapsed = time.time() - state["started"]
+                if expected > elapsed:
+                    time.sleep(min(2.0, expected - elapsed))
             if callable(progress):
                 progress(state["done"], total, state["bytes"])
 

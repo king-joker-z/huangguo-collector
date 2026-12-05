@@ -1136,7 +1136,8 @@ class PhScraper:
     SEGMENT_WORKERS = 4
 
     def download_stream(self, payload: dict, site_id: str, ep: int, quality: str,
-                        workdir: Path, progress=None, should_cancel=None) -> dict:
+                        workdir: Path, progress=None, should_cancel=None,
+                        max_speed_kbps: int = 0) -> dict:
         """分段下载 HLS（并行 + 断点续传 + token 失效自动刷新）。
 
         站点 CDN 的分片 token 极不稳定，ffmpeg 直连远程 HLS 会在 token
@@ -1259,11 +1260,18 @@ class PhScraper:
         if callable(progress) and done_files:
             progress(done_files, total, bytes_done)
 
-        state = {"done": done_files, "bytes": bytes_done}
+        state = {"done": done_files, "bytes": bytes_done,
+                 "base": bytes_done, "started": time.time()}
 
         def report(index: int) -> None:
             state["done"] += 1
             state["bytes"] += seg_file(index).stat().st_size
+            if max_speed_kbps > 0:
+                rate = max(1.0, max_speed_kbps * 1024 / 8)
+                expected = (state["bytes"] - state["base"]) / rate
+                elapsed = time.time() - state["started"]
+                if expected > elapsed:
+                    time.sleep(min(2.0, expected - elapsed))
             if callable(progress):
                 progress(state["done"], total, state["bytes"])
 

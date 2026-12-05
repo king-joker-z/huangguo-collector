@@ -6,6 +6,7 @@ from .creators import CreatorManager
 from .db import Database
 from .downloader import DownloadManager
 from .hlsproxy import HlsProxy
+from .jobs import JobManager
 from .providers import build_providers
 from .scan import ScanManager
 from .scheduler import Scheduler
@@ -27,3 +28,4 @@ images = ImageRepairManager(db, settings, scrapers)
 title_translate = TitleTranslateManager(db, settings, translator)
 hls = HlsProxy(db, settings, scrapers)
 creators = CreatorManager(db, settings, scrapers)
+jobs = JobManager(db, settings, scrapers)

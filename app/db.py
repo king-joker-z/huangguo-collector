@@ -119,6 +119,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     ep INTEGER NOT NULL,
     quality TEXT DEFAULT 'hevc',
     state TEXT DEFAULT 'queued',
+    priority INTEGER DEFAULT 0,
     progress REAL DEFAULT 0,
     speed REAL DEFAULT 0,
     size INTEGER DEFAULT 0,
@@ -372,6 +373,9 @@ class Database:
                 self.conn.execute("ALTER TABLE dramas ADD COLUMN creator_key TEXT DEFAULT ''")
             if "duration" not in columns:
                 self.conn.execute("ALTER TABLE dramas ADD COLUMN duration INTEGER DEFAULT 0")
+            task_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(tasks)")}
+            if "priority" not in task_columns:
+                self.conn.execute("ALTER TABLE tasks ADD COLUMN priority INTEGER DEFAULT 0")
             # 欧美影视每部影片只有 1 集：缺时长时用分集时长回填，
             # 让「自动下载最短时长」对历史影片也生效（幂等）。
             self.conn.execute(
@@ -1390,7 +1394,7 @@ class Database:
             if row["state"] == "done" and not force:
                 return None
             self.conn.execute(
-                """UPDATE tasks SET quality=?,state='queued',progress=0,speed=0,size=0,error='',
+                """UPDATE tasks SET quality=?,state='queued',priority=0,progress=0,speed=0,size=0,error='',
                    updated_at=?,started_at=NULL,finished_at=NULL WHERE id=?""",
                 (quality, ts, row["id"]),
             )
@@ -1414,12 +1418,19 @@ class Database:
         params.append(task_id)
         self.execute(f"UPDATE tasks SET {', '.join(parts)} WHERE id=?", params)
 
+    def set_task_priority(self, task_id: int, priority: int = 100) -> None:
+        self.execute(
+            "UPDATE tasks SET priority=?, updated_at=? WHERE id=?",
+            (int(priority), now_str(), int(task_id)),
+        )
+
     # 队列排序口径统一放这里：失败最先看到，正在下载的在上，排队的按入队先后（FIFO），
     # 其余（完成/取消）按时间倒序，避免「几百条排队把失败顶到看不见」。
     TASK_ORDER_AUTO = (
-        "CASE t.state WHEN 'failed' THEN 0 WHEN 'downloading' THEN 1 WHEN 'queued' THEN 2 "
-        "WHEN 'done' THEN 3 ELSE 4 END, "
-        "CASE WHEN t.state IN ('queued','downloading') THEN t.id ELSE -t.id END ASC"
+        "CASE t.state WHEN 'failed' THEN 0 WHEN 'downloading' THEN 1 WHEN 'paused' THEN 2 "
+        "WHEN 'queued' THEN 3 WHEN 'done' THEN 4 ELSE 5 END, "
+        "t.priority DESC, "
+        "CASE WHEN t.state IN ('queued','downloading','paused') THEN t.id ELSE -t.id END ASC"
     )
     TASK_ORDERS = {"auto": TASK_ORDER_AUTO, "new": "t.id DESC",
                    "title": "d.title COLLATE NOCASE ASC, t.ep ASC"}

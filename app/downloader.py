@@ -1,6 +1,7 @@
 """下载队列：m3u8 -> ffmpeg 合并 -> 分集落盘 -> NFO/海报。"""
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -45,9 +46,12 @@ class DownloadManager:
         self.lock = threading.RLock()
         self.procs: dict[int, subprocess.Popen] = {}
         self.canceled: set[int] = set()
+        self.paused_ids: set[int] = set()
         self.stop_event = threading.Event()
         self.paused = threading.Event()
         self.workers: list[threading.Thread] = []
+        self.active_sources: dict[str, int] = {}
+        self.source_lock = threading.Lock()
         self.ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
 
     # ------------------------------------------------------------------ lifecycle
@@ -84,7 +88,7 @@ class DownloadManager:
         self.db.execute(
             "UPDATE episodes SET state='pending' WHERE state='downloading'"
         )
-        for task in self.db.query("SELECT id FROM tasks WHERE state='queued' ORDER BY id"):
+        for task in self.db.query("SELECT id FROM tasks WHERE state='queued' ORDER BY priority DESC, id"):
             self.queue.put(int(task["id"]))
         count = max(1, min(6, count or self.settings.get_int("concurrency", 2)))
         for index in range(count):
@@ -124,6 +128,17 @@ class DownloadManager:
         quality = quality or self.settings.get("quality", group=drama_group)
         if quality not in QUALITY_LABEL:
             quality = "hevc"
+        # 磁盘守卫：剩余空间低于阈值时不再入队，避免下到一半把盘写满。
+        try:
+            min_free = self.settings.get_float("min_free_gb", 3.0, group=drama_group) * 1024 ** 3
+            free = shutil.disk_usage(self.settings.root_for(drama_group)).free
+            if min_free > 0 and free < min_free:
+                return {
+                    "queued": 0, "skipped": 0, "quality": quality,
+                    "error": f"磁盘剩余 {free / 1024 ** 3:.1f} GB，低于设置的 {min_free / 1024 ** 3:.1f} GB，已暂停入队",
+                }
+        except OSError:
+            pass
         max_ep = max(int(drama["total_ep"] or 0), max(eps or [0]))
         queued = 0
         skipped = 0
@@ -143,6 +158,7 @@ class DownloadManager:
                 skipped += 1
                 continue
             self.canceled.discard(task_id)
+            self.paused_ids.discard(task_id)
             self.db.set_episode_state(drama_id, ep, "queued")
             self.queue.put(task_id)
             queued += 1
@@ -181,6 +197,55 @@ class DownloadManager:
         logger.info("下载任务已取消 task=%s（原状态 %s）", task_id, state)
         return True
 
+    def pause_task(self, task_id: int) -> bool:
+        """暂停单个任务：排队中直接停；下载中杀掉 ffmpeg，重启后从该集重下。"""
+        task = self.db.get_task(task_id)
+        if not task:
+            return False
+        state = str(task["state"] or "")
+        if state not in ("queued", "downloading"):
+            return state == "paused"
+        self.paused_ids.add(task_id)
+        self.canceled.add(task_id)
+        with self.lock:
+            proc = self.procs.get(task_id)
+        if proc:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        self.db.update_task(task_id, state="paused", finished_at=now_str(), speed=0)
+        self.db.set_episode_state(int(task["drama_id"]), int(task["ep"]), "pending")
+        logger.info("下载任务已暂停 task=%s（原状态 %s）", task_id, state)
+        return True
+
+    def resume_task(self, task_id: int) -> bool:
+        task = self.db.get_task(task_id)
+        if not task or str(task["state"] or "") != "paused":
+            return False
+        self.paused_ids.discard(task_id)
+        self.canceled.discard(task_id)
+        self.db.update_task(task_id, state="queued", error="", finished_at=None, speed=0)
+        self.db.set_episode_state(int(task["drama_id"]), int(task["ep"]), "queued")
+        self.queue.put(task_id)
+        logger.info("下载任务已恢复 task=%s", task_id)
+        return True
+
+    def bump(self, task_id: int) -> bool:
+        """把排队中的任务置顶（持久化 priority，重启后仍优先）。"""
+        task = self.db.get_task(task_id)
+        if not task or str(task["state"] or "") != "queued":
+            return False
+        self.db.set_task_priority(task_id, 100)
+        with self.queue.mutex:
+            items = [item for item in self.queue.queue if item != task_id]
+            self.queue.queue.clear()
+            self.queue.queue.append(task_id)
+            self.queue.queue.extend(items)
+            self.queue.not_empty.notify()
+        logger.info("下载任务已置顶 task=%s", task_id)
+        return True
+
     def cancel_drama(self, drama_id: int) -> int:
         rows = self.db.query(
             "SELECT id FROM tasks WHERE drama_id=? AND state IN ('queued','downloading')", (drama_id,)
@@ -209,6 +274,7 @@ class DownloadManager:
                 skipped += 1
                 continue
             self.canceled.discard(task_id)
+            self.paused_ids.discard(task_id)
             self.db.set_episode_state(int(row["drama_id"]), int(row["ep"]), "queued")
             self.queue.put(task_id)
             queued += 1
@@ -230,6 +296,25 @@ class DownloadManager:
                 self.queue.put(task_id)
                 self.queue.task_done()
                 continue
+            source = ""
+            try:
+                task = self.db.get_task(task_id)
+                if task:
+                    drama = self.db.get_drama(int(task["drama_id"]))
+                    source = str(dict(drama).get("source") or "huangguo") if drama else "huangguo"
+            except Exception:
+                source = "huangguo"
+            limit = max(0, self.settings.get_int("site_concurrency", 1))
+            registered = False
+            if limit:
+                with self.source_lock:
+                    if self.active_sources.get(source, 0) >= limit:
+                        self.queue.put(task_id)
+                        self.queue.task_done()
+                        self.stop_event.wait(0.35)
+                        continue
+                    self.active_sources[source] = self.active_sources.get(source, 0) + 1
+                    registered = True
             try:
                 self._process(task_id)
             except Exception as exc:
@@ -238,6 +323,13 @@ class DownloadManager:
                 logger.exception("下载任务异常 task=%s", task_id)
                 self._fail_task(task_id, f"内部异常：{exc}"[:400])
             finally:
+                if registered:
+                    with self.source_lock:
+                        left = max(0, self.active_sources.get(source, 1) - 1)
+                        if left:
+                            self.active_sources[source] = left
+                        else:
+                            self.active_sources.pop(source, None)
                 self.queue.task_done()
 
     def _fail_task(self, task_id: int, message: str) -> None:
@@ -432,9 +524,13 @@ class DownloadManager:
             pass
 
     def _finish_canceled(self, task_id: int, drama, episode) -> None:
-        self.db.update_task(task_id, state="canceled", finished_at=now_str(), speed=0)
+        paused = task_id in self.paused_ids
+        self.db.update_task(task_id, state="paused" if paused else "canceled",
+                            finished_at=now_str(), speed=0)
         self.db.set_episode_state(int(drama["id"]), int(episode["ep"]), "pending")
         self.canceled.discard(task_id)
+        if not paused:
+            self.paused_ids.discard(task_id)
         self._cleanup_tmp(drama, episode)
 
     # ------------------------------------------------------------------ one file
@@ -504,10 +600,19 @@ class DownloadManager:
                 )
                 seg_state.update(last_db=now, bytes=bytes_done, time=now)
 
+            stream_kwargs = {
+                "progress": seg_progress,
+                "should_cancel": lambda: task_id in self.canceled,
+            }
+            try:
+                if "max_speed_kbps" in inspect.signature(download_stream).parameters:
+                    stream_kwargs["max_speed_kbps"] = int(
+                        self.settings.get_float("max_speed_mbps", 0) * 1024)
+            except (TypeError, ValueError):
+                pass
             seg_info = download_stream(
                 payload, str(drama["site_id"]), int(episode["ep"]), quality,
-                seg_dir, progress=seg_progress,
-                should_cancel=lambda: task_id in self.canceled,
+                seg_dir, **stream_kwargs,
             )
             if seg_info.get("playlist"):
                 url = str(seg_info["playlist"])
@@ -798,14 +903,16 @@ class DownloadManager:
                  SUM(CASE WHEN t.state='downloading' THEN 1 ELSE 0 END) AS downloading,
                  SUM(CASE WHEN t.state='queued' THEN 1 ELSE 0 END) AS queued,
                  SUM(CASE WHEN t.state='done' THEN 1 ELSE 0 END) AS done,
-                 SUM(CASE WHEN t.state='failed' THEN 1 ELSE 0 END) AS failed
+                 SUM(CASE WHEN t.state='failed' THEN 1 ELSE 0 END) AS failed,
+                 SUM(CASE WHEN t.state='paused' THEN 1 ELSE 0 END) AS paused_tasks
                FROM tasks t JOIN {table} d ON d.id=t.drama_id"""
         else:
             query = """SELECT
                  SUM(CASE WHEN state='downloading' THEN 1 ELSE 0 END) AS downloading,
                  SUM(CASE WHEN state='queued' THEN 1 ELSE 0 END) AS queued,
                  SUM(CASE WHEN state='done' THEN 1 ELSE 0 END) AS done,
-                 SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END) AS failed
+                 SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END) AS failed,
+                 SUM(CASE WHEN state='paused' THEN 1 ELSE 0 END) AS paused_tasks
                FROM tasks"""
         row = self.db.query_one(query)
         return {
@@ -813,6 +920,7 @@ class DownloadManager:
             "queued": int(row["queued"] or 0) if row else 0,
             "done": int(row["done"] or 0) if row else 0,
             "failed": int(row["failed"] or 0) if row else 0,
+            "paused_tasks": int(row["paused_tasks"] or 0) if row else 0,
             "paused": self.paused.is_set(),
             "workers": self.worker_count,
             "ffmpeg": self.ffmpeg,

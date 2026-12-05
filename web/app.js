@@ -78,6 +78,8 @@
     lastScanState: 'idle',
     failureDismissed: false,
     quality: localStorage.getItem('hg_quality') || 'hevc',
+    density: localStorage.getItem('hg_density') || 'comfortable',
+    savedViews: [],
   };
 
   // ------------------------------------------------------------------ utils
@@ -239,7 +241,7 @@
     if (parts[0] === 'hub' || parts[0] === 'home') return { name: 'hub' };
     if (parts[0] === 'module' && parts[1]) return { name: 'module', module: parts[1] };
     if (parts[0] === 'drama' && parts[1]) return { name: 'drama', id: Number(parts[1]) };
-    if (['library', 'updates', 'downloads', 'subtitles', 'tags', 'settings', 'subscriptions', 'schedules', 'duplicates', 'scans', 'creators'].includes(parts[0])) return { name: parts[0] };
+    if (['library', 'updates', 'downloads', 'subtitles', 'tags', 'settings', 'subscriptions', 'schedules', 'duplicates', 'scans', 'creators', 'tasks', 'health'].includes(parts[0])) return { name: parts[0] };
     return { name: 'hub' };
   }
 
@@ -253,6 +255,8 @@
     if (r.name === 'hub') document.title = '导航 · 黄果媒体库';
     else if (r.name === 'drama') document.title = `${state.detail ? state.detail.title : '剧集详情'} · 黄果媒体库`;
     else if (r.name === 'downloads') document.title = '下载队列 · 黄果媒体库';
+    else if (r.name === 'tasks') document.title = '任务中心 · 黄果媒体库';
+    else if (r.name === 'health') document.title = '资产体检 · 黄果媒体库';
     else if (r.name === 'subtitles') document.title = '字幕翻译 · 黄果媒体库';
     else if (r.name === 'updates') document.title = '更新提醒 · 黄果媒体库';
     else if (r.name === 'tags') document.title = '标签管理 · 黄果媒体库';
@@ -294,18 +298,54 @@
     badge.classList.toggle('hidden', !count);
   }
 
+  function notificationItems() {
+    const s = state.stats || {};
+    const status = s.status || {};
+    const summary = (state.activity && state.activity.summary) || {};
+    const subCounts = (s.subtitles && s.subtitles.counts) || {};
+    const items = [];
+    if (Number(summary.failed)) items.push({ key: 'failed', tone: 'bad', icon: '!', title: `${summary.failed} 个下载失败`, desc: '失败任务不会被排队埋掉', href: '#/downloads' });
+    if (Number(status.update)) items.push({ key: 'update', tone: 'warn', icon: '↻', title: `${status.update} 部有更新`, desc: '发现新分集，可一键补全', href: '#/updates' });
+    if (Number(subCounts.failed)) items.push({ key: 'sub', tone: 'bad', icon: '字', title: `${subCounts.failed} 条字幕失败`, desc: '可在字幕页重试', href: '#/subtitles' });
+    const jobs = (state.jobs || []).filter((j) => j.state === 'running' || j.state === 'queued');
+    if (jobs.length) items.push({ key: 'job', tone: 'info', icon: '◎', title: `${jobs.length} 个维护任务进行中`, desc: jobs[0].message || '', href: '#/tasks' });
+    if (Number(summary.paused_tasks)) items.push({ key: 'paused', tone: 'warn', icon: 'Ⅱ', title: `${summary.paused_tasks} 个任务已暂停`, desc: '可在下载队列恢复', href: '#/downloads' });
+    return items;
+  }
+
+  function updateNotifications() {
+    const items = notificationItems();
+    const dot = $('#notify-dot');
+    if (dot) {
+      dot.textContent = items.length > 99 ? '99+' : String(items.length);
+      dot.classList.toggle('hidden', !items.length);
+    }
+    const panel = $('#notify-panel');
+    if (!panel) return;
+    panel.innerHTML = `<div class="notify-head"><b>通知中心</b><span>${items.length ? `${items.length} 条待处理` : '全部正常'}</span></div>
+      ${items.length ? items.map((item) => `
+        <a class="notify-item ${item.tone}" href="${item.href}">
+          <span class="ni-icon">${item.icon}</span>
+          <span class="ni-text"><b>${h(item.title)}</b><small>${h(item.desc || '')}</small></span>
+          <span class="ni-go">→</span>
+        </a>`).join('') : '<div class="notify-empty">没有需要处理的提醒</div>'}
+      <div class="notify-foot"><a href="#/tasks">打开任务中心 →</a></div>`;
+  }
+
   function updateSidebarCounts() {
     const s = state.stats || {};
     const status = s.status || {};
     const byModule = s.by_module || {};
-    if (!$('#status-list')) return;
-    STATUSES.forEach((item) => {
-      const row = $(`#status-list [data-status="${item.key}"]`);
-      if (!row) return;
-      row.classList.toggle('on', state.status === item.key);
-      const count = row.querySelector('i');
-      if (count) count.textContent = status[item.key] || 0;
-    });
+    const statusBox = $('#status-list');
+    if (statusBox) {
+      STATUSES.forEach((item) => {
+        const row = $(`#status-list [data-status="${item.key}"]`);
+        if (!row) return;
+        row.classList.toggle('on', state.status === item.key);
+        const count = row.querySelector('i');
+        if (count) count.textContent = status[item.key] || 0;
+      });
+    }
     MODULES.forEach((mod) => {
       const row = $(`#module-list [data-module="${mod.key}"]`);
       if (!row) return;
@@ -323,7 +363,10 @@
     $('#nav-updates').textContent = status.update || 0;
     const activeTasks = ((state.activity && state.activity.summary) || {}).downloading || 0;
     const queuedTasks = ((state.activity && state.activity.summary) || {}).queued || 0;
-    $('#nav-tasks').textContent = activeTasks + queuedTasks;
+    const busyTasks = activeTasks + queuedTasks;
+    $('#nav-tasks').textContent = busyTasks;
+    if ($('#nav-downloads')) $('#nav-downloads').textContent = busyTasks || '';
+    if ($('#bnav-tasks')) $('#bnav-tasks').textContent = busyTasks || '';
     $('#nav-subs').textContent = s.subscriptions || 0;
     const subCounts = (s.subtitles && s.subtitles.counts) || {};
     const subBusy = (subCounts.queued || 0) + (subCounts.running || 0);
@@ -331,7 +374,17 @@
     $('#nav-dups').textContent = s.duplicates || 0;
     const creatorsCount = $('#nav-creators-count');
     if (creatorsCount) creatorsCount.textContent = (state.creators || []).length || '';
-    $$('.snav').forEach((link) => link.classList.toggle('on', link.dataset.nav === state.route.name));
+    $$('.snav').forEach((link) => {
+      const active = link.dataset.nav === state.route.name
+        || (link.dataset.nav === 'library' && state.route.name === 'module');
+      link.classList.toggle('on', active);
+    });
+    $$('#bottom-nav a').forEach((link) => {
+      const active = link.dataset.nav === state.route.name
+        || (link.dataset.nav === 'library' && state.route.name === 'module')
+        || (link.dataset.nav === 'tasks' && state.route.name === 'downloads');
+      link.classList.toggle('on', active);
+    });
 
     const used = s.storage_bytes || 0;
     const free = (state.health && state.health.disk_free) || 0;
@@ -340,22 +393,30 @@
     $('#storage-eps').textContent = `${s.episodes_done || 0} 集`;
     const total = used + free;
     $('#storage-fill').style.width = total > 0 ? `${Math.min(100, (used / total) * 100).toFixed(2)}%` : '0%';
-    $('#module-total').textContent = s.total || 0;
+    if ($('#module-total')) $('#module-total').textContent = modulesOfGroup(state.group).length;
     if ($('#group-name')) $('#group-name').textContent = groupMeta(state.group).label;
-    $('#tag-total').textContent = ((state.tags || []).length + ((s.site_tags || []).length));
+    if ($('#tag-total')) $('#tag-total').textContent = ((state.tags || []).length + ((s.site_tags || []).length));
     if (state.health) {
       const ok = state.health.ffmpeg;
-      $('#health-dot').style.background = ok ? 'var(--ok)' : 'var(--accent)';
-      $('#health-text').textContent = ok ? `v${state.health.version || '1.11.1'} · ${state.health.workers || 0} 路下载` : 'ffmpeg 未就绪';
+      const logBad = state.health.log_writable === false;
+      const coverBad = state.health.covers_writable === false;
+      $('#health-dot').style.background = (ok && !logBad && !coverBad) ? 'var(--ok)' : 'var(--accent)';
+      if (!ok) $('#health-text').textContent = 'ffmpeg 未就绪';
+      else if (logBad) $('#health-text').textContent = '日志目录不可写';
+      else if (coverBad) $('#health-text').textContent = '封面目录不可写';
+      else $('#health-text').textContent = `v${state.health.version || '1.11.1'} · ${state.health.workers || 0} 路下载`;
     }
   }
 
   function renderSidebar() {
     const status = (state.stats && state.stats.status) || {};
-    $('#status-list').innerHTML = STATUSES.map((item) => `
+    const statusBox = $('#status-list');
+    if (statusBox) {
+      statusBox.innerHTML = STATUSES.map((item) => `
       <button class="sseg ${item.cls} ${state.status === item.key ? 'on' : ''}" data-action="set-status" data-status="${item.key}">
         <span class="dot"></span><span>${item.label}</span><i>${status[item.key] || 0}</i>
       </button>`).join('');
+    }
 
     // 「演员订阅」只对欧美影视分区有意义
     const creatorsNav = $('#nav-creators');
@@ -451,6 +512,7 @@
       state.stats = data.stats || state.stats;
       updateHeader();
       updateSidebarCounts();
+      updateNotifications();
       updateScanBanner(data.scan);
       updateCoverBanner(data.covers);
       updateTranslateBanner(data.translate);
@@ -679,7 +741,7 @@
     const movieGrid = state.items.length > 0
       && state.items.every((item) => moduleMediaType(item.module) === 'movie');
     view.innerHTML = `${totalInLibrary > 0 ? toolbarHTML() + activeFiltersHTML() : ''}
-      ${state.items.length ? `<div class="grid ${state.selectMode ? 'selecting' : ''} ${movieGrid ? 'movie' : ''}">${state.items.map(cardHTML).join('')}</div>` : empty}
+      ${state.items.length ? `<div class="grid ${state.density === 'compact' ? 'compact' : ''} ${state.selectMode ? 'selecting' : ''} ${movieGrid ? 'movie' : ''}">${state.items.map(cardHTML).join('')}</div>` : empty}
       ${state.items.length ? pagerHTML() : ''}`;
     syncSelectionDOM();
   }
@@ -736,6 +798,43 @@
     </select>`;
   }
 
+  function readSavedViews() {
+    try {
+      const rows = JSON.parse(localStorage.getItem('hg_views') || '[]');
+      return Array.isArray(rows) ? rows.filter((row) => row && row.name) : [];
+    } catch (_) { return []; }
+  }
+
+  function writeSavedViews(rows) {
+    state.savedViews = rows;
+    localStorage.setItem('hg_views', JSON.stringify(rows));
+  }
+
+  function currentViewFilter() {
+    return {
+      module: state.module, status: state.status, tag: state.tag, siteTag: state.siteTag,
+      scoreMin: state.scoreMin, year: state.year, sort: state.sort, q: state.q,
+    };
+  }
+
+  function savedViewsHTML() {
+    const rows = state.savedViews || [];
+    return `<select class="select view-select" id="saved-view-select" title="保存的视图">
+      <option value="">保存的视图…</option>
+      ${rows.map((row, index) => `<option value="${index}">${h(row.name)}</option>`).join('')}
+    </select>
+    <button class="btn sm ghost" data-action="save-view" title="把当前筛选保存为视图">＋ 存视图</button>
+    ${rows.length ? '<button class="btn sm ghost" data-action="delete-view" title="删除当前选中的视图">删</button>' : ''}`;
+  }
+
+  function statusChipsHTML() {
+    const st = (state.stats && state.stats.status) || {};
+    return `<div class="status-chips">${STATUSES.map((item) => `
+      <button class="schip ${item.cls} ${state.status === item.key ? 'on' : ''}" data-action="set-status" data-status="${item.key}">
+        ${item.label}${st[item.key] ? `<i>${st[item.key]}</i>` : ''}
+      </button>`).join('')}</div>`;
+  }
+
   function toolbarHTML() {
     const s = state.stats || {};
     const done = s.episodes_done || 0;
@@ -756,6 +855,14 @@
       <button class="toggle ${pageAllSelected() ? 'on' : ''}" data-action="select-page"><span class="sw"></span>全选当前</button>
       <button class="btn sm ${state.filteredIds.length && state.filteredIds.every((id) => state.selected.has(id)) ? 'on' : ''}" data-action="select-filtered">${state.filteredIds.length && state.filteredIds.every((id) => state.selected.has(id)) ? '已全选筛选结果' : '全选筛选结果'}</button>
       <div class="progress"><span>已下载 <b>${done}</b> / ${total} 集</span><div class="pbar"><i style="width:${progress}%"></i></div></div>
+      <div class="toolbar-row toolbar-extra">
+        ${statusChipsHTML()}
+        <div class="density-switch" title="卡片密度">
+          <button class="${state.density !== 'compact' ? 'on' : ''}" data-action="set-density" data-density="comfortable" title="舒适">▦</button>
+          <button class="${state.density === 'compact' ? 'on' : ''}" data-action="set-density" data-density="compact" title="紧凑">▤</button>
+        </div>
+        ${savedViewsHTML()}
+      </div>
     </div>`;
   }
 
@@ -949,6 +1056,77 @@
     }
   }
 
+  async function startRecollectJob(dramaId, opts = {}) {
+    try {
+      const res = await api(`/dramas/${dramaId}/recollect-job`, { method: 'POST', body: { force: true } });
+      const job = res.job || {};
+      if (!opts.silent) toast(`已加入后台任务 #${job.id}，可在任务中心看进度`, 'ok');
+      watchJob(job.id, dramaId);
+      return job;
+    } catch (err) {
+      toast(err.message, 'err');
+      return null;
+    }
+  }
+
+  function watchJob(jobId, dramaId = 0) {
+    let tries = 0;
+    const tick = async () => {
+      tries += 1;
+      try {
+        const res = await api(`/jobs/${jobId}`);
+        const job = res.job || {};
+        if (job.state === 'done') {
+          toast(job.message || '后台任务完成', 'ok');
+          if (dramaId && state.route.name === 'drama' && state.detail && Number(state.detail.id) === Number(dramaId)) {
+            loadDetail(dramaId);
+          }
+          loadStats();
+          refreshActivity();
+          if (state.route.name === 'tasks') loadTaskCenter(false);
+          if (state.route.name === 'health') loadAssetHealth(true);
+          return;
+        }
+        if (job.state === 'error') {
+          toast(job.error || job.message || '后台任务失败', 'err');
+          if (state.route.name === 'tasks') loadTaskCenter(false);
+          return;
+        }
+        if (tries < 180) setTimeout(tick, 1200);
+      } catch (_) {
+        if (tries < 180) setTimeout(tick, 2500);
+      }
+    };
+    setTimeout(tick, 600);
+  }
+
+  async function openCoverDiagnose(dramaId) {
+    const modal = openModal(`
+      ${modalHead('封面诊断')}
+      <div class="mbody diag-body" id="diag-body"><div class="empty-line">正在逐项检查运行环境、封面目录和站点图片…</div></div>
+      <div class="mfoot"><button class="btn ghost" data-close>关闭</button><button class="btn pri" id="diag-recollect">后台重采</button></div>
+    `, { wide: true });
+    try {
+      const res = await api(`/dramas/${dramaId}/cover/diagnose`);
+      const body = modal.q('#diag-body');
+      body.innerHTML = `<div class="diag-head ${res.ok ? 'ok' : 'bad'}">${res.ok ? '✓ 封面链路正常' : '× 有一步失败，按红项排查'}</div>
+        <div class="diag-steps">${(res.steps || []).map((step) => `
+          <div class="diag-step ${step.ok ? 'ok' : 'bad'}">
+            <span class="diag-ico">${step.ok ? '✓' : '×'}</span>
+            <span class="diag-name">${h(step.name)}</span>
+            <span class="diag-detail">${h(step.detail || '')}</span>
+            <span class="diag-ms">${step.ms ? `${step.ms} ms` : ''}</span>
+          </div>`).join('')}</div>
+        <div class="diag-note">在 NAS 上跑时，重点看「目录可写」「拉取详情」「下载图片」三项；失败原因会直接写在这里。</div>`;
+      modal.q('#diag-recollect').addEventListener('click', () => {
+        modal.close();
+        startRecollectJob(dramaId);
+      });
+    } catch (err) {
+      modal.q('#diag-body').innerHTML = `<div class="empty-line">诊断失败：${h(err.message)}</div>`;
+    }
+  }
+
   function renderDetailView() {
     const d = state.detail;
     if (!d) return;
@@ -966,6 +1144,9 @@
     const progressPct = pct(done, total);
     const estimate = d.estimate || {};
     const complete = total > 0 && done >= total;
+    const epCovered = episodes.filter((e) => !!(e.cover_path || e.thumb)).length;
+    const epCoverMissing = Math.max(0, episodes.length - epCovered);
+    const posterOk = !!(d.cover_path || d.cover);
     const moduleText = ((d.module_labels && d.module_labels.length) ? d.module_labels : [d.module_label || moduleLabel(d.module)]).join(' · ');
     $('#view').innerHTML = `
       <a class="detail-back" href="#/${state.module === 'all' ? 'library' : 'module/' + state.module}">← 返回列表</a>
@@ -985,6 +1166,9 @@
             ${moduleMediaType(d.module) === 'movie' ? '<span class="pill">电影</span>' : ''}
             ${d.premiered ? `<span class="pill">上线 ${h(d.premiered)}</span>` : ''}
             <span class="pill ${done >= total && total ? 'ok' : ''}">已下载 ${done} / ${total || '?'}</span>
+            <span class="pill ${posterOk && !epCoverMissing ? 'ok' : 'warn'}" title="海报与分集封面完整度">
+              资产 ${posterOk ? '海报✓' : '海报缺'} · 集封面 ${epCovered}/${episodes.length || 0}
+            </span>
             ${d.has_update ? '<span class="pill warn">有更新</span>' : ''}
             ${d.subscribed ? '<span class="pill sub">已订阅</span>' : ''}
           </div>
@@ -1017,16 +1201,22 @@
           <button class="detail-plot-toggle" data-action="detail-plot">展开简介</button>
           <div class="detail-actions">
             <button class="btn pri" data-action="${complete ? 'detail-redownload' : 'detail-download-all'}">${complete ? '重新下载整部' : (done > 0 ? `继续下载 · 缺 ${missing} 集` : `下载全集${total ? ` · ${total} 集` : ''}`)}</button>
-            <button class="btn" data-action="detail-download-new" ${missing ? '' : 'disabled'}>下载新增${missing ? ` · ${missing} 集` : ''}</button>
-            <button class="btn ghost" data-action="detail-redownload-selected">重下选中</button>
             <button class="btn" data-action="detail-watch">▶ 观看</button>
             <button class="btn ${d.subscribed ? 'sub-on' : ''}" data-action="detail-subscribe">${d.subscribed ? '◉ 已订阅' : '◉ 订阅追更'}</button>
-            <button class="btn" data-action="detail-scan">同步详情</button>
-            <button class="btn" data-action="detail-recollect" title="重新抓取详情、海报与分集封面；已下载的会重建图片和 NFO">重采本剧</button>
-            <button class="btn ghost" data-action="detail-nfo">生成 NFO</button>
-            <button class="btn ghost" data-action="detail-covers">补集封面</button>
-            <button class="btn ghost" data-action="detail-subtitle">生成中文字幕</button>
-            <button class="btn ghost" data-action="detail-folder">打开目录</button>
+            <details class="more-menu">
+              <summary class="btn ghost">维护 ▾</summary>
+              <div class="more-menu-body">
+                <button data-action="detail-download-new" ${missing ? '' : 'disabled'}>下载新增${missing ? ` · ${missing} 集` : ''}</button>
+                <button data-action="detail-redownload-selected">重下选中分集</button>
+                <button data-action="detail-scan">同步详情</button>
+                <button data-action="detail-recollect" title="后台重抓详情、海报与分集封面">重采本剧（后台）</button>
+                <button data-action="detail-diagnose">封面诊断</button>
+                <button data-action="detail-covers">补集封面</button>
+                <button data-action="detail-nfo">生成 NFO</button>
+                <button data-action="detail-subtitle">生成中文字幕</button>
+                <button data-action="detail-folder">打开目录</button>
+              </div>
+            </details>
           </div>
           <div class="detail-kv">
             <div><span>总集数</span><b>${total || '—'}</b></div>
@@ -1115,9 +1305,9 @@
   // ---------------------------------------------------------------- downloads
   // 队列页的结构：状态卡片（点一下切分页）+ 吸顶工具条（搜索/排序/批量）+ 分页列表。
   // 关键点：失败永远单独成页并在进入时优先展示，几百条排队也不会把它顶到看不见。
-  const QUEUE_TAB_STATE = { active: 'downloading,queued', failed: 'failed', all: 'all' };
+  const QUEUE_TAB_STATE = { active: 'downloading,queued,paused', failed: 'failed', all: 'all' };
   const QUEUE_STATE_LABEL = {
-    downloading: '下载中', queued: '排队中', failed: '失败', done: '完成', canceled: '已取消',
+    downloading: '下载中', queued: '排队中', failed: '失败', done: '完成', canceled: '已取消', paused: '已暂停',
   };
   let queueToken = 0;
   let queueLiveAt = 0;
@@ -1143,6 +1333,266 @@
     if (state.group) params.set('group', state.group);
     if (tab !== 'done') params.set('state', QUEUE_TAB_STATE[tab] || 'all');
     return params.toString();
+  }
+
+  // ------------------------------------------------------------ 资产体检
+  let assetData = { summary: {}, items: [], generated_at: '' };
+  let assetFilter = 'all';
+
+  const ASSET_GAP_LABEL = {
+    cover: '缺海报', episode_covers: '缺集封面', path: '路径失效', duplicate: '重复条目',
+  };
+
+  function assetSummaryHTML() {
+    const s = assetData.summary || {};
+    const tile = (key, label, value, note, tone) => `
+      <button class="asset-tile ${tone || ''} ${assetFilter === key ? 'on' : ''}" data-action="asset-filter" data-gap="${key}">
+        <span class="k">${label}</span><b class="v">${value}</b><span class="s">${note}</span>
+      </button>`;
+    return tile('all', '待处理条目', s.items_total ?? s.gaps_total ?? 0, `${s.total || 0} 部在库`, '')
+      + tile('cover', '缺海报', s.cover_missing || 0, '没有 poster.jpg', s.cover_missing ? 'bad' : '')
+      + tile('episode_covers', '缺集封面', s.episodes_missing || 0, `${s.episode_missing_dramas || 0} 部已下载剧`, s.episodes_missing ? 'warn' : '')
+      + tile('path', '路径失效', s.path_invalid || 0, '记录存在但文件没了', s.path_invalid ? 'bad' : '')
+      + tile('duplicate', '重复条目', s.duplicates || 0, '同名合并候选', '');
+  }
+
+  function assetRowsHTML() {
+    let rows = assetData.items || [];
+    if (assetFilter !== 'all') rows = rows.filter((row) => (row.gaps || []).includes(assetFilter));
+    if (!rows.length) {
+      return emptyHTML('这一类没有缺口', '换一个筛选，或点右上角重新体检。', '重新体检', 'asset-refresh');
+    }
+    return rows.map((row) => `
+      <div class="asset-row">
+        <div class="asset-main">
+          <a class="asset-title" href="#/drama/${row.id}">${h(row.title || `剧集 ${row.id}`)}</a>
+          <div class="asset-badges">
+            ${(row.gaps || []).map((gap) => `<span class="asset-badge ${gap}">${ASSET_GAP_LABEL[gap] || gap}</span>`).join('')}
+            ${row.episodes_missing ? `<span class="asset-badge episode_covers">缺 ${row.episodes_missing} 张</span>` : ''}
+          </div>
+          <div class="asset-sub">${h(row.source || '')} · ${h(row.site_id || '')} · 已下载 ${row.done_ep || 0} 集</div>
+        </div>
+        <div class="asset-actions">
+          ${(row.gaps || []).includes('cover') ? `<button class="btn sm" data-action="asset-diagnose" data-id="${row.id}">诊断</button>` : ''}
+          <button class="btn sm" data-action="asset-recollect" data-id="${row.id}">后台重采</button>
+          ${row.episodes_missing ? `<button class="btn sm ghost" data-action="asset-covers" data-id="${row.id}">补集封面</button>` : ''}
+        </div>
+      </div>`).join('');
+  }
+
+  async function renderAssetHealthView() {
+    $('#view').innerHTML = `
+      <div class="page-head">
+        <div class="ph-main"><h1>资产体检</h1><p>只看会直接影响 Emby 展示的缺口：海报、分集封面、失效路径和重复条目。</p></div>
+        <div class="right">
+          <button class="btn sm" data-action="asset-refresh">重新体检</button>
+          <a class="btn sm ghost" href="#/tasks">任务中心</a>
+        </div>
+      </div>
+      <div class="asset-summary" id="asset-summary"><div class="skeleton" style="height:88px"></div></div>
+      <section class="panel asset-panel">
+        <div class="panel-head">
+          <div class="ph-title"><h2>缺口清单</h2><span class="hint" id="asset-meta">读取中…</span></div>
+          <button class="btn sm ghost" data-action="asset-recollect-batch">批量后台重采</button>
+        </div>
+        <div class="asset-list" id="asset-list"><div class="empty-line">体检中…</div></div>
+      </section>`;
+    await loadAssetHealth(true);
+  }
+
+  async function loadAssetHealth(fresh = false) {
+    try {
+      const res = await api(gurl(`/assets/health${fresh ? '?fresh=1' : ''}`));
+      assetData = { summary: res.summary || {}, items: res.items || [], generated_at: res.generated_at || '' };
+      const sum = $('#asset-summary');
+      if (sum) sum.innerHTML = assetSummaryHTML();
+      const list = $('#asset-list');
+      if (list) list.innerHTML = assetRowsHTML();
+      const meta = $('#asset-meta');
+      if (meta) {
+        meta.textContent = `${assetData.items.length} 条${res.truncated ? '（仅显示前 300 条）' : ''} · ${assetData.generated_at || ''}`;
+      }
+      const nav = $('#nav-health');
+      if (nav) nav.textContent = assetData.items.length || '';
+    } catch (err) {
+      const list = $('#asset-list');
+      if (list) list.innerHTML = emptyHTML('体检失败', err.message, '重试', 'asset-refresh');
+    }
+  }
+
+  // ------------------------------------------------------------ 任务中心
+  let taskTimer = null;
+  let taskBusy = false;
+  let taskCenter = { summary: {}, jobs: [], downloads: [], logs: [] };
+
+  function tcTile(label, value, note, tone, href) {
+    const body = `<div class="tc-tile ${tone || ''}">
+      <span class="k">${label}</span><b class="v">${value}</b><span class="s">${note || '&nbsp;'}</span>
+    </div>`;
+    return href ? `<a class="tc-tile-link" href="${href}">${body}</a>` : body;
+  }
+
+  function tcSummaryHTML() {
+    const s = taskCenter.summary || {};
+    return [
+      tcTile('下载中', s.download_active || 0, s.download_queued ? `排队 ${s.download_queued}` : '队列空闲', 'blue', '#/downloads'),
+      tcTile('下载失败', s.download_failed || 0, s.download_failed ? '需要处理' : '没有失败', s.download_failed ? 'bad' : '', '#/downloads'),
+      tcTile('已暂停', s.download_paused || 0, s.download_paused ? '可逐条恢复' : '没有暂停', s.download_paused ? 'warn' : '', '#/downloads'),
+      tcTile('维护任务', s.jobs_active || 0, s.jobs_active ? '后台执行中' : '空闲', s.jobs_active ? 'blue' : '', '#/tasks'),
+      tcTile('采集', s.scan_state === 'running' ? '进行中' : '空闲', s.scan_state === 'running' ? '正在扫描站点' : '等待下次扫描', s.scan_state === 'running' ? 'blue' : '', '#/scans'),
+      tcTile('字幕', s.subtitles_busy || 0, s.subtitles_failed ? `失败 ${s.subtitles_failed}` : '队列正常', s.subtitles_failed ? 'warn' : '', '#/subtitles'),
+    ].join('');
+  }
+
+  function tcJobHTML(job) {
+    const tone = job.state === 'error' ? 'bad' : (job.state === 'running' ? 'blue' : (job.state === 'done' ? 'good' : ''));
+    const stateText = { queued: '排队', running: '进行中', done: '完成', error: '失败' }[job.state] || job.state;
+    const logs = (job.logs || []).map((line) => `<div class="tc-logline ${line.level || 'info'}"><span>${h(line.at || '')}</span>${h(line.message || '')}</div>`).join('');
+    return `<details class="tc-job ${tone}">
+      <summary>
+        <span class="tc-job-state">${stateText}</span>
+        <span class="tc-job-title">${h(job.title || '')}</span>
+        <span class="tc-job-time">${h(String(job.started_at || job.created_at || '').slice(11, 19))}</span>
+      </summary>
+      <div class="tc-job-body">
+        <div class="tc-job-meta">${job.message ? h(job.message) : ''}${job.error ? `<b class="bad">${h(job.error)}</b>` : ''}</div>
+        <div class="tc-job-logs">${logs || '<span class="dim">暂无日志</span>'}</div>
+        ${job.drama_id ? `<a class="btn sm ghost" href="#/drama/${job.drama_id}">打开剧集</a>` : ''}
+      </div>
+    </details>`;
+  }
+
+  function tcDownloadsHTML() {
+    const rows = taskCenter.downloads || [];
+    if (!rows.length) return '<div class="tc-empty">没有最近的下载任务</div>';
+    return rows.slice(0, 12).map((task) => {
+      const st = task.state || '';
+      const label = { queued: '排队', downloading: '下载中', done: '完成', failed: '失败', paused: '已暂停', canceled: '已取消' }[st] || st;
+      return `<a class="tc-dl ${st}" href="#/drama/${task.drama_id}">
+        <span class="tc-dl-state">${label}</span>
+        <span class="tc-dl-title">${h(task.drama_title || task.title || `剧集 ${task.drama_id}`)}<small>第 ${task.ep} 集</small></span>
+        <span class="tc-dl-num">${st === 'downloading' ? `${Math.round(Number(task.progress) || 0)}%` : (task.error ? '!' : '')}</span>
+      </a>`;
+    }).join('');
+  }
+
+  function tcLogsHTML() {
+    const lines = taskCenter.logs || [];
+    if (!lines.length) return '<div class="tc-empty">还没有日志；执行重采或扫描后会写在这里</div>';
+    return lines.map((line) => {
+      const level = / ERROR /.test(line) ? 'error' : (/ WARNING /.test(line) ? 'warn' : 'info');
+      return `<div class="tc-logline ${level}">${h(line)}</div>`;
+    }).join('');
+  }
+
+  async function renderTaskCenter() {
+    $('#view').innerHTML = `
+      <div class="page-head">
+        <div class="ph-main"><h1>任务中心</h1><p>下载、采集、补图、字幕与后台维护集中在这里；失败项永远优先显示。</p></div>
+        <div class="right">
+          <button class="btn sm" data-action="tc-refresh">刷新</button>
+          <a class="btn sm ghost" href="#/downloads">下载队列</a>
+          <a class="btn sm ghost" href="#/health">资产体检</a>
+        </div>
+      </div>
+      <div class="tc-summary" id="tc-summary"><div class="skeleton" style="height:90px"></div></div>
+      <div class="tc-grid">
+        <section class="panel tc-panel">
+          <div class="panel-head"><div class="ph-title"><h2>后台维护</h2><span class="hint" id="tc-jobs-meta">读取中…</span></div></div>
+          <div class="tc-jobs" id="tc-jobs"><div class="empty-line">读取中…</div></div>
+        </section>
+        <section class="panel tc-panel">
+          <div class="panel-head"><div class="ph-title"><h2>最近下载</h2><span class="hint">按失败优先排序</span></div><a class="link" href="#/downloads">全部 →</a></div>
+          <div class="tc-dls" id="tc-dls"><div class="empty-line">读取中…</div></div>
+        </section>
+      </div>
+      <section class="panel tc-panel tc-logpanel">
+        <div class="panel-head">
+          <div class="ph-title"><h2>运行日志</h2><span class="hint" id="tc-log-meta">最近 200 行 · data/logs/app.log</span></div>
+          <div class="tc-logtools">
+            <input id="tc-log-q" type="search" placeholder="搜关键词，如 重采 / 429 / 超时" autocomplete="off">
+            <select id="tc-log-level"><option value="">全部级别</option><option value="ERROR">ERROR</option><option value="WARNING">WARNING</option><option value="INFO">INFO</option></select>
+            <label class="mini-check"><input type="checkbox" id="tc-log-follow" checked> 自动刷新</label>
+            <button class="btn sm ghost" data-action="tc-log-refresh">刷新</button>
+          </div>
+        </div>
+        <pre class="tc-logs" id="tc-logs">读取中…</pre>
+      </section>`;
+    bindTaskCenter();
+    await loadTaskCenter(true);
+    if (taskTimer) clearInterval(taskTimer);
+    taskTimer = setInterval(() => {
+      if (!document.hidden && state.route.name === 'tasks') loadTaskCenter(false);
+    }, 3000);
+  }
+
+  function bindTaskCenter() {
+    $('#tc-log-q').addEventListener('input', debounce(() => loadTaskCenter(false, true), 350));
+    $('#tc-log-level').addEventListener('change', () => loadTaskCenter(false, true));
+    const prompt = $('#tc-log-q');
+    if (prompt) {
+      prompt.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') { event.preventDefault(); loadTaskCenter(false, true); }
+      });
+    }
+  }
+
+  async function loadTaskCenter(initial = false, logsOnly = false) {
+    if (taskBusy) return;
+    taskBusy = true;
+    try {
+      if (!logsOnly) {
+        const data = await api(gurl('/task-center'));
+        taskCenter = {
+          summary: data.summary || {},
+          jobs: data.jobs || [],
+          downloads: data.downloads || [],
+          logs: taskCenter.logs || [],
+        };
+        state.jobs = taskCenter.jobs;
+        if (initial || !$('#tc-jobs')) {
+          // 首次渲染时保留外壳，只填内容
+        }
+        const summary = $('#tc-summary');
+        if (summary) summary.innerHTML = tcSummaryHTML();
+        const jobs = $('#tc-jobs');
+        if (jobs) jobs.innerHTML = taskCenter.jobs.length ? taskCenter.jobs.map(tcJobHTML).join('') : '<div class="tc-empty">没有后台维护任务。<br>在剧集详情点「重采本剧」会出现在这里。</div>';
+        const meta = $('#tc-jobs-meta');
+        if (meta) meta.textContent = taskCenter.jobs.length ? `${taskCenter.jobs.length} 条 · 每 3 秒刷新` : '空闲';
+        const dls = $('#tc-dls');
+        if (dls) dls.innerHTML = tcDownloadsHTML();
+        updateNotifications();
+      }
+      await loadTaskLogs();
+    } catch (err) {
+      if (initial) {
+        const logs = $('#tc-logs');
+        if (logs) logs.textContent = `任务中心加载失败：${err.message}`;
+      }
+    } finally {
+      taskBusy = false;
+    }
+  }
+
+  async function loadTaskLogs() {
+    const q = ($('#tc-log-q') && $('#tc-log-q').value.trim()) || '';
+    const level = ($('#tc-log-level') && $('#tc-log-level').value) || '';
+    const params = new URLSearchParams({ limit: '200' });
+    if (q) params.set('q', q);
+    if (level) params.set('level', level);
+    const res = await api(`/logs/tail?${params.toString()}`);
+    taskCenter.logs = res.lines || [];
+    const pre = $('#tc-logs');
+    if (pre) {
+      const stick = $('#tc-log-follow') && $('#tc-log-follow').checked;
+      const first = pre.dataset.ready !== '1';
+      const nearBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 40;
+      pre.innerHTML = tcLogsHTML();
+      if (stick && (nearBottom || first)) pre.scrollTop = pre.scrollHeight;
+      pre.dataset.ready = '1';
+    }
+    const meta = $('#tc-log-meta');
+    if (meta) meta.textContent = `最近 ${taskCenter.logs.length} 行 · ${res.path || 'app.log'}${q ? ` · 匹配「${q}」` : ''}`;
   }
 
   async function renderDownloadsView() {
@@ -1213,6 +1663,7 @@
     const queued = Number(c.queued) || 0;
     const failed = Number(c.failed) || 0;
     const canceled = Number(c.canceled) || 0;
+    const paused = Number(c.paused) || 0;
     const doneTotal = queueDoneTotal();
     const storage = fmtBytes(Number((state.stats || {}).storage_bytes) || 0);
     const tile = (key, icon, num, label, sub, extra = '') => `
@@ -1221,7 +1672,7 @@
         <span class="q-label">${label}</span>
         <span class="q-sub">${sub}</span>
       </button>`;
-    return tile('active', '↓', downloading + queued, '进行中', `${downloading} 下载 · ${queued} 排队`)
+    return tile('active', '↓', downloading + queued + paused, '进行中', `${downloading} 下载 · ${queued} 排队${paused ? ` · ${paused} 暂停` : ''}`)
       + tile('failed', '!', failed, '失败', failed ? '需要处理，点进去重试' : '没有失败任务', failed ? 'danger' : '')
       + tile('done', '✓', doneTotal, '已完成', `累计 ${doneTotal} 集${doneTotal ? ` · ${storage}` : ''}`)
       + tile('all', '≡', Number(c.all) || 0, '全部任务', canceled ? `含 ${canceled} 个已取消` : '队列全部记录');
@@ -1371,7 +1822,13 @@
         + `<button class="q-icon danger" data-action="task-delete" data-id="${task.id}" title="移除这条失败记录">✕</button>`;
     }
     if (st === 'downloading' || st === 'queued') {
-      return `<button class="btn sm ghost" data-action="task-cancel" data-id="${task.id}" title="取消这一集">取消</button>`;
+      return (st === 'queued' ? `<button class="btn sm ghost" data-action="task-bump" data-id="${task.id}" title="排到队列最前面">置顶</button>` : '')
+        + `<button class="btn sm ghost" data-action="task-pause" data-id="${task.id}" title="暂停这一集，稍后可恢复">暂停</button>`
+        + `<button class="btn sm ghost" data-action="task-cancel" data-id="${task.id}" title="取消这一集">取消</button>`;
+    }
+    if (st === 'paused') {
+      return `<button class="btn sm pri" data-action="task-resume" data-id="${task.id}" title="重新排队下载这一集">继续</button>`
+        + `<button class="btn sm ghost" data-action="task-cancel" data-id="${task.id}" title="取消这一集">取消</button>`;
     }
     return `<button class="q-icon" data-action="open-detail" data-id="${task.drama_id}" title="打开详情">ⓘ</button>`
       + `<button class="q-icon" data-action="task-retry" data-id="${task.id}" data-drama="${task.drama_id}" data-ep="${task.ep}" title="重新下载">↻</button>`;
@@ -2053,6 +2510,7 @@
           <div class="stat-tile"><div class="k">${k}</div><div class="v">–</div><div class="s">&nbsp;</div></div>`).join('')}
       </div>
 
+      <div class="sub-split">
       <section class="panel sub-queue">
         <div class="panel-head">
           <div class="ph-title"><h2>任务队列</h2><span class="hint" id="sub-queue-meta">读取中…</span></div>
@@ -2093,6 +2551,7 @@
         </div>
         <pre class="sub-log" id="subtitle-log">（暂无字幕日志）</pre>
       </section>
+      </div>
 
       <details class="panel sub-config" id="sub-config" ${s.llm_ready ? '' : 'open'}>
         <summary>
@@ -2262,13 +2721,14 @@
         </div>
       </div>
 
-      <nav class="set-anchors">
-        <a href="#set-storage">存储与命名</a>
-        ${isFilm ? '<a href="#set-site">影视站点</a>' : ''}
-        <a href="#set-download">下载与网络</a>
-        <a href="#set-scrape">刮削与元数据</a>
-        <a href="#set-maint">媒体维护</a>
-        <a href="#set-runtime">运行状态</a>
+      <div class="set-layout">
+      <nav class="set-tabs">
+        <button class="on" data-action="set-jump" data-target="set-storage"><b>存储与命名</b><span>下载目录、模板、画质</span></button>
+        ${isFilm ? '<button data-action="set-jump" data-target="set-site"><b>影视站点</b><span>博主站点与连接</span></button>' : ''}
+        <button data-action="set-jump" data-target="set-download"><b>下载与网络</b><span>并发、限速、磁盘守卫</span></button>
+        <button data-action="set-jump" data-target="set-scrape"><b>刮削与元数据</b><span>NFO、fanart、译名</span></button>
+        <button data-action="set-jump" data-target="set-maint"><b>媒体维护</b><span>补图、重建、同步</span></button>
+        <button data-action="set-jump" data-target="set-runtime"><b>运行状态</b><span>依赖、磁盘、日志</span></button>
       </nav>
 
       <div class="set-wrap">
@@ -2314,6 +2774,18 @@
               <div class="field"><label>下载并发</label>
                 <input type="number" min="1" max="6" data-setting="concurrency" value="${h(s.concurrency || '2')}">
                 <div class="help">同时下载的分集数，建议 2–3，重启生效。</div>
+              </div>
+              <div class="field"><label>磁盘保留空间（GB）</label>
+                <input type="number" min="0" max="200" step="1" data-setting="min_free_gb" value="${h(s.min_free_gb || '3')}">
+                <div class="help">剩余空间低于该值时暂停入队，避免写满 NAS。</div>
+              </div>
+              <div class="field"><label>同站同时下载</label>
+                <input type="number" min="0" max="4" step="1" data-setting="site_concurrency" value="${h(s.site_concurrency || '1')}">
+                <div class="help">同一站点串行、不同站点并行；0 表示不限制。</div>
+              </div>
+              <div class="field"><label>单任务限速（Mbps）</label>
+                <input type="number" min="0" max="200" step="1" data-setting="max_speed_mbps" value="${h(s.max_speed_mbps || '0')}">
+                <div class="help">0 表示不限速；分片流按平均速度节流，避免占满上行。</div>
               </div>
               <div class="field"><label>详情扫描并发</label>
                 <input type="number" min="1" max="12" data-setting="scan_workers" value="${h(s.scan_workers || '6')}">
@@ -2470,6 +2942,7 @@
         </div>
 
         <p class="foot-note">本地采集器，仅用于个人媒体库整理。请遵守站点条款与当地法律法规，不要公开传播下载内容。</p>
+      </div>
       </div>`;
   }
 
@@ -2487,6 +2960,24 @@
   });
   document.addEventListener('change', (event) => {
     if (event.target.matches('[data-setting]') && $('#set-savebar')) markSettingsDirty(true);
+    if (event.target.id === 'saved-view-select') {
+      const index = Number(event.target.value);
+      const row = readSavedViews()[index];
+      if (!row || !row.filter) return;
+      const f = row.filter;
+      state.module = f.module || 'all';
+      state.status = f.status || 'all';
+      state.tag = f.tag || '';
+      state.siteTag = f.siteTag || '';
+      state.scoreMin = Number(f.scoreMin) || 0;
+      state.year = Number(f.year) || 0;
+      state.sort = f.sort || 'updated';
+      state.q = f.q || '';
+      if ($('#search-input')) $('#search-input').value = state.q;
+      const mod = MODULES.find((m) => m.key === state.module);
+      if (mod) setGroup(mod.group);
+      applyFilters();
+    }
   });
 
   // 字幕队列：状态卡 + 筛选/搜索/分页 + 日志，停留期间每 2 秒刷新
@@ -3354,10 +3845,79 @@
         }
         break;
       }
+      case 'set-jump': {
+        const target = document.getElementById(el.dataset.target || '');
+        if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        break;
+      }
       case 'set-status':
         state.status = el.dataset.status;
         applyFilters();
         break;
+      case 'tc-refresh':
+        await loadTaskCenter(true);
+        toast('任务中心已刷新', 'ok');
+        break;
+      case 'asset-refresh':
+        await loadAssetHealth(true);
+        toast('体检完成', 'ok');
+        break;
+      case 'asset-filter':
+        assetFilter = el.dataset.gap || 'all';
+        if ($('#asset-summary')) $('#asset-summary').innerHTML = assetSummaryHTML();
+        if ($('#asset-list')) $('#asset-list').innerHTML = assetRowsHTML();
+        break;
+      case 'asset-recollect':
+        await startRecollectJob(Number(el.dataset.id), { label: '重采' });
+        break;
+      case 'asset-covers': {
+        try {
+          const res = await api('/covers/backfill', { method: 'POST', body: { drama_ids: [Number(el.dataset.id)], group: state.group } });
+          toast(res.message || '已开始补集封面', 'ok');
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'asset-diagnose':
+        await openCoverDiagnose(Number(el.dataset.id));
+        break;
+      case 'asset-recollect-batch': {
+        const rows = (assetData.items || []).filter((row) => (row.gaps || []).includes('cover')).slice(0, 20);
+        if (!rows.length) { toast('没有缺海报的条目', 'ok'); break; }
+        if (!confirm(`把前 ${rows.length} 部缺海报的剧加入后台重采？`)) break;
+        for (const row of rows) await startRecollectJob(row.id, { silent: true });
+        toast(`已加入 ${rows.length} 个后台任务`, 'ok');
+        navigate('/tasks');
+        break;
+      }
+      case 'tc-log-refresh':
+        await loadTaskLogs();
+        break;
+      case 'set-density':
+        state.density = el.dataset.density === 'compact' ? 'compact' : 'comfortable';
+        localStorage.setItem('hg_density', state.density);
+        renderLibraryView();
+        break;
+      case 'save-view': {
+        const name = (prompt('给这套筛选起个名字（同名会覆盖）：', '我的视图') || '').trim();
+        if (!name) break;
+        const rows = readSavedViews().filter((row) => row.name !== name);
+        rows.unshift({ name, at: Date.now(), filter: currentViewFilter() });
+        writeSavedViews(rows.slice(0, 20));
+        toast(`已保存视图「${name}」`, 'ok');
+        renderLibraryView();
+        break;
+      }
+      case 'delete-view': {
+        const sel = $('#saved-view-select');
+        const index = Number(sel && sel.value);
+        const rows = readSavedViews();
+        if (!sel || sel.value === '' || !rows[index]) { toast('先在下拉里选一个视图', 'err'); break; }
+        const name = rows[index].name;
+        writeSavedViews(rows.filter((_, i) => i !== index));
+        toast(`已删除视图「${name}」`, 'ok');
+        renderLibraryView();
+        break;
+      }
       case 'set-tag':
         state.tag = el.dataset.tag;
         state.siteTag = '';
@@ -3723,24 +4283,14 @@
         break;
       }
       case 'detail-recollect': {
-        el.disabled = true;
-        const label = el.textContent;
-        el.textContent = '重采中…';
-        try {
-          const res = await api(`/dramas/${state.detail.id}/recollect`, {
-            method: 'POST', body: { force: true }, timeout: 300000,
-          });
-          state.detail = res.drama;
-          renderDetailView();
-          toast(res.message || '重采完成', 'ok');
-          loadStats();
-        } catch (err) {
-          toast(err.message, 'err');
-          el.disabled = false;
-          el.textContent = label;
-        }
+        await startRecollectJob(state.detail.id);
+        if (el.closest('details')) el.closest('details').open = false;
         break;
       }
+      case 'detail-diagnose':
+        await openCoverDiagnose(state.detail.id);
+        if (el.closest('details')) el.closest('details').open = false;
+        break;
       case 'detail-nfo': {
         el.disabled = true;
         try { const res = await api(`/dramas/${state.detail.id}/nfo`, { method: 'POST' }); toast(res.message, 'ok'); }
@@ -4253,6 +4803,29 @@
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
+      case 'task-bump':
+        try {
+          await api(`/tasks/${id}/bump`, { method: 'POST' });
+          toast('已置顶，下一集先下它', 'ok');
+          refreshQueueLive(true);
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      case 'task-pause':
+        try {
+          await api(`/tasks/${id}/pause`, { method: 'POST' });
+          toast('任务已暂停，可随时继续', 'ok');
+          refreshActivity();
+          refreshQueueLive(true);
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      case 'task-resume':
+        try {
+          await api(`/tasks/${id}/resume`, { method: 'POST' });
+          toast('任务已恢复，重新排队', 'ok');
+          refreshActivity();
+          refreshQueueLive(true);
+        } catch (err) { toast(err.message, 'err'); }
+        break;
       case 'task-cancel':
         try {
           await api(`/tasks/${id}/cancel`, { method: 'POST' });
@@ -4578,7 +5151,7 @@
     state.failureDismissed = true;
     $('#failure-banner').classList.add('hidden');
   });
-  $('#tag-search').addEventListener('input', (event) => {
+  if ($('#tag-search')) $('#tag-search').addEventListener('input', (event) => {
     state.tagSearch = event.target.value;
     renderTagList();
   });
@@ -4592,6 +5165,27 @@
   });
 
   $('#btn-scan').addEventListener('click', openScanModal);
+  $('#btn-notify').addEventListener('click', (event) => {
+    event.stopPropagation();
+    const panel = $('#notify-panel');
+    updateNotifications();
+    panel.classList.toggle('hidden');
+  });
+  document.addEventListener('click', (event) => {
+    const panel = $('#notify-panel');
+    if (!panel || panel.classList.contains('hidden')) return;
+    if (!panel.contains(event.target) && event.target.id !== 'btn-notify' && !event.target.closest('#btn-notify')) {
+      panel.classList.add('hidden');
+    }
+  });
+  $('#notify-panel').addEventListener('click', (event) => {
+    if (event.target.closest('a')) $('#notify-panel').classList.add('hidden');
+  });
+  document.addEventListener('click', (event) => {
+    const tab = event.target.closest('.set-tabs button');
+    if (!tab) return;
+    $$('.set-tabs button').forEach((link) => link.classList.toggle('on', link === tab));
+  });
   $('#btn-filter').addEventListener('click', openFilterModal);
   $('#btn-open-root').addEventListener('click', async () => {
     try { const res = await api(gurl('/open-root'), { method: 'POST' }); toast(res.message || '已打开目录', 'ok'); }
@@ -4631,6 +5225,10 @@
   async function render(opts = {}) {
     updateDocumentTitle();
     updateHeader();
+    if (state.route.name !== 'tasks' && taskTimer) {
+      clearInterval(taskTimer);
+      taskTimer = null;
+    }
     const r = state.route;
     if (r.name === 'hub') {
       renderSidebar();
@@ -4649,6 +5247,10 @@
       await renderUpdatesView();
     } else if (r.name === 'downloads') {
       await renderDownloadsView();
+    } else if (r.name === 'tasks') {
+      await renderTaskCenter();
+    } else if (r.name === 'health') {
+      await renderAssetHealthView();
     } else if (r.name === 'subtitles') {
       await renderSubtitlesView();
     } else if (r.name === 'tags') {
@@ -4673,6 +5275,7 @@
 
   async function boot() {
     await loadModules();
+    state.savedViews = readSavedViews();
     // 支持 ?group=film 直接进入某个分区，也方便分享链接。
     const urlGroup = new URLSearchParams(location.search).get('group');
     if (urlGroup && GROUPS.some((g) => g.key === urlGroup)) setGroup(urlGroup);
@@ -4683,6 +5286,7 @@
       state.module = state.route.module;
     }
     await Promise.all([loadStats(), loadTags(), loadHealth()]);
+    updateNotifications();
     renderSidebar();
     await render();
     refreshActivity();

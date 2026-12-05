@@ -1,14 +1,22 @@
 """已下载分集的封面补全（从视频抽帧，写 Jellyfin -thumb.jpg）；以及缺失图片的重新采集补全。"""
 from __future__ import annotations
 
+import io
+import logging
+import platform
 import threading
+import time
 from pathlib import Path
 
+from PIL import Image
+
 from . import nfo
-from .config import COVERS_DIR, module_group
+from .config import COVERS_DIR, VERSION, module_group
 from .db import Database, now_str
 from .groupctx import reset_group, set_group
 from .settings import Settings
+
+logger = logging.getLogger(__name__)
 
 
 class CoverBackfillManager:
@@ -241,6 +249,7 @@ class ImageRepairManager:
                 target=self._run, args=(hits, episode_covers), name="image-repair", daemon=True
             )
             self.thread.start()
+        logger.info("补图任务启动：%d 部，集封面=%s", len(hits), episode_covers)
         return True, f"开始补全 {len(hits)} 部的缺失图片"
 
     def _rescue_cover(self, drama: dict, scrapers: dict) -> bool:
@@ -248,22 +257,29 @@ class ImageRepairManager:
         source = str(drama.get("source") or "huangguo")
         scraper = scrapers.get(source)
         if scraper is None:
+            logger.warning("补封面跳过 #%s：没有采集器 %s", drama.get("id"), source)
             return False
         try:
             detail = scraper.fetch_detail(str(drama["site_id"]))
-        except Exception:
+        except Exception as exc:
+            logger.warning("补封面详情失败 #%s site=%s：%s", drama.get("id"), drama.get("site_id"), exc)
             return False
         try:
             self.db.apply_detail(str(drama["site_id"]), detail)
         except Exception:
-            pass
+            logger.exception("补封面写回详情失败 #%s", drama.get("id"))
         cover_url = str(detail.get("cover_url") or "")
         if not cover_url:
+            logger.warning("补封面失败 #%s：详情页没有 cover_url", drama.get("id"))
             return False
         try:
-            return bool(scraper.save_cover(str(drama["site_id"]), cover_url))
-        except Exception:
+            saved = bool(scraper.save_cover(str(drama["site_id"]), cover_url))
+        except Exception as exc:
+            logger.warning("补封面下载异常 #%s url=%s：%s", drama.get("id"), cover_url, exc)
             return False
+        if not saved:
+            logger.warning("补封面下载为空 #%s url=%s", drama.get("id"), cover_url)
+        return saved
 
     def _run(self, hits: list[dict], episode_covers: bool = False) -> None:
         fixed = failed = 0
@@ -305,11 +321,13 @@ class ImageRepairManager:
                     if remaining:
                         failed += 1
                         errors.append(f"#{hit['id']} {hit.get('title') or ''} 仍缺 {','.join(remaining)}")
+                        logger.warning("补图仍缺 #%s %s：%s", hit.get("id"), hit.get("title"), ",".join(remaining))
                     else:
                         fixed += 1
                 except Exception as exc:
                     failed += 1
                     errors.append(f"#{hit['id']}: {exc}")
+                    logger.exception("补图失败 #%s %s：%s", hit.get("id"), hit.get("title"), exc)
                 finally:
                     if token is not None:
                         reset_group(token)
@@ -328,7 +346,11 @@ class ImageRepairManager:
                     errors=errors[-20:],
                     finished_at=now_str(),
                 )
+            logger.info("补图完成：补齐 %d 部，仍缺 %d 部，集封面 %d 张", fixed, failed, ep_saved)
+            if errors:
+                logger.warning("补图未完成项：%s", "；".join(errors[-5:]))
         except Exception as exc:
+            logger.exception("补图任务异常：%s", exc)
             with self.lock:
                 self.job.update(state="error", message=f"补图异常：{exc}", finished_at=now_str())
 
@@ -347,11 +369,19 @@ def recollect_drama(db: Database, settings: Settings, scrapers, drama_id: int,
     token = set_group(module_group(str(drama.get("module") or "")))
     try:
         had_cover = not cover_missing(drama)
+        logger.info("重采开始 id=%s site=%s source=%s title=%s",
+                    drama_id, drama.get("site_id"), source, drama.get("title"))
         detail = provider.fetch_detail(str(drama["site_id"]))
         db.apply_detail(str(drama["site_id"]), detail)
         cover = ""
         if detail.get("cover_url"):
             cover = provider.save_cover(str(drama["site_id"]), str(detail["cover_url"])) or ""
+            if cover:
+                logger.info("重采封面成功 id=%s path=%s", drama_id, cover)
+            else:
+                logger.warning("重采封面失败 id=%s url=%s", drama_id, detail.get("cover_url"))
+        else:
+            logger.warning("重采未取到封面地址 id=%s site=%s", drama_id, drama.get("site_id"))
         eps_saved = eps_failed = 0
         if hasattr(provider, "save_episode_covers"):
             res = provider.save_episode_covers(str(drama["site_id"]), force=force)
@@ -365,6 +395,8 @@ def recollect_drama(db: Database, settings: Settings, scrapers, drama_id: int,
             except Exception:
                 pass
         title = (fresh or drama).get("title") or ""
+        logger.info("重采完成 id=%s title=%s cover=%s eps_saved=%s eps_failed=%s",
+                    drama_id, title, bool(cover), eps_saved, eps_failed)
         return {
             "ok": True,
             "title": title,
@@ -376,6 +408,79 @@ def recollect_drama(db: Database, settings: Settings, scrapers, drama_id: int,
             "total_ep": int((fresh or {}).get("total_ep") or 0),
         }
     except Exception as exc:
+        logger.exception("重采失败 id=%s site=%s：%s", drama_id, drama.get("site_id"), exc)
         return {"ok": False, "error": str(exc)[:200]}
     finally:
         reset_group(token)
+
+
+def diagnose_cover(db: Database, settings: Settings, scrapers, drama_id: int) -> dict:
+    """逐项检查单剧封面：详情接口、图片下载、解码、落盘目录。
+
+    这是给 Docker/NAS 环境用的：不需要 SSH，页面上点一下就能看到卡在哪一步。
+    """
+    steps: list[dict] = []
+
+    def add(name: str, ok: bool, detail: str = "", ms: float = 0) -> None:
+        steps.append({"name": name, "ok": bool(ok), "detail": str(detail)[:500],
+                      "ms": round(ms, 1) if ms else 0})
+
+    row = db.get_drama(drama_id)
+    if not row:
+        return {"ok": False, "error": "剧集不存在", "steps": steps}
+    drama = dict(row)
+    source = str(drama.get("source") or "huangguo")
+    provider = scrapers.get(source)
+    add("运行环境", True, f"{platform.system()} {platform.release()} / Python {platform.python_version()}")
+    add("版本", True, VERSION)
+    add("封面目录", COVERS_DIR.is_dir(), f"{COVERS_DIR}（exists={COVERS_DIR.exists()}）")
+    try:
+        COVERS_DIR.mkdir(parents=True, exist_ok=True)
+        probe = COVERS_DIR / ".diag_write"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        add("目录可写", True, str(COVERS_DIR))
+    except OSError as exc:
+        add("目录可写", False, f"{COVERS_DIR}：{exc}")
+    add("采集器", provider is not None, source)
+    if provider is None:
+        return {"ok": False, "steps": steps, "drama": {"id": drama_id, "title": drama.get("title")}}
+    detail = None
+    start = time.time()
+    try:
+        detail = provider.fetch_detail(str(drama["site_id"]))
+        add("拉取详情", True, f"cover_url={detail.get('cover_url') or '（空）'}", (time.time() - start) * 1000)
+    except Exception as exc:
+        add("拉取详情", False, f"{type(exc).__name__}: {exc}", (time.time() - start) * 1000)
+    cover_url = str((detail or {}).get("cover_url") or drama.get("cover_url") or "")
+    add("封面地址", bool(cover_url), cover_url or "详情与库中都没有 cover_url")
+    content = b""
+    if cover_url and hasattr(provider, "_fetch_image"):
+        start = time.time()
+        try:
+            content = provider._fetch_image(cover_url) or b""
+            add("下载图片", bool(content), f"{len(content)} bytes", (time.time() - start) * 1000)
+        except Exception as exc:
+            add("下载图片", False, f"{type(exc).__name__}: {exc}", (time.time() - start) * 1000)
+    else:
+        add("下载图片", False, "采集器不支持图片下载")
+    if content:
+        try:
+            image = Image.open(io.BytesIO(content))
+            image.load()
+            add("解码图片", True, f"{image.format} {image.size[0]}x{image.size[1]}")
+        except Exception as exc:
+            add("解码图片", False, f"{type(exc).__name__}: {exc}")
+    target = COVERS_DIR / f"{drama.get('site_id')}.jpg"
+    add("目标文件", target.exists(), f"{target}（size={target.stat().st_size if target.exists() else 0}）")
+    existing = str(drama.get("cover_path") or "")
+    add("库内路径", bool(existing) and Path(existing).exists() if existing else False,
+        existing or "cover_path 为空")
+    return {
+        "ok": all(step["ok"] for step in steps if step["name"] in ("目录可写", "拉取详情", "封面地址", "下载图片", "解码图片")),
+        "steps": steps,
+        "drama": {"id": drama_id, "title": drama.get("title"), "site_id": drama.get("site_id"),
+                  "source": source},
+        "cover_url": cover_url,
+        "target": str(target),
+    }
