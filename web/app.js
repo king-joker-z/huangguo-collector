@@ -2006,135 +2006,189 @@
     let conf = {};
     try { conf = await api('/subtitles/config'); } catch (_) {}
     const s = conf || {};
+    subUI.state = 'all';
+    subUI.q = '';
+    subUI.page = 1;
+    subUI.logSig = '';
+    subUI.wired = false;
     const asrKind = s.asr_kind === 'local' ? '本地 Whisper（faster-whisper）'
       : (s.asr_kind === 'deepseek' ? 'DeepSeek /v1/tools/asr' : 'OpenAI /audio/transcriptions');
     $('#view').innerHTML = `
       <div class="page-head">
-        <h1>字幕翻译</h1>
-        <p>抽内嵌字幕（没有就语音识别）→ 大模型逐句译成中文 → 只保留 <code>&lt;视频&gt;.zh.srt</code>。配置跨分区生效。</p>
+        <div class="ph-main">
+          <h1>字幕翻译</h1>
+          <p>抽内嵌字幕（没有就语音识别）→ 逐句译成中文 → 只保留 <code>&lt;视频&gt;.zh.srt</code>。配置跨分区生效。</p>
+        </div>
         <div class="right">
+          <button class="btn" id="sub-pause-btn" data-action="subtitle-pause">暂停队列</button>
           <button class="btn" data-action="sub-save">保存配置</button>
-          <button class="btn pri" data-action="subtitle-queue">生成全部缺失字幕</button>
-        </div>
-      </div>
-      <div class="summary-row" id="subtitle-summary"><span>读取中…</span></div>
-
-      <div class="panel" style="margin-top:12px">
-        <h2>① 大模型（翻译）<span class="site-pill ${s.llm_ready ? 'ok' : 'warn'}">${s.llm_ready ? '已配置' : '未配置'}</span></h2>
-        <div class="field">
-          <label>接口地址</label>
-          <input type="text" data-sub="llm_base" value="${h(s.llm_base || '')}" placeholder="https://api.deepseek.com/v1">
-        </div>
-        <div class="field" style="display:flex;gap:8px">
-          <div style="flex:1"><label>模型名</label>
-            <input type="text" data-sub="llm_model" value="${h(s.llm_model || '')}" placeholder="deepseek-flash"></div>
-          <div style="flex:1"><label>API Key</label>
-            <input type="password" data-sub="llm_key" value="${h(s.llm_key || '')}" placeholder="sk-..."></div>
-        </div>
-        <div class="help">DeepSeek：地址 <code>https://api.deepseek.com/v1</code>，模型 <code>deepseek-flash</code>（V4.1 Flash 的正式 API 名；<code>deepseek-v4.1-flash</code> 会 400）。检测到 deepseek 地址会自动关思考模式。留空则复用设置页里那套 OpenAI 兼容配置。</div>
-        <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
-          <button class="btn sm" data-action="sub-test">测试连接</button>
-          <span class="help" id="subtitle-test-result" style="margin:0"></span>
+          <button class="btn pri" data-action="subtitle-queue">生成缺失字幕</button>
         </div>
       </div>
 
-      <div class="panel">
-        <h2>② 语音识别（视频没有内嵌字幕时）<span class="site-pill ${s.asr_ready ? 'ok' : 'warn'}">${s.asr_ready ? '可用' : '不可用'}</span></h2>
-        <div class="field"><label>识别引擎</label>
-          <select data-sub="asr_engine">
-            <option value="auto" ${(s.asr_engine || 'auto') === 'auto' ? 'selected' : ''}>自动（装了本地就本地，否则云端）</option>
-            <option value="local" ${s.asr_engine === 'local' ? 'selected' : ''}>本地 Whisper（免费 / 离线 / 时间戳准）</option>
-            <option value="openai" ${s.asr_engine === 'openai' ? 'selected' : ''}>云端 OpenAI 兼容 /audio/transcriptions</option>
-            <option value="deepseek" ${s.asr_engine === 'deepseek' ? 'selected' : ''}>DeepSeek /v1/tools/asr</option>
-          </select>
-          <div class="help">当前生效：<b>${h(asrKind)}</b>。本地引擎 ${s.local_installed ? '<b>已安装</b>' : '未安装（需要 <code>pip install faster-whisper</code>）'}；模型 <b>${h(s.asr_local_model || 'small')}</b> ${s.local_model_present ? '已下载' : '未下载（首次识别自动下，约几百 MB）'}。</div>
-        </div>
-        <div class="field" style="display:flex;gap:8px">
-          <div style="flex:1"><label>本地模型</label>
-            <select data-sub="asr_local_model">
-              ${(s.local_models || ['small']).map((m) => `<option value="${m}" ${(s.asr_local_model || 'small') === m ? 'selected' : ''}>${m} · ${h((s.local_model_hint || {})[m] || '')}</option>`).join('')}
-            </select></div>
-          <div style="flex:1"><label>模型下载源</label>
-            <input type="text" data-sub="asr_hf_mirror" value="${h(s.asr_hf_mirror || '')}" placeholder="https://hf-mirror.com"></div>
-        </div>
-        <div class="field" style="display:flex;gap:8px">
-          <div style="flex:1"><label>同时跑几集（并发）</label>
-            <input type="number" min="1" max="4" data-sub="asr_workers" value="${h(s.asr_workers || '2')}"></div>
-          <div style="flex:1"><label>每路 CPU 线程（0=自动）</label>
-            <input type="number" min="0" max="32" data-sub="asr_threads" value="${h(s.asr_threads || '0')}"></div>
-          <div style="flex:1.4"><label>说明</label>
-            <div class="help" style="line-height:34px">并发 2 路大约快 1.8 倍；核少就调到 1，否则互相抢 CPU 会更慢。改完点「保存配置」并重启程序生效。</div></div>
-        </div>
-        <details style="margin:6px 0 8px"><summary class="hint" style="cursor:pointer">云端接口（选了本地引擎就不用填）</summary>
-        <div class="field" style="display:flex;gap:8px;margin-top:8px">
-          <div style="flex:1"><label>接口地址</label>
-            <input type="text" data-sub="asr_base" value="${h(s.asr_base || '')}" placeholder="留空复用上面的地址"></div>
-          <div style="flex:1"><label>模型</label>
-            <input type="text" data-sub="asr_model" value="${h(s.asr_model || '')}" placeholder="whisper-1 / FunAudioLLM/SenseVoiceSmall"></div>
-        </div>
-        <div class="field" style="display:flex;gap:8px">
-          <div style="flex:1"><label>API Key</label>
-            <input type="password" data-sub="asr_key" value="${h(s.asr_key || '')}" placeholder="留空复用上面的 Key"></div>
-          <div style="flex:1"><label>语言</label>
-            <input type="text" data-sub="asr_lang" value="${h(s.asr_lang || '')}" placeholder="留空自动（zh / en）"></div>
-        </div>
-        </details>
-        <div style="display:flex;gap:8px;align-items:center">
-          <button class="btn" data-action="sub-test-asr">测试语音识别（拿 20 秒真音频跑一遍）</button>
-          <span class="hint">本地引擎首次会先下模型，之后都是秒级加载。</span>
-        </div>
-        <div class="site-check" id="sub-asr-result"></div>
+      <div class="sub-stats" id="subtitle-summary">
+        ${['进行中', '排队', '失败', '完成', '未生成'].map((k) => `
+          <div class="stat-tile"><div class="k">${k}</div><div class="v">–</div><div class="s">&nbsp;</div></div>`).join('')}
       </div>
 
-      <div class="panel">
-        <h2>③ 批量与术语</h2>
-        <div class="switch-row"><div><div class="label">新下载自动生成中文字幕</div><div class="desc">下载完成后自动进队列</div></div><button class="switch ${s.auto !== '0' ? 'on' : ''}" data-sub="auto"></button></div>
-        <div class="field"><label>翻译引擎</label>
-          <div style="display:flex;gap:8px">
-            <select data-sub="trans_engine">
-              <option value="google"${s.trans_engine !== 'llm' ? ' selected' : ''}>谷歌翻译优先（大模型兜底）</option>
-              <option value="llm"${s.trans_engine === 'llm' ? ' selected' : ''}>只用大模型</option>
+      <section class="panel sub-queue">
+        <div class="panel-head">
+          <div class="ph-title"><h2>任务队列</h2><span class="hint" id="sub-queue-meta">读取中…</span></div>
+          <div class="sub-tools">
+            <label class="mini-search"><span>⌕</span>
+              <input id="sub-search" type="search" placeholder="搜索剧名 / 消息" autocomplete="off">
+            </label>
+            <select id="sub-page-size" title="每页条数">
+              <option value="20">20 条/页</option>
+              <option value="30" selected>30 条/页</option>
+              <option value="50">50 条/页</option>
+              <option value="100">100 条/页</option>
             </select>
-            <select data-sub="trans_review">
-              <option value="suspect"${s.trans_review !== 'off' && s.trans_review !== 'all' ? ' selected' : ''}>可疑行交大模型审校</option>
-              <option value="off"${s.trans_review === 'off' ? ' selected' : ''}>不审校（最快）</option>
-              <option value="all"${s.trans_review === 'all' ? ' selected' : ''}>全部交大模型审校（最准最慢）</option>
-            </select>
-            <input type="number" min="1" max="8" data-sub="trans_workers" value="${h(s.trans_workers || '4')}" title="谷歌接口并发">
+            <label class="mini-check" title="每 2 秒刷新队列与日志">
+              <input type="checkbox" id="sub-live" checked> 实时刷新
+            </label>
           </div>
-          <div class="help">谷歌逐句免费翻，快且不花 token；空结果、没中文、照抄原文、夹太多英文、长度离谱的行才送大模型重译/校对。冷却状态：${s.google_available === false ? '谷歌端点全部冷却中，暂时全走大模型' : '谷歌可用'}。</div>
         </div>
-        <div class="field"><label>每批句数 / 每批字符 / 并发</label>
-          <div style="display:flex;gap:8px">
-            <input type="number" min="4" max="60" data-sub="batch_lines" value="${h(s.batch_lines || '20')}">
-            <input type="number" min="300" max="4000" data-sub="batch_chars" value="${h(s.batch_chars || '1200')}">
-            <input type="number" min="1" max="4" data-sub="workers" value="${h(s.workers || '2')}">
+        <div class="sub-filters" id="sub-filters"></div>
+        <div class="sub-list" id="subtitle-board"><div class="empty-line">读取中…</div></div>
+        <div class="sub-foot">
+          <div class="sub-pager" id="sub-pager"></div>
+          <div class="sub-bulk">
+            <button class="btn sm" data-action="subtitle-retry">重试全部失败</button>
+            <button class="btn sm ghost" data-action="subtitle-clear">清理已结束</button>
           </div>
-          <div class="help">句数越少越稳越慢；并发高更容易被限流。</div>
         </div>
-        <div class="field"><label>术语表（一行一个：原名=译名）</label>
-          <textarea data-sub="glossary" rows="4" placeholder="原名=译名，一行一个">${h(s.glossary || '')}</textarea>
-        </div>
-      </div>
+      </section>
 
-      <div class="panel">
-        <h2>④ 队列与日志</h2>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
-          <button class="btn sm" data-action="subtitle-retry">重试失败 / 已取消</button>
-          <button class="btn sm" data-action="subtitle-pause">暂停队列</button>
-          <button class="btn sm" data-action="subtitle-resume">继续队列</button>
-          <span class="hint" style="align-self:center">进度每 2 秒自动刷新</span>
+      <section class="panel sub-log-card">
+        <div class="panel-head">
+          <div class="ph-title"><h2>运行日志</h2><span class="hint" id="sub-log-meta">最近 200 行 · 来自 app.subtitles</span></div>
+          <div class="sub-tools">
+            <label class="mini-check"><input type="checkbox" id="sub-log-follow" checked> 自动滚到底</label>
+            <button class="btn sm" data-action="subtitle-log-refresh">刷新</button>
+            <button class="btn sm ghost" data-action="subtitle-log-copy">复制</button>
+          </div>
         </div>
-        <div class="field" style="display:flex;gap:8px;align-items:flex-end;margin-bottom:8px">
-          <div style="width:180px"><label>这次最多入队多少集</label>
-            <input type="number" min="0" id="sub-queue-limit" value="0" placeholder="0 = 全部"></div>
-          <div class="help" style="flex:1;line-height:34px">库太大时先跑最近 N 集（0 = 全部缺失的）。按剧集倒序，最新入库的优先。</div>
+        <pre class="sub-log" id="subtitle-log">（暂无字幕日志）</pre>
+      </section>
+
+      <details class="panel sub-config" id="sub-config" ${s.llm_ready ? '' : 'open'}>
+        <summary>
+          <span class="sum-title">翻译与识别配置</span>
+          <span class="site-pill ${s.llm_ready ? 'ok' : 'warn'}">${s.llm_ready ? '大模型已配置' : '大模型未配置'}</span>
+          <span class="site-pill ${s.asr_ready ? 'ok' : 'warn'}">${s.asr_ready ? '语音识别可用' : '语音识别不可用'}</span>
+          <span class="sum-hint">日常不用改，配好一次就行</span>
+        </summary>
+        <div class="sub-cfg-grid">
+          <div class="cfg-card">
+            <h3>① 大模型（翻译）</h3>
+            <div class="field">
+              <label>接口地址</label>
+              <input type="text" data-sub="llm_base" value="${h(s.llm_base || '')}" placeholder="https://api.deepseek.com/v1">
+            </div>
+            <div class="field">
+              <label>模型名</label>
+              <input type="text" data-sub="llm_model" value="${h(s.llm_model || '')}" placeholder="deepseek-flash">
+            </div>
+            <div class="field">
+              <label>API Key</label>
+              <input type="password" data-sub="llm_key" value="${h(s.llm_key || '')}" placeholder="sk-...">
+            </div>
+            <div class="help">DeepSeek 地址用 <code>https://api.deepseek.com/v1</code>，模型名 <code>deepseek-flash</code>。留空则复用设置页那套 OpenAI 兼容配置。</div>
+            <div class="cfg-actions">
+              <button class="btn sm" data-action="sub-test">测试连接</button>
+              <span class="help" id="subtitle-test-result"></span>
+            </div>
+          </div>
+
+          <div class="cfg-card">
+            <h3>② 语音识别（没有内嵌字幕时）</h3>
+            <div class="field">
+              <label>识别引擎</label>
+              <select data-sub="asr_engine">
+                <option value="auto" ${(s.asr_engine || 'auto') === 'auto' ? 'selected' : ''}>自动（装了本地就本地，否则云端）</option>
+                <option value="local" ${s.asr_engine === 'local' ? 'selected' : ''}>本地 Whisper（免费 / 离线 / 时间戳准）</option>
+                <option value="openai" ${s.asr_engine === 'openai' ? 'selected' : ''}>云端 OpenAI 兼容 /audio/transcriptions</option>
+                <option value="deepseek" ${s.asr_engine === 'deepseek' ? 'selected' : ''}>DeepSeek /v1/tools/asr</option>
+              </select>
+              <div class="help">当前生效：<b>${h(asrKind)}</b>；本地引擎 ${s.local_installed ? '<b>已安装</b>' : '未安装（<code>pip install faster-whisper</code>）'}，模型 <b>${h(s.asr_local_model || 'small')}</b> ${s.local_model_present ? '已下载' : '未下载（首次自动下）'}。</div>
+            </div>
+            <div class="field-row">
+              <div class="field"><label>本地模型</label>
+                <select data-sub="asr_local_model">
+                  ${(s.local_models || ['small']).map((m) => `<option value="${m}" ${(s.asr_local_model || 'small') === m ? 'selected' : ''}>${m} · ${h((s.local_model_hint || {})[m] || '')}</option>`).join('')}
+                </select></div>
+              <div class="field"><label>模型下载源</label>
+                <input type="text" data-sub="asr_hf_mirror" value="${h(s.asr_hf_mirror || '')}" placeholder="https://hf-mirror.com"></div>
+            </div>
+            <div class="field-row">
+              <div class="field"><label>同时跑几集</label>
+                <input type="number" min="1" max="4" data-sub="asr_workers" value="${h(s.asr_workers || '2')}"></div>
+              <div class="field"><label>每路 CPU 线程（0=自动）</label>
+                <input type="number" min="0" max="32" data-sub="asr_threads" value="${h(s.asr_threads || '0')}"></div>
+            </div>
+            <div class="help">并发 2 路大约快 1.8 倍；核少调到 1。改完保存并重启程序生效。</div>
+            <details class="cfg-fold">
+              <summary>云端接口（选本地引擎就不用填）</summary>
+              <div class="field-row">
+                <div class="field"><label>接口地址</label>
+                  <input type="text" data-sub="asr_base" value="${h(s.asr_base || '')}" placeholder="留空复用上面的地址"></div>
+                <div class="field"><label>模型</label>
+                  <input type="text" data-sub="asr_model" value="${h(s.asr_model || '')}" placeholder="whisper-1"></div>
+              </div>
+              <div class="field-row">
+                <div class="field"><label>API Key</label>
+                  <input type="password" data-sub="asr_key" value="${h(s.asr_key || '')}" placeholder="留空复用上面的 Key"></div>
+                <div class="field"><label>语言</label>
+                  <input type="text" data-sub="asr_lang" value="${h(s.asr_lang || '')}" placeholder="留空自动（zh / en）"></div>
+              </div>
+            </details>
+            <div class="cfg-actions">
+              <button class="btn sm" data-action="sub-test-asr">测试语音识别</button>
+              <span class="hint">会抽 20 秒真音频跑一遍，本地首次要下模型</span>
+            </div>
+            <div class="site-check" id="sub-asr-result"></div>
+          </div>
+
+          <div class="cfg-card">
+            <h3>③ 批量、审校与术语</h3>
+            <div class="switch-row">
+              <div><div class="label">新下载自动生成中文字幕</div><div class="desc">下载完成后自动进队列</div></div>
+              <button class="switch ${s.auto !== '0' ? 'on' : ''}" data-sub="auto"></button>
+            </div>
+            <div class="field"><label>翻译策略</label>
+              <div class="field-row">
+                <select data-sub="trans_engine">
+                  <option value="google"${s.trans_engine !== 'llm' ? ' selected' : ''}>谷歌翻译优先（大模型兜底）</option>
+                  <option value="llm"${s.trans_engine === 'llm' ? ' selected' : ''}>只用大模型</option>
+                </select>
+                <select data-sub="trans_review">
+                  <option value="suspect"${s.trans_review !== 'off' && s.trans_review !== 'all' ? ' selected' : ''}>可疑行审校</option>
+                  <option value="off"${s.trans_review === 'off' ? ' selected' : ''}>不审校（最快）</option>
+                  <option value="all"${s.trans_review === 'all' ? ' selected' : ''}>全部审校（最准最慢）</option>
+                </select>
+                <input type="number" min="1" max="8" data-sub="trans_workers" value="${h(s.trans_workers || '4')}" title="谷歌接口并发">
+              </div>
+              <div class="help">谷歌逐句免费翻；空结果、没中文、照抄原文的行才送大模型。谷歌状态：${s.google_available === false ? '端点冷却中，暂时全走大模型' : '可用'}。</div>
+            </div>
+            <div class="field"><label>每批句数 / 每批字符 / 并发</label>
+              <div class="field-row">
+                <input type="number" min="4" max="60" data-sub="batch_lines" value="${h(s.batch_lines || '20')}">
+                <input type="number" min="300" max="4000" data-sub="batch_chars" value="${h(s.batch_chars || '1200')}">
+                <input type="number" min="1" max="4" data-sub="workers" value="${h(s.workers || '2')}">
+              </div>
+              <div class="help">句数越少越稳越慢；并发高更容易被限流。</div>
+            </div>
+            <div class="field"><label>术语表（一行一个：原名=译名）</label>
+              <textarea data-sub="glossary" rows="4" placeholder="原名=译名，一行一个">${h(s.glossary || '')}</textarea>
+            </div>
+            <div class="field"><label>单次入队上限（0 = 全部缺失）</label>
+              <input type="number" min="0" id="sub-queue-limit" value="0" placeholder="0">
+              <div class="help">库太大时先跑最近 N 集，按入库倒序。</div>
+            </div>
+          </div>
         </div>
-        <div id="subtitle-board"><div class="hint">读取中…</div></div>
-        <details style="margin-top:10px"><summary class="hint" style="cursor:pointer">字幕运行日志（最近 80 行）</summary>
-          <pre id="subtitle-log" style="max-height:260px;overflow:auto;font-size:11px;line-height:1.6;color:var(--dim);white-space:pre-wrap"></pre>
-        </details>
-      </div>`;
+      </details>`;
     setTimeout(() => { loadSubtitleBoard(); }, 20);
   }
 
@@ -2143,151 +2197,276 @@
     try { state.settings = (await api(gurl('/settings'))).settings || {}; } catch (_) {}
     const s = state.settings || {};
     const health = state.health || {};
-    const sitePanel = state.group === 'film' ? `
-      <div class="site-panel">
-        <h2><span class="site-glyph">▷</span>欧美影视站点
+    const isFilm = state.group === 'film';
+    const siteCard = isFilm ? `
+      <section class="panel set-card" id="set-site">
+        <div class="set-card-head">
+          <div class="set-idx">站</div>
+          <div><h2>影视站点</h2><p>博主页列表 + 详情页解析 + 直链下载，仅电影分区生效。</p></div>
           <span class="site-pill ${s.ph_base ? 'ok' : 'warn'}">${s.ph_base ? '已配置' : '未配置'}</span>
-        </h2>
-        <p class="hint">Pornhub 风格博主页站点：#getAvatar 头像、ul/li 视频卡、viewkey 详情页、mediaDefinitions 下载直链。保存后记得点「测试连接」。</p>
-        <div class="site-row">
-          <div class="fieldbox" style="flex:1;min-width:280px">
-            <label>站点根地址</label>
-            <input type="text" data-setting="ph_base" value="${h(s.ph_base || '')}" placeholder="https://www.pornhub.com">
-          </div>
-          <button class="btn" data-action="site-check" data-source="ph">测试连接</button>
-          <button class="btn ghost" data-action="open-creators">管理演员订阅</button>
         </div>
-        <div class="site-row" style="margin-top:10px">
-          <div class="fieldbox">
-            <label>每位博主页数上限（0 = 全部）</label>
-            <input type="number" min="0" data-setting="ph_max_pages" value="${h(s.ph_max_pages || '0')}">
+        <div class="set-card-body">
+          <div class="set-grid">
+            <div class="field span2"><label>站点根地址</label>
+              <div class="field-row">
+                <input type="text" data-setting="ph_base" value="${h(s.ph_base || '')}" placeholder="https://站点根地址">
+                <button class="btn" data-action="site-check" data-source="ph">测试连接</button>
+                <button class="btn ghost" data-action="open-creators">管理演员订阅</button>
+              </div>
+              <div class="help">保存后点「测试连接」确认能打开博主页与详情页。</div>
+            </div>
+            <div class="field"><label>每位博主页数上限（0 = 全部）</label>
+              <input type="number" min="0" data-setting="ph_max_pages" value="${h(s.ph_max_pages || '0')}">
+            </div>
+            <div class="field"><label>自动下载最短时长（分钟）</label>
+              <input type="number" min="0" step="0.5" data-setting="ph_min_duration" value="${h(s.ph_min_duration || '1')}">
+              <div class="help">低于该时长不自动下载，手动下载不受限制。</div>
+            </div>
           </div>
-          <div class="fieldbox">
-            <label>自动下载最短时长（分钟）</label>
-            <input type="number" min="0" step="0.5" data-setting="ph_min_duration" value="${h(s.ph_min_duration || '1')}">
-          </div>
-          <div class="fieldbox" style="flex:1;min-width:200px">
-            <label>说明</label>
-            <div class="help" style="line-height:34px">低于该时长的影片不自动下载（默认 1 分钟，0 = 不过滤）；手动点「下载」不受限制。</div>
-          </div>
+          <div class="site-check" id="ph-check-result"></div>
         </div>
-        <div class="site-check" id="ph-check-result"></div>
-      </div>` : '';
+      </section>` : '';
+
     $('#view').innerHTML = `
-      <div class="page-head"><h1>设置</h1><p>${h(groupMeta(state.group).label)} · 下载、刮削与网络（仅作用于当前分区）</p></div>
-      ${sitePanel}
-      <div class="settings-grid">
-        <div class="panel">
-          <h2>下载与刮削</h2>
-          <p class="hint">修改后对新任务生效；下载并发数重启程序后生效。这些设置按分区独立保存。</p>
-          <div class="field"><label>下载根目录</label>
-            <div style="display:flex;gap:7px">
-              <input type="text" data-setting="download_root" id="setting-root" value="${h(s.download_root || '')}" style="flex:1">
-              <button class="btn sm" data-action="browse-path">浏览</button>
-              <button class="btn sm" data-action="check-path">检测</button>
-            </div>
-            <div class="help" id="path-check">按分区独立设置下载目录：不同分区可以指向不同磁盘，分别加入 Jellyfin 媒体库。</div>
-            <div class="help">未单独设置时沿用全局默认；也可用环境变量 <code>HUANGGUO_DOWNLOAD_ROOT</code> 指定默认目录（Docker 挂载时用）。</div>
-          </div>
-          <div class="field"><label>目录模板</label><input type="text" data-setting="folder_template" value="${h(s.folder_template || '{module}/{title} ({year})')}">
-            <div class="help">可用变量：{module} {title} {year} {site_id} {actor}。电影模块自动按演员分目录（模板未写 {actor} 时插入）。修改后只影响新下载。</div>
-          </div>
-          <div class="field"><label>默认画质</label>
-            <select data-setting="quality">
-              <option value="hevc" ${s.quality === 'hevc' ? 'selected' : ''}>HEVC 原画（约 17 MB/分钟，推荐）</option>
-              <option value="h264" ${s.quality === 'h264' ? 'selected' : ''}>H264 原画（约 30–60 MB/分钟）</option>
-              <option value="720p" ${s.quality === '720p' ? 'selected' : ''}>720P 压缩（转码慢）</option>
-            </select></div>
-          <div class="field"><label>下载并发</label><input type="number" min="1" max="6" data-setting="concurrency" value="${h(s.concurrency || '2')}">
-            <div class="help">同时下载的分集数，建议 2–3。</div></div>
-          <div class="field"><label>详情扫描并发</label><input type="number" min="1" max="12" data-setting="scan_workers" value="${h(s.scan_workers || '6')}"></div>
-          <div class="field"><label>定时任务增量页数</label><input type="number" min="1" max="10" data-setting="incremental_pages" value="${h(s.incremental_pages || '1')}">
-            <div class="help">已经全量扫过的模块，定时任务每次只扫最新这么多页；没全量过的仍会全量扫一次。</div></div>
-          <div class="field"><label>请求间隔（秒）</label><input type="number" min="0" max="5" step="0.05" data-setting="request_delay" value="${h(s.request_delay || '0.15')}"></div>
-          <div class="field"><label>HTTP 代理（可选）</label><input type="text" data-setting="proxy" value="${h(s.proxy || '')}" placeholder="http://127.0.0.1:7890"></div>
-          <div class="field"><label>站点 Cookie（可选）</label><textarea data-setting="cookie" placeholder="登录后复制 Cookie，公开内容一般无需填写">${h(s.cookie || '')}</textarea></div>
-          <button class="btn pri" data-action="settings-save">保存设置</button>
-          <button class="btn ghost" data-action="open-root">打开下载目录</button>
+      <div class="page-head set-head">
+        <div class="ph-main">
+          <h1>设置</h1>
+          <p>${h(groupMeta(state.group).label)} · 下载、刮削与网络。按分区独立保存，改完记得保存。</p>
         </div>
-        <div>
-          <div class="panel" style="margin-bottom:14px">
-            <h2>刮削选项</h2>
-            <p class="hint">Emby / Jellyfin / Kodi 兼容。</p>
-            <div class="switch-row"><div><div class="label">写入 NFO</div><div class="desc">tvshow.nfo 与分集 nfo</div></div><button class="switch ${s.write_nfo === '1' ? 'on' : ''}" data-switch="write_nfo"></button></div>
-            <div class="switch-row"><div><div class="label">生成 fanart</div><div class="desc">模糊背景图 16:9</div></div><button class="switch ${s.write_fanart === '1' ? 'on' : ''}" data-switch="write_fanart"></button></div>
-            <div class="switch-row"><div><div class="label">完成后打「已下载」</div><div class="desc">全集完成时自动</div></div><button class="switch ${s.auto_tag_done === '1' ? 'on' : ''}" data-switch="auto_tag_done"></button></div>
-            <div class="switch-row"><div><div class="label">翻译英文标题</div><div class="desc">免费 Google 翻译，只影响展示与 NFO</div></div><button class="switch ${s.translate_titles === '1' ? 'on' : ''}" data-switch="translate_titles"></button></div>
-            <div class="field" style="margin-top:10px"><label>翻译目标语言</label>
-              <select data-setting="translate_target">
-                <option value="zh-CN" ${s.translate_target !== 'zh-TW' ? 'selected' : ''}>简体中文（zh-CN）</option>
-                <option value="zh-TW" ${s.translate_target === 'zh-TW' ? 'selected' : ''}>繁體中文（zh-TW）</option>
-              </select>
-              <div class="help">译名写入 NFO 的 &lt;title&gt;，&lt;originaltitle&gt; 保留站点原文。</div>
-            </div>
-            <div class="field" style="margin-top:10px"><label>备用翻译源（Google 被墙/被封时用）</label>
-              <input type="text" data-setting="translate_libre_url" value="${h(s.translate_libre_url || '')}" placeholder="LibreTranslate 地址，如 http://192.168.1.2:5000">
-              <input type="text" data-setting="translate_libre_key" value="${h(s.translate_libre_key || '')}" placeholder="LibreTranslate API Key（可选）">
-              <input type="text" data-setting="translate_llm_base" value="${h(s.translate_llm_base || '')}" placeholder="OpenAI 兼容地址，如 https://api.deepseek.com/v1">
-              <input type="text" data-setting="translate_llm_model" value="${h(s.translate_llm_model || '')}" placeholder="模型名，如 deepseek-chat">
-              <input type="password" data-setting="translate_llm_key" value="${h(s.translate_llm_key || '')}" placeholder="OpenAI 兼容接口 Key">
-              <div class="help">顺序：Google → LibreTranslate → OpenAI 兼容接口 → MyMemory。填任意一个即可绕开 Google 封锁；LibreTranslate 可在 NAS 上 docker 跑一个，不依赖外网。</div>
-              <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
-                <button class="btn sm" data-action="translate-test">测试翻译源</button>
-                <span class="help" id="translate-test-result" style="margin:0"></span>
+        <div class="right">
+          <span class="set-dirty hidden" id="set-dirty"><i></i>未保存</span>
+          <button class="btn ghost hidden" id="set-reset" data-action="settings-reset">撤销</button>
+          <button class="btn pri" data-action="settings-save">保存设置</button>
+        </div>
+      </div>
+
+      <nav class="set-anchors">
+        <a href="#set-storage">存储与命名</a>
+        ${isFilm ? '<a href="#set-site">影视站点</a>' : ''}
+        <a href="#set-download">下载与网络</a>
+        <a href="#set-scrape">刮削与元数据</a>
+        <a href="#set-maint">媒体维护</a>
+        <a href="#set-runtime">运行状态</a>
+      </nav>
+
+      <div class="set-wrap">
+        <section class="panel set-card" id="set-storage">
+          <div class="set-card-head">
+            <div class="set-idx">1</div>
+            <div><h2>存储与命名</h2><p>下载落在哪里、文件夹长什么样。按分区独立，可指向不同磁盘。</p></div>
+          </div>
+          <div class="set-card-body">
+            <div class="set-grid">
+              <div class="field span2"><label>下载根目录</label>
+                <div class="field-row">
+                  <input type="text" data-setting="download_root" id="setting-root" value="${h(s.download_root || '')}" placeholder="留空沿用全局默认">
+                  <button class="btn sm" data-action="browse-path">浏览</button>
+                  <button class="btn sm" data-action="check-path">检测</button>
+                </div>
+                <div class="help" id="path-check">未单独设置时沿用全局默认；Docker 里用 <code>HUANGGUO_DOWNLOAD_ROOT</code> 指定挂载目录。</div>
+              </div>
+              <div class="field span2"><label>目录模板</label>
+                <input type="text" data-setting="folder_template" value="${h(s.folder_template || '{module}/{title} ({year})')}">
+                <div class="help">可用变量：{module} {title} {year} {site_id} {actor}。电影模块会自动按演员分目录。只影响新下载。</div>
+              </div>
+              <div class="field"><label>默认画质</label>
+                <select data-setting="quality">
+                  <option value="hevc" ${s.quality === 'hevc' ? 'selected' : ''}>HEVC 原画（约 17 MB/分钟，推荐）</option>
+                  <option value="h264" ${s.quality === 'h264' ? 'selected' : ''}>H264 原画（约 30–60 MB/分钟）</option>
+                  <option value="720p" ${s.quality === '720p' ? 'selected' : ''}>720P 压缩（转码慢）</option>
+                </select>
               </div>
             </div>
-            <div class="switch-row"><div><div class="label">译名同步本地文件</div><div class="desc">改名目录/视频，重建 NFO 与海报（下载根内生效）</div></div><button class="switch ${s.translate_sync_local !== '0' ? 'on' : ''}" data-switch="translate_sync_local"></button></div>
-            <button class="btn sm" data-action="translate-all">翻译全部标题</button>
           </div>
-          <div class="panel">
-            <h2>字幕翻译</h2>
-            <p class="hint">抽内嵌字幕 / 语音识别 → 大模型译中文 → 只保留 <code>.zh.srt</code>。配置、队列、进度和日志都已独立成页面。</p>
-            <button class="btn" data-action="open-subtitles">打开字幕翻译 →</button>
+        </section>
+
+        ${siteCard}
+
+        <section class="panel set-card" id="set-download">
+          <div class="set-card-head">
+            <div class="set-idx">2</div>
+            <div><h2>下载与网络</h2><p>并发越界会拖慢站点或触发风控，按机器和站点情况调。</p></div>
           </div>
-          <div class="panel">
-            <h2>运行状态</h2>
-            <div class="health-list">
-              <div class="health-item"><span>ffmpeg</span><b style="color:${health.ffmpeg ? 'var(--ok)' : 'var(--accent)'}">${health.ffmpeg ? '已就绪' : '未找到'}</b></div>
-              <div class="health-item"><span>下载线程</span><b>${health.workers || 0} 路</b></div>
-              <div class="health-item"><span>磁盘剩余</span><b>${fmtBytes(health.disk_free || 0)}</b></div>
-              <div class="health-item"><span>媒体库占用</span><b>${fmtBytes((state.stats && state.stats.storage_bytes) || 0)}</b></div>
-              <div class="health-item"><span>服务版本</span><b>${h(health.version || '1.11.1')}</b></div>
+          <div class="set-card-body">
+            <div class="set-grid grid3">
+              <div class="field"><label>下载并发</label>
+                <input type="number" min="1" max="6" data-setting="concurrency" value="${h(s.concurrency || '2')}">
+                <div class="help">同时下载的分集数，建议 2–3，重启生效。</div>
+              </div>
+              <div class="field"><label>详情扫描并发</label>
+                <input type="number" min="1" max="12" data-setting="scan_workers" value="${h(s.scan_workers || '6')}">
+                <div class="help">采集详情页的线程数。</div>
+              </div>
+              <div class="field"><label>定时任务增量页数</label>
+                <input type="number" min="1" max="10" data-setting="incremental_pages" value="${h(s.incremental_pages || '1')}">
+                <div class="help">已全量扫过的模块每次只扫最新 N 页。</div>
+              </div>
+              <div class="field"><label>请求间隔（秒）</label>
+                <input type="number" min="0" max="5" step="0.05" data-setting="request_delay" value="${h(s.request_delay || '0.15')}">
+                <div class="help">被站点限流时调大到 0.3–0.5。</div>
+              </div>
+              <div class="field"><label>HTTP 代理（可选）</label>
+                <input type="text" data-setting="proxy" value="${h(s.proxy || '')}" placeholder="http://127.0.0.1:7890">
+                <div class="help">留空直连；支持 http / socks5。</div>
+              </div>
             </div>
-            <div style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
+            <details class="cfg-fold">
+              <summary>站点 Cookie（可选，公开内容不用填）</summary>
+              <div class="field"><label>Cookie</label>
+                <textarea data-setting="cookie" rows="4" placeholder="登录后复制整段 Cookie">${h(s.cookie || '')}</textarea>
+                <div class="help">用于需要登录才能看的站点；改动后点保存并测试连接。</div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="panel set-card" id="set-scrape">
+          <div class="set-card-head">
+            <div class="set-idx">3</div>
+            <div><h2>刮削与元数据</h2><p>生成 Emby / Jellyfin / Kodi 能识别的 NFO、图片和中文标题。</p></div>
+          </div>
+          <div class="set-card-body">
+            <div class="set-grid">
+              <div class="set-switches">
+                <div class="switch-row"><div><div class="label">写入 NFO</div><div class="desc">tvshow.nfo 与分集 nfo</div></div><button class="switch ${s.write_nfo === '1' ? 'on' : ''}" data-switch="write_nfo"></button></div>
+                <div class="switch-row"><div><div class="label">生成 fanart</div><div class="desc">模糊背景图（16:9）</div></div><button class="switch ${s.write_fanart === '1' ? 'on' : ''}" data-switch="write_fanart"></button></div>
+                <div class="switch-row"><div><div class="label">完成后打「已下载」标签</div><div class="desc">全集完成时自动</div></div><button class="switch ${s.auto_tag_done === '1' ? 'on' : ''}" data-switch="auto_tag_done"></button></div>
+                <div class="switch-row"><div><div class="label">翻译英文标题</div><div class="desc">只影响展示与 NFO</div></div><button class="switch ${s.translate_titles === '1' ? 'on' : ''}" data-switch="translate_titles"></button></div>
+                <div class="switch-row"><div><div class="label">译名同步本地文件</div><div class="desc">改名目录/视频，重建 NFO 与海报</div></div><button class="switch ${s.translate_sync_local !== '0' ? 'on' : ''}" data-switch="translate_sync_local"></button></div>
+              </div>
+              <div>
+                <div class="field"><label>翻译目标语言</label>
+                  <select data-setting="translate_target">
+                    <option value="zh-CN" ${s.translate_target !== 'zh-TW' ? 'selected' : ''}>简体中文（zh-CN）</option>
+                    <option value="zh-TW" ${s.translate_target === 'zh-TW' ? 'selected' : ''}>繁體中文（zh-TW）</option>
+                  </select>
+                  <div class="help">译名写入 NFO 的 &lt;title&gt;，&lt;originaltitle&gt; 保留原文。</div>
+                </div>
+                <div class="cfg-actions">
+                  <button class="btn sm" data-action="translate-all">翻译全部标题</button>
+                  <span class="hint" id="translate-all-hint"></span>
+                </div>
+                <details class="cfg-fold">
+                  <summary>备用翻译源（Google 不可用时）</summary>
+                  <div class="field"><label>LibreTranslate 地址 / Key</label>
+                    <div class="field-row">
+                      <input type="text" data-setting="translate_libre_url" value="${h(s.translate_libre_url || '')}" placeholder="http://192.168.1.2:5000">
+                      <input type="text" data-setting="translate_libre_key" value="${h(s.translate_libre_key || '')}" placeholder="API Key（可选）">
+                    </div>
+                  </div>
+                  <div class="field"><label>OpenAI 兼容接口</label>
+                    <div class="field-row">
+                      <input type="text" data-setting="translate_llm_base" value="${h(s.translate_llm_base || '')}" placeholder="https://api.deepseek.com/v1">
+                      <input type="text" data-setting="translate_llm_model" value="${h(s.translate_llm_model || '')}" placeholder="deepseek-chat">
+                      <input type="password" data-setting="translate_llm_key" value="${h(s.translate_llm_key || '')}" placeholder="Key">
+                    </div>
+                    <div class="help">顺序：Google → LibreTranslate → OpenAI 兼容 → MyMemory。填任意一个即可绕开封锁。</div>
+                  </div>
+                  <div class="cfg-actions">
+                    <button class="btn sm" data-action="translate-test">测试翻译源</button>
+                    <span class="help" id="translate-test-result"></span>
+                  </div>
+                </details>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel set-card" id="set-maint">
+          <div class="set-card-head">
+            <div class="set-idx">4</div>
+            <div><h2>媒体维护</h2><p>改过命名规则或译名后，用这些工具把已下载的文件同步一遍。耗时操作，按需执行。</p></div>
+          </div>
+          <div class="set-card-body">
+            <div class="tool-grid">
+              <div class="tool">
+                <div><b>同步本地译名</b><span>只处理还没同步的集，改名 + 重建 NFO/海报</span></div>
+                <button class="btn sm" data-action="local-sync">开始</button>
+              </div>
+              <div class="tool">
+                <div><b>补全缺失图片</b><span>扫描已下载内容，重新采集海报与封面</span></div>
+                <button class="btn sm" data-action="image-repair">开始</button>
+              </div>
+              <div class="tool">
+                <div><b>重建 NFO / 海报</b><span>全部重写并同步改名，最彻底也最慢</span></div>
+                <button class="btn sm" data-action="nfo-rebuild">开始</button>
+              </div>
+              <div class="tool">
+                <div><b>刷新 fanart / thumb</b><span>用 poster 重新生成背景图与缩略图</span></div>
+                <button class="btn sm" data-action="art-refresh">开始</button>
+              </div>
+              <div class="tool">
+                <div><b>补全已下载集封面</b><span>逐集抽取并写入封面图</span></div>
+                <button class="btn sm" data-action="all-covers">开始</button>
+              </div>
+            </div>
+            <div class="tool-status">
+              <div class="hint" id="local-sync-status"></div>
+              <div class="hint" id="image-repair-status"></div>
+              <div class="hint" id="nfo-rebuild-status"></div>
+              <div class="hint" id="art-refresh-status"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel set-card" id="set-runtime">
+          <div class="set-card-head">
+            <div class="set-idx">5</div>
+            <div><h2>运行状态</h2><p>依赖是否就绪、磁盘够不够，以及站点连通性。</p></div>
+            <span class="health-badge ${health.ffmpeg ? 'ok' : 'warn'}">${health.ffmpeg ? '依赖正常' : '缺少 ffmpeg'}</span>
+          </div>
+          <div class="set-card-body">
+            <div class="health-grid">
+              <div class="health-cell"><span>ffmpeg</span><b class="${health.ffmpeg ? 'ok' : 'warn'}">${health.ffmpeg ? '已就绪' : '未找到'}</b></div>
+              <div class="health-cell"><span>下载线程</span><b>${health.workers || 0} 路</b></div>
+              <div class="health-cell"><span>磁盘剩余</span><b>${fmtBytes(health.disk_free || 0)}</b></div>
+              <div class="health-cell"><span>媒体库占用</span><b>${fmtBytes((state.stats && state.stats.storage_bytes) || 0)}</b></div>
+              <div class="health-cell"><span>服务版本</span><b>${h(health.version || '')}</b></div>
+              <div class="health-cell"><span>字幕翻译</span><b><a class="link" href="#/subtitles">打开字幕翻译 →</a></b></div>
+            </div>
+            <div class="runtime-actions">
               <button class="btn sm" data-action="view-logs">查看运行日志</button>
-              ${state.group === 'film'
-                ? '<span class="hint" style="align-self:center">欧美站连接测试在上方「欧美影视站点」面板</span>'
+              ${isFilm
+                ? '<span class="hint">站点连接测试在「影视站点」卡片</span>'
                 : `<button class="btn sm" data-action="site-check" data-source="huangguo">测试黄果</button>
                    <button class="btn sm" data-action="site-check" data-source="yeguo">测试野果</button>`}
             </div>
             <div class="hint" id="site-check-result"></div>
           </div>
-          <div class="panel" style="margin-top:14px">
-            <h2>媒体维护</h2>
-            <p class="hint">按当前命名规则重建已下载内容的目录/视频文件名、NFO 与海报（改译名后用它把本地文件同步成中文名）。</p>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button class="btn sm" data-action="local-sync">同步本地译名（只处理未同步的）</button>
-              <button class="btn sm" data-action="image-repair">扫描补全缺失图片（重新采集）</button>
-              <button class="btn sm" data-action="nfo-rebuild">重建 NFO/海报 + 同步改名（全部）</button>
-              <button class="btn sm" data-action="art-refresh">刷新 fanart/thumb（同 poster）</button>
-              <button class="btn sm" data-action="all-covers">补全全部已下载集封面</button>
-            </div>
-            <div class="hint" id="local-sync-status"></div>
-            <div class="hint" id="image-repair-status"></div>
-            <div class="hint" id="nfo-rebuild-status"></div>
-            <div class="hint" id="art-refresh-status"></div>
-          </div>
-          <div class="panel" style="margin-top:14px;color:var(--dim);font-size:11px;line-height:1.8">
-            本地采集器，仅用于个人媒体库整理。请遵守站点条款与当地法律法规，不要公开传播下载内容。
-          </div>
+        </section>
+
+        <div class="set-savebar" id="set-savebar" hidden>
+          <span class="dot"></span>
+          <div class="txt">设置已修改但还没保存</div>
+          <button class="btn ghost" data-action="settings-reset">撤销</button>
+          <button class="btn pri" data-action="settings-save">保存设置</button>
         </div>
+
+        <p class="foot-note">本地采集器，仅用于个人媒体库整理。请遵守站点条款与当地法律法规，不要公开传播下载内容。</p>
       </div>`;
   }
 
-  // 字幕队列面板：概要 + 任务列表 + 日志，字幕页停留期间每 2 秒刷新
+  // 设置页改动提示：输入/下拉/开关任一改动都亮起「未保存」，保存或撤销后熄灭
+  function markSettingsDirty(on) {
+    const flag = $('#set-dirty');
+    const bar = $('#set-savebar');
+    const reset = $('#set-reset');
+    if (flag) flag.classList.toggle('hidden', !on);
+    if (bar) bar.hidden = !on;
+    if (reset) reset.classList.toggle('hidden', !on);
+  }
+  document.addEventListener('input', (event) => {
+    if (event.target.matches('[data-setting]') && $('#set-savebar')) markSettingsDirty(true);
+  });
+  document.addEventListener('change', (event) => {
+    if (event.target.matches('[data-setting]') && $('#set-savebar')) markSettingsDirty(true);
+  });
+
+  // 字幕队列：状态卡 + 筛选/搜索/分页 + 日志，停留期间每 2 秒刷新
   let subtitleTimer = null;
+  const subUI = { state: 'all', q: '', page: 1, size: 30, total: 0, logSig: '', rowsSig: '', wired: false };
   const SUB_STATE_LABEL = {
-    queued: '排队', running: '进行中', done: '完成', failed: '失败',
+    queued: '排队', running: '翻译中', done: '完成', failed: '失败',
     canceled: '已取消', skipped: '跳过',
   };
 
@@ -2302,70 +2481,250 @@
     return payload;
   }
 
-  function subtitleJobRow(job) {
-    const label = SUB_STATE_LABEL[job.state] || job.state;
-    const color = job.state === 'done' ? 'var(--ok)'
-      : job.state === 'failed' ? 'var(--accent)'
-      : job.state === 'running' ? 'var(--pri)' : 'var(--dim)';
-    const total = Number(job.total_cues || 0);
-    const done = Number(job.done_cues || 0);
-    const pct = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
-    const title = job.drama_title || `#${job.drama_id}`;
-    const cancel = ['queued', 'running'].includes(job.state)
-      ? `<button class="btn sm ghost" data-action="subtitle-cancel" data-id="${job.id}">取消</button>` : '';
-    return `<div style="padding:8px 0;border-bottom:1px solid var(--line)">
-      <div style="display:flex;gap:8px;align-items:center">
-        <b style="color:var(--fg);font-weight:500;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${h(title)} <span style="color:var(--dim)">第 ${job.ep} 集</span></b>
-        <span style="color:${color};font-size:11px">${h(label)}</span>${cancel}
-      </div>
-      <div style="height:4px;background:var(--line);border-radius:2px;margin:6px 0 4px;overflow:hidden">
-        <div style="height:100%;width:${pct}%;background:${color};transition:width .3s"></div>
-      </div>
-      <div class="hint" style="margin:0">${h(job.message || '')}${job.error ? ` · ${h(String(job.error).slice(0, 120))}` : ''}</div>
+  function subAgo(value) {
+    if (!value) return '';
+    const text = String(value).replace('T', ' ');
+    const ms = Date.parse(text.replace(' ', 'T'));
+    if (!ms || Number.isNaN(ms)) return shortTime(value);
+    const diff = Math.max(0, (Date.now() - ms) / 1000);
+    if (diff < 60) return '刚刚';
+    if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+    return shortTime(value).slice(0, 10);
+  }
+
+  function subEta(seconds) {
+    const eta = Number(seconds) || 0;
+    if (!eta) return '';
+    return eta >= 3600 ? `约 ${(eta / 3600).toFixed(1)} 小时` : `约 ${Math.max(1, Math.ceil(eta / 60))} 分钟`;
+  }
+
+  function subStatTile(key, label, value, note, tone) {
+    return `<div class="stat-tile ${tone || ''}" data-stat="${key}">
+      <div class="k">${label}</div>
+      <div class="v">${value}</div>
+      <div class="s">${note || '&nbsp;'}</div>
     </div>`;
   }
 
-  async function loadSubtitleBoard() {
-    const board = $('#subtitle-board');
-    if (!board) { if (subtitleTimer) { clearInterval(subtitleTimer); subtitleTimer = null; } return; }
+  function subStatsHTML(st, res) {
+    const c = st.counts || {};
+    const eta = subEta(st.eta_seconds);
+    const paused = st.paused
+      ? `<div class="sub-paused"><b>队列已暂停</b><span>${h(st.paused_reason || '手动暂停')}，点右上「继续队列」恢复</span></div>` : '';
+    return paused + [
+      subStatTile('running', '进行中', c.running || 0,
+        st.workers ? `${st.workers} 路并行` : '空闲', 'blue'),
+      subStatTile('queued', '排队', c.queued || 0, eta ? `预计 ${eta}` : '等待调度', ''),
+      subStatTile('failed', '失败', c.failed || 0, c.failed ? '可一键重试' : '没有失败', c.failed ? 'bad' : ''),
+      subStatTile('done', '完成', c.done || 0,
+        st.avg_seconds ? `单集均 ${Math.round(st.avg_seconds)}s` : '', 'good'),
+      subStatTile('pending', '未生成', res.pending || 0, '已下载但没字幕', ''),
+    ].join('');
+  }
+
+  function subFiltersHTML(counts) {
+    const items = [
+      ['all', '全部', counts.total || 0],
+      ['running', '进行中', counts.running || 0],
+      ['queued', '排队', counts.queued || 0],
+      ['failed', '失败', counts.failed || 0],
+      ['done', '完成', counts.done || 0],
+      ['canceled', '已取消', counts.canceled || 0],
+      ['skipped', '跳过', counts.skipped || 0],
+    ];
+    return items.map(([key, label, n]) => `
+      <button class="sub-filter ${subUI.state === key ? 'on' : ''}" data-sub-filter="${key}">
+        ${label}<i>${n}</i>
+      </button>`).join('');
+  }
+
+  function subtitleJobRow(job) {
+    const label = SUB_STATE_LABEL[job.state] || job.state;
+    const total = Number(job.total_cues || 0);
+    const done = Number(job.done_cues || 0);
+    const p = total ? Math.min(100, Math.round((done / total) * 100)) : (job.state === 'done' ? 100 : 0);
+    const title = job.drama_title || `#${job.drama_id}`;
+    const msg = String(job.error || job.message || job.stage || '');
+    const actions = [];
+    if (['queued', 'running'].includes(job.state)) {
+      actions.push(`<button class="btn sm ghost" data-action="subtitle-cancel" data-id="${job.id}">取消</button>`);
+    }
+    if (['failed', 'canceled', 'skipped'].includes(job.state)) {
+      actions.push(`<button class="btn sm" data-action="subtitle-retry-one" data-id="${job.id}">重试</button>`);
+    }
+    const progress = (job.state === 'running' || total)
+      ? `<div class="sub-bar"><i style="width:${p}%"></i></div>
+         <span class="c-pct">${done}/${total || '?'}${total ? ` · ${p}%` : ''}</span>`
+      : `<span class="c-pct">${job.state === 'queued' ? '等待调度' : ''}</span>`;
+    return `<div class="sub-row ${job.state}">
+      <div class="c-state">
+        <span class="st ${job.state}">${h(label)}</span>
+        ${Number(job.attempts) > 1 ? `<span class="try">第 ${job.attempts} 次</span>` : ''}
+      </div>
+      <div class="c-main">
+        <div class="c-title"><span class="t">${h(title)}</span><span class="c-ep">第 ${job.ep} 集</span></div>
+        <div class="c-sub">
+          <div class="c-msg" title="${h(msg)}">${h(msg) || '—'}</div>
+          ${progress}
+        </div>
+      </div>
+      <div class="c-act">
+        <span class="c-time" title="${h(job.updated_at || '')}">${h(subAgo(job.updated_at))}</span>
+        ${actions.join('')}
+      </div>
+    </div>`;
+  }
+
+  function subPagerHTML() {
+    const total = Number(subUI.total || 0);
+    const size = Number(subUI.size || 30);
+    const pages = Math.max(1, Math.ceil(total / size));
+    const page = Math.min(Math.max(1, subUI.page), pages);
+    const start = total ? (page - 1) * size + 1 : 0;
+    const end = Math.min(total, page * size);
+    return `<span class="pager-text">${total ? `${start}–${end} / 共 ${total} 条` : '0 条'}</span>
+      <button class="btn sm ghost" data-action="subtitle-page" data-page="${page - 1}" ${page <= 1 ? 'disabled' : ''}>上一页</button>
+      <span class="pager-page">${page} / ${pages}</span>
+      <button class="btn sm ghost" data-action="subtitle-page" data-page="${page + 1}" ${page >= pages ? 'disabled' : ''}>下一页</button>`;
+  }
+
+  function subLogLine(line) {
+    const text = String(line || '');
+    let cls = '';
+    if (/\b(ERROR|CRITICAL|Traceback)\b/i.test(text) || /失败|错误/.test(text)) cls = 'err';
+    else if (/\b(WARNING|WARN)\b/i.test(text) || /跳过|重试|限流/.test(text)) cls = 'warn';
+    return `<span class="log-line ${cls}">${h(text) || ' '}</span>`;
+  }
+
+  async function loadSubtitleLog(force = false) {
+    const pre = $('#subtitle-log');
+    if (!pre) return;
     try {
-      const res = await api(gurl('/subtitles'));
+      const res = await api('/subtitles/logs?lines=200');
+      const lines = res.lines || [];
+      const sig = `${lines.length}|${lines[0] || ''}|${lines[lines.length - 1] || ''}`;
+      if (!force && sig === subUI.logSig) return;
+      subUI.logSig = sig;
+      pre.innerHTML = lines.length ? lines.map(subLogLine).join('') : '<span class="log-line dim">（暂无字幕日志）</span>';
+      const follow = $('#sub-log-follow');
+      if (follow && follow.checked) pre.scrollTop = pre.scrollHeight;
+    } catch (_) {}
+  }
+
+  function wireSubtitleUI() {
+    const search = $('#sub-search');
+    if (search && !search.dataset.wired) {
+      search.dataset.wired = '1';
+      search.addEventListener('input', debounce(() => {
+        subUI.q = search.value.trim();
+        subUI.page = 1;
+        loadSubtitleBoard();
+      }, 300));
+    }
+    const size = $('#sub-page-size');
+    if (size && !size.dataset.wired) {
+      size.dataset.wired = '1';
+      size.value = String(subUI.size);
+      size.addEventListener('change', () => {
+        subUI.size = Number(size.value) || 30;
+        subUI.page = 1;
+        loadSubtitleBoard();
+      });
+    }
+    const live = $('#sub-live');
+    if (live && !live.dataset.wired) {
+      live.dataset.wired = '1';
+      live.addEventListener('change', () => { if (live.checked) loadSubtitleBoard(); });
+    }
+  }
+
+  function ensureSubtitleTimer() {
+    if (subtitleTimer) return;
+    subtitleTimer = setInterval(() => {
+      if (!$('#subtitle-board')) {
+        clearInterval(subtitleTimer);
+        subtitleTimer = null;
+        return;
+      }
+      const live = $('#sub-live');
+      if (live && !live.checked) return;
+      loadSubtitleBoard(true);
+      loadSubtitleLog(false);
+    }, 2000);
+  }
+
+  async function loadSubtitleBoard(silent = false) {
+    const board = $('#subtitle-board');
+    if (!board) {
+      if (subtitleTimer) { clearInterval(subtitleTimer); subtitleTimer = null; }
+      return;
+    }
+    wireSubtitleUI();
+    const params = new URLSearchParams({
+      state: subUI.state === 'all' ? '' : subUI.state,
+      q: subUI.q,
+      limit: String(subUI.size),
+      offset: String((subUI.page - 1) * subUI.size),
+    });
+    try {
+      const res = await api(gurl('/subtitles?' + params.toString()));
       const st = res.subtitles || {};
       const counts = st.counts || {};
-      const summary = $('#subtitle-summary');
-      const eta = Number(st.eta_seconds || 0);
-      const etaText = eta > 0
-        ? (eta >= 3600 ? `约 ${(eta / 3600).toFixed(1)} 小时` : `约 ${Math.ceil(eta / 60)} 分钟`)
-        : '';
-      if (summary) {
-        summary.innerHTML = `
-          <span>待处理 <b>${counts.queued || 0}</b></span>
-          <span class="${counts.running ? 'ok' : ''}">进行中 <b>${counts.running || 0}</b>${st.workers ? `/${st.workers} 路` : ''}</span>
-          <span>完成 <b>${counts.done || 0}</b></span>
-          <span class="${counts.failed ? 'warn' : ''}">失败 <b>${counts.failed || 0}</b></span>
-          <span>未生成 <b>${res.pending || 0}</b></span>
-          ${etaText ? `<span>预计剩余 <b>${etaText}</b>${st.avg_seconds ? `（单集均 ${Math.round(st.avg_seconds)}s）` : ''}</span>` : ''}
-          <span>大模型 <b style="color:${st.llm ? 'var(--ok)' : 'var(--accent)'}">${st.llm ? '已配置' : '未配置'}</b></span>
-          <span>语音识别 <b style="color:${st.asr ? 'var(--ok)' : 'var(--dim)'}">${st.asr ? '已配置' : '未配置'}</b></span>
-          ${st.paused ? `<span class="warn">已暂停：${h(st.paused_reason || '')}</span>` : ''}`;
+      subUI.total = Number(res.total || 0);
+      const stats = $('#subtitle-summary');
+      if (stats) stats.innerHTML = subStatsHTML(st, res);
+      const filters = $('#sub-filters');
+      if (filters) {
+        filters.innerHTML = subFiltersHTML(counts);
+        filters.querySelectorAll('[data-sub-filter]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            subUI.state = btn.dataset.subFilter;
+            subUI.page = 1;
+            loadSubtitleBoard();
+          });
+        });
+      }
+      const meta = $('#sub-queue-meta');
+      if (meta) {
+        const live = $('#sub-live');
+        const auto = !live || live.checked ? ' · 每 2 秒刷新' : ' · 自动刷新已关';
+        meta.textContent = `共 ${subUI.total} 条${auto}`;
+      }
+      const pauseBtn = $('#sub-pause-btn');
+      if (pauseBtn) {
+        if (st.paused) {
+          pauseBtn.textContent = '继续队列';
+          pauseBtn.dataset.action = 'subtitle-resume';
+          pauseBtn.classList.add('sub-on');
+        } else {
+          pauseBtn.textContent = '暂停队列';
+          pauseBtn.dataset.action = 'subtitle-pause';
+          pauseBtn.classList.remove('sub-on');
+        }
       }
       const jobs = res.jobs || [];
-      board.innerHTML = jobs.length
-        ? jobs.slice(0, 30).map(subtitleJobRow).join('')
-        : '<div class="hint">还没有字幕任务。点上面「生成全部缺失字幕」，或到影片详情里单独生成。</div>';
-      try {
-        const log = await api(gurl('/subtitles/logs?lines=80'));
-        const pre = $('#subtitle-log');
-        if (pre) pre.textContent = (log.lines || []).join('\n') || '（暂无字幕日志）';
-      } catch (_) {}
+      if (!jobs.length && subUI.page > 1 && subUI.total > 0) {
+        subUI.page = 1;
+        await loadSubtitleBoard(silent);
+        return;
+      }
+      const rowsSig = jobs.map((j) => `${j.id}:${j.state}:${j.done_cues}:${j.updated_at}`).join('|');
+      if (rowsSig !== subUI.rowsSig) {
+        subUI.rowsSig = rowsSig;
+        board.innerHTML = jobs.length
+          ? jobs.map(subtitleJobRow).join('')
+          : `<div class="empty-line">${subUI.q || subUI.state !== 'all'
+              ? '没有符合条件的任务，换个筛选或清空搜索试试。'
+              : '还没有字幕任务。点右上「生成缺失字幕」，或在影片详情页单独生成。'}</div>`;
+      }
+      const pager = $('#sub-pager');
+      if (pager) pager.innerHTML = subPagerHTML();
+      await loadSubtitleLog(false);
+      ensureSubtitleTimer();
     } catch (err) {
-      board.innerHTML = `<div class="hint">读取失败：${h(err.message)}</div>`;
+      if (!silent) board.innerHTML = `<div class="empty-line err">读取失败：${h(err.message)}</div>`;
     }
-    if (subtitleTimer) clearInterval(subtitleTimer);
-    subtitleTimer = setInterval(() => {
-      if (!$('#subtitle-board')) { clearInterval(subtitleTimer); subtitleTimer = null; return; }
-      loadSubtitleBoard();
-    }, 2000);
   }
 
   // ------------------------------------------------------------------ modals
@@ -3562,6 +3921,54 @@
         finally { el.disabled = false; }
         break;
       }
+      case 'subtitle-retry-one': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl('/subtitles/retry'), {
+            method: 'POST', body: { job_id: Number(id) },
+          });
+          toast(res.message || '已重新排队', 'ok');
+          loadSubtitleBoard();
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'subtitle-clear': {
+        if (!confirm('清空已完成 / 已取消 / 跳过的队列记录？已生成的字幕文件不会删除。')) break;
+        try {
+          const res = await api(gurl('/subtitles/clear'), {
+            method: 'POST', body: { states: ['done', 'canceled', 'skipped'] },
+          });
+          toast(res.message || '已清理', 'ok');
+          subUI.page = 1;
+          loadSubtitleBoard();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'subtitle-page': {
+        const page = Math.max(1, Number(el.dataset.page) || 1);
+        subUI.page = page;
+        loadSubtitleBoard();
+        break;
+      }
+      case 'subtitle-log-refresh':
+        await loadSubtitleLog(true);
+        break;
+      case 'subtitle-log-copy': {
+        const pre = $('#subtitle-log');
+        const text = pre ? pre.innerText : '';
+        try {
+          await navigator.clipboard.writeText(text);
+          toast('日志已复制', 'ok');
+        } catch (_) {
+          toast('浏览器不允许读剪贴板，请手动选中复制', 'err');
+        }
+        break;
+      }
+      case 'settings-reset': {
+        renderSettingsView();
+        break;
+      }
       case 'subtitle-pause':
       case 'subtitle-resume': {
         try {
@@ -3938,7 +4345,12 @@
         const payload = {};
         $$('[data-setting]').forEach((input) => { payload[input.dataset.setting] = input.value; });
         $$('[data-switch]').forEach((btn) => { payload[btn.dataset.switch] = btn.classList.contains('on') ? '1' : '0'; });
-        try { await api(gurl('/settings'), { method: 'PUT', body: payload }); toast('设置已保存', 'ok'); loadStats(); }
+        try {
+          await api(gurl('/settings'), { method: 'PUT', body: payload });
+          toast('设置已保存', 'ok');
+          markSettingsDirty(false);
+          loadStats();
+        }
         catch (err) { toast(err.message, 'err'); }
         break;
       }
@@ -3996,7 +4408,11 @@
       return;
     }
     const switchEl = event.target.closest('[data-switch]');
-    if (switchEl) { switchEl.classList.toggle('on'); return; }
+    if (switchEl) {
+      switchEl.classList.toggle('on');
+      if (switchEl.closest('.set-wrap')) markSettingsDirty(true);
+      return;
+    }
     const card = event.target.closest('.card[data-id]');
     if (card) { navigate(`/drama/${card.dataset.id}`); return; }
     const epTile = event.target.closest('.ep[data-ep]');

@@ -637,6 +637,35 @@ class ManagerTests(unittest.TestCase):
         self.assertFalse(self.manager.enqueue_episode(other_id, 1, str(self.video)))
         self.assertEqual(self.db.subtitle_counts()["queued"], 1)
 
+    def test_jobs_page_filters_searches_and_clears(self):
+        """队列分页：按状态/标题过滤，计数正确，清理只动已结束任务。"""
+        other_video = self.root / "Other" / "Other.S01E01.mp4"
+        other_video.parent.mkdir(parents=True, exist_ok=True)
+        other_video.write_bytes(b"fake")
+        other_id, _, _ = self.db.upsert_card({
+            "site_id": "ph_z3", "module": "ph_creator", "title": "别的剧",
+            "url": "https://x.example.com/view_video.php?viewkey=z3",
+            "total_ep": 1, "tags": [], "badges": [], "source": "ph",
+        })
+        self.db.execute("INSERT INTO episodes(drama_id,ep,state,file_path,duration) VALUES(?,1,'done',?,120)",
+                        (other_id, str(other_video)))
+        self.manager.enqueue_episode(self.drama_id, 1, str(self.video))
+        self.manager.enqueue_episode(other_id, 1, str(other_video))
+        jobs = self.db.subtitle_jobs_page()
+        self.assertEqual(len(jobs), 2)
+        self.db.update_subtitle_job(int(jobs[0]["id"]), state="done")
+        self.assertEqual(len(self.db.subtitle_jobs_page(state="done")), 1)
+        self.assertEqual(self.db.subtitle_jobs_count(state="done"), 1)
+        self.assertEqual(self.db.subtitle_jobs_count(state="queued"), 1)
+        hit = self.db.subtitle_jobs_page(q="别的剧")
+        self.assertEqual(len(hit), 1)
+        self.assertEqual(hit[0]["drama_title"], "别的剧")
+        self.assertEqual(self.db.subtitle_jobs_page(limit=1)[0]["state"], "queued")
+        cleared = self.db.clear_subtitle_jobs(["done"])
+        self.assertEqual(cleared, 1)
+        self.assertEqual(self.db.subtitle_counts()["done"], 0)
+        self.assertEqual(self.db.subtitle_counts()["queued"], 1)
+
     def test_process_skips_when_subtitle_already_exists(self):
         """字幕已在 → 直接 done 跳过，不会再花钱识别一遍。"""
         zh_subtitle_path(self.video).write_text(

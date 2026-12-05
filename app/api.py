@@ -1641,14 +1641,24 @@ def image_repair_start(payload: dict | None = Body(None)):
 
 # ------------------------------------------------------- subtitles (字幕翻译)
 @router.get("/subtitles")
-def subtitle_status(group: str = Query("")):
+def subtitle_status(group: str = Query(""), state: str = Query(""), q: str = Query(""),
+                    limit: int = Query(50), offset: int = Query(0)):
     status = subtitles.status()
     return ok(
         subtitles=status,
-        jobs=db.subtitle_jobs(limit=40),
+        jobs=db.subtitle_jobs_page(state=state, q=q, limit=limit, offset=offset),
+        total=db.subtitle_jobs_count(state=state, q=q),
         pending=len(subtitles.pending_episodes(group=group)),
         group=group,
     )
+
+
+@router.post("/subtitles/clear")
+def subtitle_clear(payload: dict | None = Body(None)):
+    payload = payload or {}
+    states = [str(s) for s in (payload.get("states") or ["done", "canceled", "skipped"])]
+    count = db.clear_subtitle_jobs(states)
+    return ok(count=count, message=f"已清掉 {count} 条记录", subtitles=subtitles.status())
 
 
 @router.get("/subtitles/pending")

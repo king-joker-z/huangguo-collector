@@ -2011,6 +2011,49 @@ class Database:
         params.append(max(1, min(int(limit or 60), 500)))
         return [dict(r) for r in self.query(sql, params)]
 
+    def subtitle_jobs_page(self, state: str = "", q: str = "", limit: int = 50,
+                           offset: int = 0) -> list[dict]:
+        """字幕队列分页：可只看某状态、按标题/消息搜索；运行中与排队优先。"""
+        sql = ("SELECT j.*, d.title AS drama_title, d.module AS drama_module "
+               "FROM subtitle_jobs j LEFT JOIN dramas d ON d.id=j.drama_id WHERE 1=1")
+        params: list = []
+        if state:
+            sql += " AND j.state=?"
+            params.append(state)
+        q = str(q or "").strip()
+        if q:
+            sql += " AND (d.title LIKE ? OR j.video_path LIKE ? OR j.message LIKE ? OR j.error LIKE ?)"
+            like = f"%{q}%"
+            params.extend([like, like, like, like])
+        sql += (" ORDER BY CASE j.state WHEN 'running' THEN 0 WHEN 'failed' THEN 1"
+                " WHEN 'queued' THEN 2 ELSE 3 END, j.id DESC LIMIT ? OFFSET ?")
+        params.extend([max(1, min(int(limit or 50), 200)), max(0, int(offset or 0))])
+        return [dict(r) for r in self.query(sql, params)]
+
+    def subtitle_jobs_count(self, state: str = "", q: str = "") -> int:
+        sql = ("SELECT COUNT(*) AS n FROM subtitle_jobs j "
+               "LEFT JOIN dramas d ON d.id=j.drama_id WHERE 1=1")
+        params: list = []
+        if state:
+            sql += " AND j.state=?"
+            params.append(state)
+        q = str(q or "").strip()
+        if q:
+            sql += " AND (d.title LIKE ? OR j.video_path LIKE ? OR j.message LIKE ? OR j.error LIKE ?)"
+            like = f"%{q}%"
+            params.extend([like, like, like, like])
+        row = self.query_one(sql, params)
+        return int(row["n"] or 0) if row else 0
+
+    def clear_subtitle_jobs(self, states: list[str]) -> int:
+        """只允许清掉已结束的任务，排队/运行中的必须走取消。"""
+        states = [s for s in states if s in ("done", "canceled", "skipped", "failed")]
+        if not states:
+            return 0
+        marks = ",".join("?" for _ in states)
+        cur = self.execute(f"DELETE FROM subtitle_jobs WHERE state IN ({marks})", states)
+        return int(cur.rowcount or 0)
+
     def subtitle_nospeech_pairs(self) -> set[tuple[int, int]]:
         """上次判定为「无人声/纯音乐」而跳过的集，普通入队不再重复识别。"""
         rows = self.query(
