@@ -54,12 +54,32 @@ class DownloadManager:
     def start(self, count: int | None = None) -> None:
         if self.workers:
             return
-        # 上次进程可能被强制结束，遗留的临时分片直接清掉。
+        # 上次进程可能被强制结束，遗留的临时分片/字幕工作目录直接清掉。
+        # 只清 12 小时前的目录：正常排队中的任务还没建目录，不会误删正在用的文件。
+        freed = 0
+        removed = 0
+        cutoff = time.time() - 12 * 3600
         for stale in TMP_DIR.glob("*.mp4"):
             try:
+                freed += stale.stat().st_size
                 stale.unlink()
+                removed += 1
             except OSError:
                 pass
+        for pattern in ("*_segs", "sub_*"):
+            for stale in TMP_DIR.glob(pattern):
+                if not stale.is_dir():
+                    continue
+                try:
+                    if stale.stat().st_mtime > cutoff:
+                        continue
+                    freed += sum(p.stat().st_size for p in stale.rglob("*") if p.is_file())
+                    shutil.rmtree(stale, ignore_errors=True)
+                    removed += 1
+                except OSError:
+                    continue
+        if removed:
+            logger.info("启动清理临时文件 %d 项，释放 %.1f MB", removed, freed / 1024 / 1024)
         self.db.reset_running_tasks()
         self.db.execute(
             "UPDATE episodes SET state='pending' WHERE state='downloading'"
@@ -212,10 +232,25 @@ class DownloadManager:
                 continue
             try:
                 self._process(task_id)
-            except Exception:
-                pass
+            except Exception as exc:
+                # worker 里绝不能静默吞异常：否则任务永远停在“下载中”，
+                # 界面上没有任何失败原因，也不会被重新排队。
+                logger.exception("下载任务异常 task=%s", task_id)
+                self._fail_task(task_id, f"内部异常：{exc}"[:400])
             finally:
                 self.queue.task_done()
+
+    def _fail_task(self, task_id: int, message: str) -> None:
+        """把异常退出的任务落成 failed，并同步分集状态。"""
+        try:
+            task = self.db.get_task(task_id)
+            if not task or str(task["state"]) not in ("queued", "downloading"):
+                return
+            self.db.update_task(task_id, state="failed", error=message,
+                                finished_at=now_str(), speed=0)
+            self.db.set_episode_state(int(task["drama_id"]), int(task["ep"]), "failed")
+        except Exception:
+            logger.exception("标记下载任务失败时出错 task=%s", task_id)
 
     def _process(self, task_id: int) -> None:
         task = self.db.get_task(task_id)

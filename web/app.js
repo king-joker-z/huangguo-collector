@@ -121,12 +121,29 @@
 
   async function api(path, options = {}) {
     const opts = { ...options };
+    // 默认 45s 超时：长请求（重采详情、扫描）单独传 timeout。
+    // 没有超时的话，后端卡住时页面会一直转圈，用户只能刷新或以为程序挂了。
+    const timeout = Number(opts.timeout) > 0 ? Number(opts.timeout) : 45000;
+    delete opts.timeout;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    if (!opts.signal) opts.signal = controller.signal;
     opts.headers = { ...(options.headers || {}) };
     if (opts.body && typeof opts.body !== 'string') {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(opts.body);
     }
-    const response = await fetch(API + path, opts);
+    let response;
+    try {
+      response = await fetch(API + path, opts);
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        throw new Error(`请求超时（${Math.round(timeout / 1000)}s），请稍后重试`);
+      }
+      throw new Error(err && err.message ? `网络请求失败：${err.message}` : '网络请求失败');
+    } finally {
+      clearTimeout(timer);
+    }
     let data = null;
     try { data = await response.json(); } catch (_) {}
     if (!response.ok) {
@@ -3710,7 +3727,9 @@
         const label = el.textContent;
         el.textContent = '重采中…';
         try {
-          const res = await api(`/dramas/${state.detail.id}/recollect`, { method: 'POST', body: { force: true } });
+          const res = await api(`/dramas/${state.detail.id}/recollect`, {
+            method: 'POST', body: { force: true }, timeout: 300000,
+          });
           state.detail = res.drama;
           renderDetailView();
           toast(res.message || '重采完成', 'ok');

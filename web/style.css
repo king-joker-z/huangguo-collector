@@ -552,10 +552,10 @@ body.modal-open { overflow: hidden; }
 .detail-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 .detail-actions .btn { height: 36px; }
 .detail-kv { display: flex; flex-wrap: wrap; gap: 16px 30px; margin-top: 18px; padding-top: 15px; border-top: 1px solid var(--line); }
-.detail-kv div { display: flex; flex-direction: column; gap: 2px; }
+.detail-kv div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .detail-kv span { color: var(--dim); font-size: 10px; letter-spacing: .4px; }
 .detail-kv b { color: #d7dbe6; font-size: 12px; font-weight: 500; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.detail-kv b.path { max-width: 520px; font-family: Consolas, "Courier New", monospace; font-size: 10.5px; color: #9aa3b5; }
+.detail-kv b.path { max-width: 520px; font-family: Consolas, "Courier New", monospace; font-size: 10.5px; color: #9aa3b5; white-space: normal; overflow-wrap: anywhere; word-break: break-all; }
 
 .ep-panel { margin-top: 30px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
 .ep-head { display: flex; align-items: center; gap: 10px; padding: 13px 15px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
@@ -1018,6 +1018,15 @@ body.modal-open { overflow: hidden; }
   .detail-side { grid-template-columns: 1fr; }
   .detail-cover { width: 170px; }
   .detail-title { font-size: 22px; }
+  /* 存储路径/体积估算在窄屏必须能折行，否则整页被撑到 520px 宽 */
+  .detail-kv { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 12px; }
+  .detail-kv div { min-width: 0; }
+  .detail-kv div:has(b.path) { grid-column: 1 / -1; }
+  .detail-kv b, .detail-kv b.path {
+    max-width: 100%; white-space: normal; overflow-wrap: anywhere; word-break: break-all;
+  }
+  .est-row { flex-wrap: wrap; gap: 2px 12px; }
+  .detail-actions .btn { flex: 1 1 auto; justify-content: center; }
   .ep-grid { grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); }
   .task { grid-template-columns: 30px minmax(0, 1fr) 66px 28px; }
   .task-bar, .task-size { display: none; }

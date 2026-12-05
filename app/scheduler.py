@@ -1,6 +1,7 @@
 ﻿"""定时全量扫库调度器。"""
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from datetime import datetime, timedelta
@@ -8,6 +9,8 @@ from datetime import datetime, timedelta
 from .db import Database, now_str
 from .scan import ScanManager
 from .settings import Settings
+
+logger = logging.getLogger(__name__)
 
 
 def parse_hhmm(text: str) -> tuple[int, int] | None:
@@ -103,8 +106,19 @@ class Scheduler:
         while not self.stop_event.is_set():
             try:
                 self.tick()
-            except Exception:
-                pass
+            except Exception as exc:
+                # 定时任务失败必须留痕：以前这里静默 pass，用户只能看到“到点了没扫”。
+                logger.exception("定时调度 tick 失败")
+                try:
+                    if self.active_schedule_id is not None:
+                        self.db.update_schedule(
+                            self.active_schedule_id,
+                            last_status="error",
+                            last_message=f"调度异常：{exc}"[:200],
+                        )
+                        self.active_schedule_id = None
+                except Exception:
+                    logger.exception("记录定时调度失败状态时出错")
             self.stop_event.wait(15)
 
     def tick(self) -> None:
