@@ -3276,7 +3276,9 @@
     const free = health.disk_free || 0;
     const rootVal = s.download_root || '';
     const subdirVal = s.photo_subdir == null ? '写真' : s.photo_subdir;
-    const rootHelp = `${rootVal || '全局下载目录'}${subdirVal ? '/' + subdirVal : ''}/分类/标题.pdf`;
+    const rootBase = rootVal.replace(/[\\/]+$/, '');
+    const subClean = subdirVal.replace(/^[\\/]+|[\\/]+$/g, '');
+    const rootHelp = `${rootBase || '全局下载目录'}${subClean ? '/' + subClean : ''}/分类/标题.pdf`;
     $('#view').innerHTML = `
       <div class="page-head set-head">
         <div class="ph-main">
@@ -3693,8 +3695,8 @@
     const sub = $('[data-setting="photo_subdir"]');
     const help = $('#path-check');
     if (!root || !sub || !help) return;
-    const base = root.value.trim() || '全局下载目录';
-    const child = sub.value.trim();
+    const base = (root.value.trim() || '全局下载目录').replace(/[\\/]+$/, '');
+    const child = sub.value.trim().replace(/^[\\/]+|[\\/]+$/g, '');
     help.textContent = `保存后只影响写真，不再跟随短剧/欧美影视的下载根目录。实际写入：${base}${child ? '/' + child : ''}/分类/标题.pdf`;
   }
   document.addEventListener('input', (event) => {
