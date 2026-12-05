@@ -303,6 +303,60 @@ class DownloadStreamTests(YouziBase):
         self.assertTrue((workdir / "init.mp4").read_bytes().startswith(b"\x00\x00\x00\x18ftyp"))
         self.assertIn("seg_00000.m4s", Path(result["playlist"]).read_text(encoding="utf-8"))
 
+    def test_transient_403_recovers_without_rebootstrap(self):
+        """首波整批 403 不应让整集失败：续期播放凭证后后续波次应下完。"""
+        segs = [{"url": f"https://youzidj.com/media/v/asset/1280/seg{i}.m4s", "duration": 2.0}
+                for i in range(6)]
+        info = {"segments": segs, "map": "https://youzidj.com/media/v/asset/1280/init.mp4",
+                "encrypted": False}
+        seen = {}
+        bootstrap = mock.Mock(return_value="c")
+
+        def fake_fetch(url, target):
+            if "init" in url:
+                target.write_bytes(VALID_INIT)
+                return True
+            seen[url] = seen.get(url, 0) + 1
+            if seen[url] == 1:
+                self.scraper._tls.error = "HTTP 403 播放凭证已过期"
+                return False
+            target.write_bytes(VALID_SEG)
+            return True
+
+        with mock.patch.object(self.scraper, "_load_segments", return_value=info), \
+             mock.patch.object(self.scraper, "_fetch_segment", side_effect=fake_fetch), \
+             mock.patch.object(self.scraper.http, "bootstrap", bootstrap), \
+             mock.patch.object(self.scraper, "get_playback", return_value=self._payload()):
+            result = self.scraper.download_stream(
+                self._payload(), "yz_drama_test", 1, "hevc", self.root / "segs")
+        self.assertEqual(result["segments"], 6)
+        bootstrap.assert_not_called()
+
+    def test_failure_message_carries_reason_summary(self):
+        self.scraper.SEGMENT_BACKOFF = 0
+        segs = [{"url": f"https://youzidj.com/media/v/asset/1280/seg{i}.m4s", "duration": 2.0}
+                for i in range(2)]
+        info = {"segments": segs, "map": "https://youzidj.com/media/v/asset/1280/init.mp4",
+                "encrypted": False}
+
+        def fake_fetch(url, target):
+            if "init" in url:
+                target.write_bytes(VALID_INIT)
+                return True
+            self.scraper._tls.error = "HTTP 403 播放凭证已过期"
+            return False
+
+        with mock.patch.object(self.scraper, "_load_segments", return_value=info), \
+             mock.patch.object(self.scraper, "_fetch_segment", side_effect=fake_fetch), \
+             mock.patch.object(self.scraper.http, "bootstrap", return_value="c"), \
+             mock.patch.object(self.scraper, "get_playback", return_value=self._payload()):
+            with self.assertRaises(yz.ScrapeError) as ctx:
+                self.scraper.download_stream(self._payload(), "yz_drama_test", 1, "hevc",
+                                             self.root / "segs")
+        message = str(ctx.exception)
+        self.assertIn("2 个分片下载失败", message)
+        self.assertIn("HTTP 403×2", message)
+
     def test_broken_segment_is_retried_then_fails(self):
         segs = [{"url": "https://youzidj.com/media/v/asset/1280/seg0.m4s", "duration": 2.0}]
         info = {"segments": segs, "map": "https://youzidj.com/media/v/asset/1280/init.mp4",

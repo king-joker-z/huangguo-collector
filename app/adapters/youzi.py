@@ -55,14 +55,33 @@ def split_site_id(site_id: str) -> tuple[str, str]:
 
 
 class YouziHttp:
-    """线程内复用 requests.Session；游客 Cookie 共享，失效自动重新引导。"""
+    """所有线程共用同一个 CookieJar。
+
+    站点在播放时会下发 / 轮换 ``eden_play_<视频ID>`` 凭证。早先每个线程各存
+    一份 jar，某个线程拿到新凭证后其它线程还在用旧的，整集就会变成「前 27 片
+    成功、后面几十片全 403」的半失败状态——重试时只要旧 jar 还在，就会一直错。
+    现在只有一份 jar：谁请求谁写入，所有线程下一次请求立刻用上。
+    """
 
     def __init__(self, settings) -> None:
         self.settings = settings
         self.local = threading.local()
-        self._cookie = ""          # 完整 Cookie 串（含 eden_play_* 播放凭证）
+        self.jar = requests.cookies.RequestsCookieJar()
+        self._jar_lock = threading.RLock()
         self._boot_at = 0.0
         self._lock = threading.RLock()
+        self._seed_extra()
+
+    def _seed_extra(self) -> None:
+        """把界面上配置的 Cookie 塞进共享 jar（hostless，所有请求都带）。"""
+        extra = self.settings.get("cookie").strip()
+        if not extra:
+            return
+        for chunk in extra.split(";"):
+            if "=" not in chunk:
+                continue
+            name, value = chunk.split("=", 1)
+            self.jar.set(name.strip(), value.strip())
 
     def _session(self) -> requests.Session:
         if not hasattr(self.local, "session"):
@@ -76,41 +95,30 @@ class YouziHttp:
             )
             self.local.session = session
         session = self.local.session
-        # 本站会在播放时下发 eden_play_<视频ID> 这类凭证 Cookie（媒体请求校验它，
-        # 只有 eden_account 会被 403）。有 jar 的线程直接用 jar；其它线程用共享
-        # 的完整 Cookie 串。
-        jar = session.cookies.get_dict()
-        extra = self.settings.get("cookie").strip()
-        if jar:
-            parts = [extra] if extra else []
-            session.headers["Cookie"] = "; ".join(
-                parts + [f"{k}={v}" for k, v in jar.items()]
-            )
-        elif self._cookie:
-            session.headers["Cookie"] = "; ".join(
-                [x for x in (extra, self._cookie) if x]
-            )
-        else:
-            if extra:
-                session.headers["Cookie"] = extra
-            else:
-                session.headers.pop("Cookie", None)
+        session.cookies = self.jar
         proxy = self.settings.get("proxy").strip()
         session.proxies = {"http": proxy, "https": proxy} if proxy else {}
         return session
 
+    def cookie_string(self) -> str:
+        with self._jar_lock:
+            try:
+                items = dict(self.jar.get_dict())
+            except Exception:
+                items = {}
+        return "; ".join(f"{k}={v}" for k, v in items.items())
+
     def headers(self) -> dict[str, str]:
         headers = {"User-Agent": USER_AGENT, "Referer": BASE + "/", "Accept": "*/*"}
-        extra = self.settings.get("cookie").strip()
-        value = "; ".join(x for x in (extra, self._cookie) if x)
+        value = self.cookie_string()
         if value:
             headers["Cookie"] = value
         return headers
 
     def bootstrap(self, force: bool = False) -> str:
         with self._lock:
-            if self._cookie and not force and time.time() - self._boot_at < 1800:
-                return self._cookie
+            if not force and time.time() - self._boot_at < 1800 and self.cookie_string():
+                return self.cookie_string()
             delay = self.settings.get_float("request_delay", 0.15)
             if delay > 0:
                 time.sleep(delay)
@@ -127,21 +135,13 @@ class YouziHttp:
                 raise ScrapeError(f"柚子游客身份初始化失败: {exc}") from exc
             if response.status_code >= 400:
                 raise ScrapeError(f"柚子游客身份初始化失败: HTTP {response.status_code}")
-            cookie = "; ".join(f"{k}={v}" for k, v in session.cookies.get_dict().items())
-            # Cookie 留在 jar 里（播放时服务端会下发 eden_play_* 凭证），
-            # 同时把完整串共享给其它线程
-            self._cookie = cookie
+            # 响应里的 Cookie 已经自动进共享 jar（session.cookies 就是这个 jar），
+            # 这里只补一次容错：某些调用被 mock 掉时 jar 可能是空的。
+            if not self.jar.get("eden_account"):
+                for key, value in session.cookies.get_dict().items():
+                    self.jar.set(key, value)
             self._boot_at = time.time()
-            return cookie
-
-    def _sync_cookie(self, session: requests.Session) -> None:
-        """把 jar 里的完整 Cookie 串同步给其它线程（含播放凭证）。"""
-        jar = session.cookies.get_dict()
-        if not jar:
-            return
-        value = "; ".join(f"{k}={v}" for k, v in jar.items())
-        if value != self._cookie:
-            self._cookie = value
+            return self.cookie_string()
 
     def request(self, method: str, url: str, **kwargs) -> requests.Response:
         delay = self.settings.get_float("request_delay", 0.15)
@@ -164,7 +164,6 @@ class YouziHttp:
                 continue
             if response.status_code >= 400:
                 raise ScrapeError(f"HTTP {response.status_code}: {url}")
-            self._sync_cookie(session)
             return response
         raise ScrapeError(f"请求失败: {url}")
 
@@ -190,6 +189,7 @@ class YouziScraper(Scraper):
         self._cache_lock = threading.RLock()
         self._detail_cache: dict[str, dict] = {}
         self._ep_pages: dict[str, dict[int, dict]] = {}
+        self._tls = threading.local()          # 每线程最近一次分片失败原因
 
     # ------------------------------------------------------------------ 列表
     def module_url(self, module: str, page: int = 1, tab: str = "latest") -> str:
@@ -703,35 +703,80 @@ class YouziScraper(Scraper):
         return any(box in head for box in (b"styp", b"moof", b"sidx", b"mdat", b"ftyp"))
 
     def _fetch_segment(self, url: str, target: Path) -> bool:
+        """下一片，失败就地重试（3 次），带状态码和原因，方便事后定位。
+
+        每一片都独立重试很重要：NAS 上偶发 TLS 重置/读超时很常见，交给整集
+        重试会把前面已下好的分片白白再扫一遍；凭证过期（401/403）则顺手续期。
+        """
         part = target.parent / (target.name + ".part")
-        try:
-            # 用 session 自带的 Cookie 处理（jar 优先，其次共享值）；
-            # 手动塞 Cookie 头会盖掉服务端轮换过的值，导致 403。
-            session = self.http._session()
-            response = session.get(url, stream=True, timeout=(10, 60))
-            if response.status_code != 200:
-                response.close()
-                return False
-            with open(part, "wb") as handle:
-                for chunk in response.iter_content(chunk_size=64 * 1024):
-                    if chunk:
-                        handle.write(chunk)
-            if part.stat().st_size <= 0:
-                part.unlink(missing_ok=True)
-                return False
-            with open(part, "rb") as handle:
-                head = handle.read(64).lstrip()
-            if not head or head.startswith(b"<"):
-                part.unlink(missing_ok=True)
-                return False
-            part.replace(target)
-            return True
-        except (requests.RequestException, OSError):
+        reason = "下载失败"
+        for attempt in range(3):
             try:
-                part.unlink(missing_ok=True)
-            except OSError:
-                pass
-            return False
+                session = self.http._session()
+                response = session.get(url, stream=True, timeout=(8, 25))
+                code = int(response.status_code)
+                if code != 200:
+                    detail = ""
+                    try:
+                        detail = (response.text or "").strip().replace("\n", " ")[:70]
+                    except Exception:
+                        detail = ""
+                    response.close()
+                    reason = f"HTTP {code}" + (f" {detail}" if detail else "")
+                    if code in (401, 403):
+                        hook = getattr(self._tls, "reauth", None)
+                        if hook:
+                            hook(code)
+                    if attempt < 2:
+                        time.sleep(0.4 * (attempt + 1))
+                    continue
+                expected = int(response.headers.get("Content-Length") or 0)
+                written = 0
+                with open(part, "wb") as handle:
+                    for chunk in response.iter_content(chunk_size=64 * 1024):
+                        if chunk:
+                            handle.write(chunk)
+                            written += len(chunk)
+                response.close()
+                if written <= 0:
+                    reason = "空响应"
+                    part.unlink(missing_ok=True)
+                    time.sleep(0.3)
+                    continue
+                if expected and written != expected:
+                    reason = f"分片不完整 {written}/{expected}"
+                    part.unlink(missing_ok=True)
+                    time.sleep(0.3)
+                    continue
+                with open(part, "rb") as handle:
+                    head = handle.read(64).lstrip()
+                if not head or head.startswith(b"<"):
+                    reason = "返回网页而非视频"
+                    part.unlink(missing_ok=True)
+                    time.sleep(0.3)
+                    continue
+                part.replace(target)
+                self._tls.error = ""
+                return True
+            except (requests.RequestException, OSError) as exc:
+                reason = f"{type(exc).__name__}: {exc}"[:90]
+                try:
+                    part.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if attempt < 2:
+                    time.sleep(0.4 * (attempt + 1))
+        self._tls.error = reason
+        return False
+
+    def _grab_segment(self, url: str, target: Path, hook=None) -> tuple[bool, str]:
+        """包一层：把失败原因和「续期回调」带进线程（实例级共享会串集）。"""
+        self._tls.reauth = hook
+        self._tls.error = ""
+        ok = self._fetch_segment(url, target)
+        if ok:
+            return True, ""
+        return False, str(getattr(self._tls, "error", "") or "下载失败")
 
     def download_stream(self, payload: dict, site_id: str, ep: int, quality: str,
                         workdir: Path, progress=None, should_cancel=None) -> dict:
@@ -772,6 +817,36 @@ class YouziScraper(Scraper):
             init_target.unlink(missing_ok=True)
         meta_path.write_text(json.dumps(meta), encoding="utf-8")
 
+        # 分片 403 时只续期「这一集」的播放凭证，不重新引导游客账号：
+        # 游客账号是全局共享的，force bootstrap 会把另一集正在用的会话一起作废。
+        reauth_state = {"at": 0.0, "busy": False}
+        reauth_lock = threading.Lock()
+
+        def reauth(code: int = 0) -> None:
+            nonlocal segs, map_url
+            now = time.time()
+            if code == 429 or now - reauth_state["at"] < 6:
+                return
+            with reauth_lock:
+                if reauth_state["busy"] or time.time() - reauth_state["at"] < 6:
+                    return
+                reauth_state["busy"] = True
+            try:
+                if code == 401:
+                    self.http.bootstrap(force=True)
+                fresh = self._load_segments(
+                    self.stream_url(self.get_playback(site_id, ep), quality), quality)
+                if fresh and not fresh.get("encrypted") and len(fresh["segments"]) == total:
+                    segs = fresh["segments"]
+                    map_url = fresh["map"]
+                reauth_state["at"] = time.time()
+            except ScrapeError:
+                pass
+            except Exception:
+                pass
+            finally:
+                reauth_state["busy"] = False
+
         if map_url:
             if init_target.exists() and not self._looks_like_init(init_target):
                 init_target.unlink(missing_ok=True)
@@ -806,7 +881,11 @@ class YouziScraper(Scraper):
                 progress(state["done"], total, state["bytes"])
 
         pending = [i for i in range(total) if i not in set(cached)]
-        for wave in range(3):
+        reasons: dict[int, str] = {}
+        workers = int(getattr(self, "SEGMENT_WORKERS", 4) or 4)
+        # 4 波：单片 3 次重试后仍失败才会进下一波；波与波之间换凭证/换地址，
+        # 失败比例高就自动降并发（4→2→1），慢一点也要把片子下完。
+        for wave in range(4):
             if not pending:
                 break
             if callable(should_cancel) and should_cancel():
@@ -814,37 +893,50 @@ class YouziScraper(Scraper):
                 err.canceled = True
                 raise err
             failed: list[int] = []
-            with ThreadPoolExecutor(max_workers=self.SEGMENT_WORKERS) as pool:
-                futures = {pool.submit(self._fetch_segment, segs[i]["url"], seg_file(i)): i for i in pending}
+            with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+                futures = {pool.submit(self._grab_segment, segs[i]["url"], seg_file(i), reauth): i
+                           for i in pending}
                 for future in as_completed(futures):
                     index = futures[future]
                     try:
-                        ok = future.result()
-                    except Exception:
-                        ok = False
+                        ok, reason = future.result()
+                    except Exception as exc:
+                        ok, reason = False, f"异常 {exc}"[:70]
                     if ok and not self._looks_like_segment(seg_file(index), seg_ext):
                         seg_file(index).unlink(missing_ok=True)
-                        ok = False
+                        ok, reason = False, "分片内容异常"
                     if ok:
                         report(index)
+                        reasons.pop(index, None)
                     else:
                         failed.append(index)
+                        reasons[index] = reason
             if not failed:
                 pending = []
                 break
+            if len(failed) > max(2, len(pending) * 0.2):
+                workers = max(1, workers // 2)
             pending = sorted(failed)
-            if wave < 2:
-                self.http.bootstrap(force=True)
-                refreshed = self._load_segments(self.stream_url(
-                    self.get_playback(site_id, ep), quality), quality)
-                if refreshed and not refreshed.get("encrypted"):
-                    info = refreshed
-                    segs = info["segments"]
-                    map_url = info["map"]
-                    if map_url and not init_target.exists():
-                        self._fetch_segment(map_url, init_target)
+            if wave < 3:
+                # 大面积失败多半是被限速/风控，先歇一下再换凭证重来
+                if len(failed) > max(2, len(pending) * 0.5):
+                    time.sleep(float(getattr(self, "SEGMENT_BACKOFF", 2.0) or 0) * (wave + 1))
+                reauth(403)
+                if map_url and not init_target.exists():
+                    self._fetch_segment(map_url, init_target)
+
         if pending:
-            raise ScrapeError(f"柚子有 {len(pending)} 个分片下载失败（首个 #{pending[0] + 1}）")
+            tally: dict[str, int] = {}
+            for index in pending:
+                text = str(reasons.get(index) or "未知")
+                match = re.match(r"HTTP \d{3}|[^\s：]{1,24}", text)
+                key = match.group(0).strip() if match else text[:24]
+                tally[key] = tally.get(key, 0) + 1
+            detail = "、".join(f"{k}×{v}" for k, v in sorted(tally.items(), key=lambda kv: -kv[1])[:3])
+            raise ScrapeError(
+                f"柚子有 {len(pending)} 个分片下载失败（首个 #{pending[0] + 1}"
+                + (f"；{detail}" if detail else "") + "）"
+            )
 
         playlist = workdir / "local.m3u8"
         lines = [
