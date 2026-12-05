@@ -8,6 +8,29 @@
   const QUALITY_MBPS = { hevc: 2.36, h264: 8.3, '720p': 2.2 };
   const QUALITY_LABEL = { hevc: 'HEVC 原画', h264: 'H264 原画', '720p': '720P 压缩' };
 
+  // 顶栏/侧栏入口按分区独立：写真的左侧不能出现短剧工具，短剧左侧也不再挂写真入口。
+  const NAV_GROUPS = {
+    library: ['duanju', 'film'],
+    tasks: ['duanju', 'film', 'photo'],
+    subscriptions: ['duanju', 'film'],
+    photos: ['photo'],
+    settings: ['duanju', 'film', 'photo'],
+    health: ['duanju', 'film'],
+    downloads: ['duanju', 'film'],
+    subtitles: ['duanju', 'film'],
+    updates: ['duanju', 'film'],
+    scans: ['duanju', 'film'],
+    duplicates: ['duanju'],
+    schedules: ['duanju', 'film', 'photo'],
+    tags: ['duanju', 'film'],
+    creators: ['film'],
+  };
+  const GROUP_ROUTES = {
+    duanju: new Set(['hub', 'library', 'module', 'drama', 'tasks', 'subscriptions', 'settings', 'health', 'downloads', 'subtitles', 'updates', 'scans', 'schedules', 'tags', 'duplicates']),
+    film: new Set(['hub', 'library', 'module', 'drama', 'tasks', 'subscriptions', 'settings', 'health', 'downloads', 'subtitles', 'updates', 'scans', 'schedules', 'tags', 'creators']),
+    photo: new Set(['hub', 'photos', 'tasks', 'schedules', 'settings']),
+  };
+
   const DEFAULT_GROUPS = [
     { key: 'duanju', label: '短剧', icon: '▶', desc: 'AI 短剧 / 漫剧 / 原创' },
     { key: 'film', label: '欧美影视', icon: '▷', desc: '博主 / 创作者影片，按演员订阅采集' },
@@ -226,6 +249,11 @@
     return MODULES.filter((m) => m.group === (key || state.group));
   }
 
+  function groupAllowsRoute(group, name) {
+    const allowed = GROUP_ROUTES[group];
+    return !allowed || allowed.has(name);
+  }
+
   function setGroup(key) {
     const meta = groupMeta(key);
     state.group = meta.key;
@@ -394,6 +422,8 @@
       row.classList.toggle('on', state.siteTag === row.dataset.siteTag);
     });
 
+    const photoMode = state.group === 'photo';
+    const photoStats = s.photos || state.photo.stats || {};
     $('#nav-updates').textContent = status.update || 0;
     const activeTasks = ((state.activity && state.activity.summary) || {}).downloading || 0;
     const queuedTasks = ((state.activity && state.activity.summary) || {}).queued || 0;
@@ -401,9 +431,10 @@
     $('#nav-tasks').textContent = busyTasks;
     if ($('#nav-downloads')) $('#nav-downloads').textContent = busyTasks || '';
     if ($('#bnav-tasks')) $('#bnav-tasks').textContent = busyTasks || '';
+    if ($('#bnav-photo-tasks')) $('#bnav-photo-tasks').textContent = photoStats.downloading || '';
     $('#nav-subs').textContent = s.subscriptions || 0;
-    const photoStats = s.photos || state.photo.stats || {};
     if ($('#nav-photos')) $('#nav-photos').textContent = photoStats.pending || '';
+    if ($('#bnav-photo-pending')) $('#bnav-photo-pending').textContent = photoStats.pending || '';
     const subCounts = (s.subtitles && s.subtitles.counts) || {};
     const subBusy = (subCounts.queued || 0) + (subCounts.running || 0);
     if ($('#nav-subs-n')) $('#nav-subs-n').textContent = subBusy || '';
@@ -415,18 +446,23 @@
         || (link.dataset.nav === 'library' && state.route.name === 'module');
       link.classList.toggle('on', active);
     });
-    $$('#bottom-nav a').forEach((link) => {
+    const bottom = $('#bottom-nav');
+    const bottomPhoto = $('#bottom-nav-photo');
+    if (bottom) bottom.classList.toggle('hidden', photoMode);
+    if (bottomPhoto) bottomPhoto.classList.toggle('hidden', !photoMode);
+    $$('#bottom-nav a, #bottom-nav-photo a').forEach((link) => {
       const active = link.dataset.nav === state.route.name
         || (link.dataset.nav === 'library' && state.route.name === 'module')
         || (link.dataset.nav === 'tasks' && state.route.name === 'downloads');
       link.classList.toggle('on', active);
     });
 
-    const used = s.storage_bytes || 0;
+    const used = photoMode ? (photoStats.pdf_bytes || 0) : (s.storage_bytes || 0);
     const free = (state.health && state.health.disk_free) || 0;
+    if ($('#storage-label')) $('#storage-label').textContent = photoMode ? '写真 PDF' : '媒体库占用';
     $('#storage-used').textContent = fmtBytes(used);
     $('#storage-free').textContent = free ? `磁盘剩余 ${fmtBytes(free)}` : '磁盘剩余 --';
-    $('#storage-eps').textContent = `${s.episodes_done || 0} 集`;
+    $('#storage-eps').textContent = photoMode ? `${photoStats.done || 0} 套已生成` : `${s.episodes_done || 0} 集`;
     const total = used + free;
     $('#storage-fill').style.width = total > 0 ? `${Math.min(100, (used / total) * 100).toFixed(2)}%` : '0%';
     if ($('#module-total')) $('#module-total').textContent = modulesOfGroup(state.group).length;
@@ -447,12 +483,16 @@
   function renderSidebar() {
     const status = (state.stats && state.stats.status) || {};
     const photoMode = state.group === 'photo';
-    const libraryNav = $('.snav[data-nav="library"]');
-    const subsNav = $('.snav[data-nav="subscriptions"]');
-    if (libraryNav) libraryNav.style.display = photoMode ? 'none' : '';
-    if (subsNav) subsNav.style.display = photoMode ? 'none' : '';
+    $$('.snav[data-nav]').forEach((link) => {
+      const groups = NAV_GROUPS[link.dataset.nav] || [];
+      link.style.display = groups.includes(state.group) ? '' : 'none';
+    });
     if ($('#btn-filter')) $('#btn-filter').style.display = photoMode ? 'none' : '';
     if ($('#search-input')) $('#search-input').placeholder = photoMode ? '搜索套图标题 / 标签…' : '搜索标题 / 标签 / 站点 ID…';
+    if ($('#module-head')) $('#module-head').classList.toggle('hidden', photoMode);
+    if ($('#module-list')) $('#module-list').classList.toggle('hidden', photoMode);
+    if ($('#nav-primary-label')) $('#nav-primary-label').textContent = photoMode ? '写真' : '导航';
+    if ($('#nav-tools-label')) $('#nav-tools-label').textContent = photoMode ? '管理' : '工具';
     const statusBox = $('#status-list');
     if (statusBox) {
       statusBox.innerHTML = STATUSES.map((item) => `
@@ -461,16 +501,9 @@
       </button>`).join('');
     }
 
-    // 「演员订阅」只对欧美影视分区有意义
-    const creatorsNav = $('#nav-creators');
-    if (creatorsNav) creatorsNav.style.display = state.group === 'film' ? '' : 'none';
-    // 「重复剧」只对短剧分区有意义：欧美影视不同名去重，同名影片各自独立展示
-    const dupsNav = $('.snav[data-nav="duplicates"]');
-    if (dupsNav) dupsNav.style.display = state.group === 'film' ? 'none' : '';
-
     const byModule = (state.stats && state.stats.by_module) || {};
-    const cross = state.group === 'photo' ? 0 : ((state.stats && state.stats.cross_listed) || 0);
-    const duplicates = state.group === 'photo' ? 0 : ((state.stats && state.stats.duplicates) || 0);
+    const cross = photoMode ? 0 : ((state.stats && state.stats.cross_listed) || 0);
+    const duplicates = photoMode ? 0 : ((state.stats && state.stats.duplicates) || 0);
     $('#module-list').innerHTML = modulesOfGroup(state.group).map((mod) => `
       <button class="smod ${state.module === mod.key ? 'on' : ''}" data-action="set-module" data-module="${mod.key}">
         <span class="ic">${mod.icon}</span><span>${mod.label}</span><i>${byModule[mod.key] || 0}</i>
@@ -3098,7 +3131,142 @@
     setTimeout(() => { loadSubtitleBoard(); }, 20);
   }
 
+  async function renderPhotoSettingsView() {
+    await loadHealth();
+    try { state.settings = (await api(gurl('/settings'))).settings || {}; } catch (_) {}
+    const s = state.settings || {};
+    const health = state.health || {};
+    const free = health.disk_free || 0;
+    $('#view').innerHTML = `
+      <div class="page-head set-head">
+        <div class="ph-main">
+          <h1>写真设置</h1>
+          <p>写真采集 · 秀人网 · PDF 输出。只影响写真分区，不碰短剧和欧美影视。</p>
+        </div>
+        <div class="right">
+          <span class="set-dirty hidden" id="set-dirty"><i></i>未保存</span>
+          <button class="btn ghost hidden" id="set-reset" data-action="settings-reset">撤销</button>
+          <button class="btn pri" data-action="settings-save">保存设置</button>
+        </div>
+      </div>
+
+      <div class="set-layout">
+        <nav class="set-tabs">
+          <button class="on" data-action="set-jump" data-target="set-storage"><b>存储</b><span>PDF 根目录与空间守卫</span></button>
+          <button data-action="set-jump" data-target="set-photo-collect"><b>采集</b><span>并发、分页与批量上限</span></button>
+          <button data-action="set-jump" data-target="set-photo-pdf"><b>PDF</b><span>压缩质量与封面宽度</span></button>
+          <button data-action="set-jump" data-target="set-runtime"><b>运行状态</b><span>依赖、磁盘、版本</span></button>
+        </nav>
+
+        <div class="set-wrap">
+          <section class="panel set-card" id="set-storage">
+            <div class="set-card-head">
+              <div class="set-idx">1</div>
+              <div><h2>存储</h2><p>PDF 落盘位置。实际路径是「根目录 / 写真子目录 / 分类 / 标题.pdf」。</p></div>
+            </div>
+            <div class="set-card-body">
+              <div class="set-grid">
+                <div class="field span2"><label>下载根目录</label>
+                  <div class="field-row">
+                    <input type="text" data-setting="download_root" id="setting-root" value="${h(s.download_root || '')}" placeholder="留空沿用全局默认">
+                    <button class="btn sm" data-action="browse-path">浏览</button>
+                    <button class="btn sm" data-action="check-path">检测</button>
+                  </div>
+                  <div class="help" id="path-check">实际写入：${h(s.download_root || '默认下载目录')}/${h(s.photo_subdir || '写真')}/分类/标题.pdf</div>
+                </div>
+                <div class="field"><label>写真子目录</label>
+                  <input type="text" data-setting="photo_subdir" value="${h(s.photo_subdir || '写真')}" placeholder="写真">
+                  <div class="help">PDF 和保留原图都放在这个子目录下。</div>
+                </div>
+                <div class="field"><label>磁盘最低保留（GB）</label>
+                  <input type="number" min="0" max="200" step="1" data-setting="min_free_gb" value="${h(s.min_free_gb || '3')}">
+                  <div class="help">低于该值停止入队，避免写满 NAS。</div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel set-card" id="set-photo-collect">
+            <div class="set-card-head">
+              <div class="set-idx">2</div>
+              <div><h2>采集</h2><p>一本套图内部并发生效，套图之间仍然串行，避免站点限流。</p></div>
+            </div>
+            <div class="set-card-body">
+              <div class="set-grid">
+                <div class="field"><label>每本图片并发</label>
+                  <input type="number" min="1" max="8" step="1" data-setting="photo_workers" value="${h(s.photo_workers || '4')}">
+                  <div class="help">建议 4；站点抖动时降到 2。</div>
+                </div>
+                <div class="field"><label>扫描默认页数</label>
+                  <input type="number" min="0" max="999" step="1" data-setting="photo_max_pages" value="${h(s.photo_max_pages || '0')}">
+                  <div class="help">0 = 全部分页；定时任务始终只扫最新 1 页。</div>
+                </div>
+                <div class="field"><label>按筛选采集上限</label>
+                  <input type="number" min="1" max="200" step="1" data-setting="photo_batch_limit" value="${h(s.photo_batch_limit || '30')}">
+                  <div class="help">「按当前筛选采集」一次最多入队多少本。</div>
+                </div>
+                <div class="field"><label>扫描后自动入队上限</label>
+                  <input type="number" min="0" max="500" step="1" data-setting="photo_auto_collect_limit" value="${h(s.photo_auto_collect_limit || '50')}">
+                  <div class="help">0 = 不自动入队。</div>
+                </div>
+                <div class="field"><label>保留原图</label>
+                  <select data-setting="photo_keep_images">
+                    <option value="0" ${String(s.photo_keep_images || '0') === '0' ? 'selected' : ''}>关闭（生成 PDF 后删除）</option>
+                    <option value="1" ${String(s.photo_keep_images || '0') === '1' ? 'selected' : ''}>保留（排障用）</option>
+                  </select>
+                  <div class="help">开启后原图放在 PDF 同目录的「标题_images」。</div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel set-card" id="set-photo-pdf">
+            <div class="set-card-head">
+              <div class="set-idx">3</div>
+              <div><h2>PDF</h2><p>逐张按 A4 版心缩放并转 JPEG，页数与图片数不一致会直接判失败。</p></div>
+            </div>
+            <div class="set-card-body">
+              <div class="set-grid">
+                <div class="field"><label>PDF 图片质量</label>
+                  <input type="number" min="60" max="95" step="1" data-setting="photo_pdf_quality" value="${h(s.photo_pdf_quality || '82')}">
+                  <div class="help">越高越清晰，文件也越大；82 适合大部分套图。</div>
+                </div>
+                <div class="field"><label>列表封面宽度</label>
+                  <input type="number" min="300" max="1200" step="50" data-setting="photo_cover_width" value="${h(s.photo_cover_width || '600')}">
+                  <div class="help">只影响列表缩略图，不影响 PDF。</div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel set-card" id="set-runtime">
+            <div class="set-card-head">
+              <div class="set-idx">4</div>
+              <div><h2>运行状态</h2><p>当前版本与磁盘余量。</p></div>
+            </div>
+            <div class="set-card-body">
+              <div class="set-grid">
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.1')}" readonly></div>
+                <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
+                <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
+              </div>
+            </div>
+          </section>
+
+          <div class="set-savebar" id="set-savebar" hidden>
+            <span class="dot"></span>
+            <div class="txt">设置已修改但还没保存</div>
+            <button class="btn ghost" data-action="settings-reset">撤销</button>
+            <button class="btn pri" data-action="settings-save">保存设置</button>
+          </div>
+
+          <p class="foot-note">写真只保存在本地。请遵守站点条款与当地法律法规，不要公开传播下载内容。</p>
+        </div>
+      </div>`;
+  }
+
   async function renderSettingsView() {
+    if (state.group === 'photo') { await renderPhotoSettingsView(); return; }
     await loadHealth();
     try { state.settings = (await api(gurl('/settings'))).settings || {}; } catch (_) {}
     const s = state.settings || {};
@@ -5749,6 +5917,11 @@
       taskTimer = null;
     }
     const r = state.route;
+    // 分区独立：写真只允许套图、任务、定时和设置；短剧/影视也不能串到写真页面。
+    if (r.name !== 'hub' && r.name !== 'photos' && !groupAllowsRoute(state.group, r.name)) {
+      navigate(state.group === 'photo' ? '/photos' : '/library');
+      return;
+    }
     if (r.name === 'hub') {
       renderSidebar();
       await renderHubView();

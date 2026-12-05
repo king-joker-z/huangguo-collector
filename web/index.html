@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>黄果媒体库 · Huangguo Library</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/style.css?v=1.15.0">
+  <link rel="stylesheet" href="/static/style.css?v=1.15.1">
 </head>
 <body>
   <header class="topbar">
@@ -45,19 +45,18 @@
   <div class="layout">
     <aside class="side" id="sidebar">
       <div class="side-head"><b id="group-name">短剧</b><button class="side-link" data-action="open-hub">切换分区</button></div>
-      <div class="side-head sub"><b>模块</b><i id="module-total">0</i></div>
+      <div class="side-head sub" id="module-head"><b>模块</b><i id="module-total">0</i></div>
       <div class="side-modules" id="module-list"></div>
 
-      <div class="side-head"><b>导航</b></div>
+      <div class="side-head"><b id="nav-primary-label">导航</b></div>
       <nav class="side-nav side-primary">
         <a class="snav" data-nav="library" href="#/library"><span class="ic">▦</span><span>媒体库</span></a>
+        <a class="snav" data-nav="photos" href="#/photos"><span class="ic">◫</span><span>写真套图</span><i id="nav-photos"></i></a>
         <a class="snav" data-nav="tasks" href="#/tasks"><span class="ic">◎</span><span>任务中心</span><i id="nav-tasks">0</i></a>
         <a class="snav" data-nav="subscriptions" href="#/subscriptions"><span class="ic">◉</span><span>订阅追更</span><i id="nav-subs">0</i></a>
-        <a class="snav" data-nav="photos" href="#/photos"><span class="ic">◫</span><span>写真采集</span><i id="nav-photos"></i></a>
-        <a class="snav" data-nav="settings" href="#/settings"><span class="ic">⚙</span><span>工具与设置</span></a>
       </nav>
 
-      <div class="side-head"><b>工具</b></div>
+      <div class="side-head"><b id="nav-tools-label">工具</b></div>
       <nav class="side-nav side-more">
         <a class="snav" data-nav="health" href="#/health"><span class="ic">✚</span><span>资产体检</span><i id="nav-health"></i></a>
         <a class="snav" data-nav="downloads" href="#/downloads"><span class="ic">↓</span><span>下载队列</span><i id="nav-downloads"></i></a>
@@ -68,15 +67,16 @@
         <a class="snav" data-nav="schedules" href="#/schedules"><span class="ic">⏱</span><span>定时任务</span></a>
         <a class="snav" data-nav="tags" href="#/tags"><span class="ic">#</span><span>标签管理</span></a>
         <a class="snav" data-nav="creators" href="#/creators" id="nav-creators" style="display:none"><span class="ic">☺</span><span>演员订阅</span><i id="nav-creators-count">0</i></a>
+        <a class="snav" data-nav="settings" href="#/settings"><span class="ic">⚙</span><span>工具与设置</span></a>
       </nav>
 
       <div class="side-foot">
         <div class="storage">
-          <div class="storage-top"><span>媒体库占用</span><b id="storage-used">0 B</b></div>
+          <div class="storage-top"><span id="storage-label">媒体库占用</span><b id="storage-used">0 B</b></div>
           <div class="storage-bar"><span id="storage-fill"></span></div>
           <div class="storage-bottom"><span id="storage-free">磁盘剩余 --</span><span id="storage-eps">0 集</span></div>
         </div>
-        <div class="side-version"><span class="dot online" id="health-dot"></span><span id="health-text">v1.15.0 · 本地服务</span></div>
+        <div class="side-version"><span class="dot online" id="health-dot"></span><span id="health-text">v1.15.1 · 本地服务</span></div>
       </div>
     </aside>
 
@@ -125,8 +125,15 @@
     <a data-nav="settings" href="#/settings"><span>⚙</span><b>设置</b></a>
   </nav>
 
+  <nav class="bottom-nav hidden" id="bottom-nav-photo">
+    <a data-nav="photos" href="#/photos"><span>◫</span><b>写真</b><i id="bnav-photo-pending"></i></a>
+    <a data-nav="tasks" href="#/tasks"><span>◎</span><b>任务</b><i id="bnav-photo-tasks">0</i></a>
+    <a data-nav="schedules" href="#/schedules"><span>⏱</span><b>定时</b></a>
+    <a data-nav="settings" href="#/settings"><span>⚙</span><b>设置</b></a>
+  </nav>
+
   <script src="/static/hls.min.js"></script>
-  <script src="/static/app.js?v=1.15.0"></script>
+  <script src="/static/app.js?v=1.15.1"></script>
 </body>
 </html>
 

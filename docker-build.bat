@@ -1,8 +1,8 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-set IMAGE=jokermelove/huangguo-collector:1.15.0
-set TAR=huangguo-collector-1.15.0.tar
+set IMAGE=jokermelove/huangguo-collector:1.15.1
+set TAR=huangguo-collector-1.15.1.tar
 
 echo Building %IMAGE% ...
 docker build --platform linux/amd64 -t %IMAGE% .
