@@ -42,7 +42,7 @@ class ModuleGroupTests(unittest.TestCase):
     def test_existing_modules_are_in_duanju_group(self):
         self.assertEqual(
             modules_in_group("duanju"),
-            ["original", "duanju", "manju", "yeguo"],
+            ["original", "duanju", "manju", "yeguo", "yz_drama", "yz_swap", "yz_adult"],
         )
         # 欧美影视分区已接入博主影片模块（ph 源）。
         self.assertEqual(modules_in_group("film"), ["ph_creator"])

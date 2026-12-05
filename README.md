@@ -40,6 +40,39 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 1.12.8 新增站点「柚子短剧」（youzidj.com，三个模块）
+
+短剧分区新增一个站点，三个模块同属 `duanju` 分组，和原有短剧一样参与同名去重（同名保留集数最多的版本）。
+
+| 模块 | 站点路径 | 说明 |
+| --- | --- | --- |
+| 柚子短剧 `yz_drama` | `/dramas/` | 按季连载，选集分「01—15 / 16—30」这类区间标签 |
+| 柚子换脸 `yz_swap` | `/ai-face-swap/` | 单集 |
+| 柚子成人 `yz_adult` | `/ai-adult/` | 单集 |
+
+**采集要点**
+
+- 列表：`article.drama-card` → 详情链接取 slug/短 ID，作 `yz_<模块>_<slug>`；标题取 `.drama-card-title`，封面取 `.drama-poster-image`，集数取 `.home-card-episodes-long`（「更新至10集」），标签取 `.drama-card-tags`，角标取 `.home-card-badge`；翻页按 `/page/N/` 取最大页码（短剧 49 页、换脸 4 页、成人 11 页）。
+- 详情：`h1` 作标题，`#drama-synopsis-text` 作简介（去掉「剧情简介」前缀），`.series-context a[href*='/tags/']` 作标签，`aside.drama-season-facts` 取年份/制作形式/平均时长（「约3分钟」→ 每集 180 秒，用于进度估算）。
+- 选集：`a.series-episode-link` 一次就能拿全（区间标签只是前端分组，DOM 里 56 集都在），每集带 `data-episode-number` 和 `data-analytics-video`（播放用的视频 ID）。
+- 多季：`/dramas/<slug>/` 只列季入口时，逐季抓 `season-N/` 再合并成**连续集号**（应用只有 Season 01），标题加「第N季」前缀，避免不同季同集号互相覆盖。
+- 集封面：剧集列表页没有每集封面，集页 `og:image` 才是 `/covers/<视频ID>/<资源ID>.jpg`；下载该集时顺手抓一次并写回 `episodes.cover_url`，已有值就不重复请求。
+
+**播放链路（关键）**
+
+`POST /api/playback/<video_id>?mode=native` 必须先有游客身份，而且播放响应会下发 `eden_play_<视频ID>` / `eden_free_play_<视频ID>` 凭证 Cookie —— 只带 `eden_account` 去拉 m3u8 会 403「播放凭证已过期」。适配器因此：
+
+1. `POST /api/account/bootstrap` 建游客（Cookie 只放内存）；
+2. 播放请求后把**完整 Cookie 串**（含 `eden_play_*`）同步给所有下载线程；
+3. 分片下载走本地缓存（`download_stream`）：master → 按画质选变体 → init + 分片 4 路并发、断点续传、坏片魔数校验、写 `local.m3u8` 前体检，失败自动重新取凭证再续传。
+
+**实测**
+
+- 短剧《好呻吟》S01E01：108 个分片 / 215.3 秒，下载 14.3 秒，ffmpeg 合并返回 0，成片 74.5 MB。
+- 多季剧《花田里犯的错》：2 季 20 集合并为 1—20 连续集号，第 20 集播放地址正常。
+- 换脸单集（应用内真实下载）：465.9 MB 落盘，Season 01 目录、`-thumb.jpg`、`.nfo` 齐全。
+- 换脸模块扫描 1 页：24 部入库、24 部详情成功、0 错误；单测全量 **204 通过**（新增 12 例）。
+
 ## 1.12.7 修「trun track id unknown, no tfhd was found」（换画质复用旧分片缓存）
 
 某集 1080p 失败后回退 720p，依旧报 `error reading header` + `local.m3u8: Invalid data found`。根因不是片源，是缓存目录被复用：分片目录名里没有画质（`{站点}_{集}_segs`），失败时又会保住分片便于续传，于是 720p 直接拿 1080p 留下的 `init.mp4` 和新分片拼在一起，moov 里的 track id 对不上，ffmpeg 只能报 `no tfhd was found`。

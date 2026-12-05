@@ -25,6 +25,9 @@ TAB_VARIANTS = {
     "duanju": [("latest", "最近更新"), ("hot", "当前热播"), ("random", "精选推荐")],
     "manju": [("latest", "最近更新"), ("hot", "当前热播"), ("random", "精选推荐")],
     "yeguo": [("latest", "全部剧集")],
+    "yz_drama": [("latest", "全部短剧")],
+    "yz_swap": [("latest", "全部换脸")],
+    "yz_adult": [("latest", "全部视频")],
 }
 
 

@@ -291,7 +291,7 @@ def translation_hash(source_text: str, target: str) -> str:
     return hashlib.sha1(f"{target}\x00{source_text}".encode("utf-8")).hexdigest()
 
 
-MODULE_ORDER = ("original", "duanju", "manju", "yeguo")
+MODULE_ORDER = ("original", "duanju", "manju", "yeguo", "yz_drama", "yz_swap", "yz_adult")
 
 # 参与同名去重的模块（短剧分区）。欧美影视等其它分区的剧集一律独立展示，
 # 即使与其它影片同名也不会被标记为重复。

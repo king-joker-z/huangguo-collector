@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "1.12.7"
+VERSION = "1.12.8"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -22,6 +22,7 @@ DB_PATH = DATA_DIR / "huangguo.db"
 
 SITE_BASE = "https://huangguoai.com"
 YEGUO_BASE = "https://yeguodj.com"
+YOUZI_BASE = "https://youzidj.com"
 # 欧美影视分区使用可配置的博主页站点（Pornhub 风格：#getAvatar 头像 +
 # ul/li 视频卡 + viewkey 详情页 + mediaDefinitions 下载链接）。
 # 真实地址在设置页填写（film/ph_base），默认为空表示「未配置」。
@@ -34,6 +35,7 @@ USER_AGENT = (
 SOURCES = {
     "huangguo": {"label": "黄果", "base": SITE_BASE},
     "yeguo": {"label": "野果", "base": YEGUO_BASE},
+    "youzi": {"label": "柚子", "base": YOUZI_BASE},
     "ph": {"label": "欧美站", "base": PH_DEFAULT_BASE},
 }
 
@@ -94,6 +96,33 @@ MODULES = {
         "source": "yeguo",
         "group": "duanju",
         "media_type": "tv",  # tv | movie
+    },
+    "yz_drama": {
+        "label": "柚子短剧",
+        "icon": "🍊",
+        "base": "/dramas/",
+        "desc": "柚子 AI 短剧（按季合并集号）",
+        "source": "youzi",
+        "group": "duanju",
+        "media_type": "tv",
+    },
+    "yz_swap": {
+        "label": "柚子换脸",
+        "icon": "🎭",
+        "base": "/ai-face-swap/",
+        "desc": "柚子 AI 换脸单集",
+        "source": "youzi",
+        "group": "duanju",
+        "media_type": "tv",
+    },
+    "yz_adult": {
+        "label": "柚子成人",
+        "icon": "🔞",
+        "base": "/ai-adult/",
+        "desc": "柚子 AI 成人视频单集",
+        "source": "youzi",
+        "group": "duanju",
+        "media_type": "tv",
     },
     "ph_creator": {
         "label": "博主影片",
