@@ -434,7 +434,7 @@
       updateCoverBanner(data.covers);
       updateTranslateBanner(data.translate);
       updateFailureBanner(data.summary);
-      if (state.route.name === 'downloads') updateTaskRows(data.tasks || []);
+      if (state.route.name === 'downloads') refreshQueueLive();
       if (state.route.name === 'drama' && state.detail) {
         const activeForDetail = (data.tasks || []).filter((t) => Number(t.drama_id) === Number(state.detail.id));
         activeForDetail.forEach((task) => updateEpisodeTile(task.ep, task.state));
@@ -1091,137 +1091,356 @@
   }
 
   // ---------------------------------------------------------------- downloads
+  // 队列页的结构：状态卡片（点一下切分页）+ 吸顶工具条（搜索/排序/批量）+ 分页列表。
+  // 关键点：失败永远单独成页并在进入时优先展示，几百条排队也不会把它顶到看不见。
+  const QUEUE_TAB_STATE = { active: 'downloading,queued', failed: 'failed', all: 'all' };
+  const QUEUE_STATE_LABEL = {
+    downloading: '下载中', queued: '排队中', failed: '失败', done: '完成', canceled: '已取消',
+  };
+  let queueToken = 0;
+  let queueLiveAt = 0;
+
+  function queueState() {
+    if (!state.queue) {
+      state.queue = {
+        tab: 'active', q: '', sort: 'auto', page: 1, pageSize: 50,
+        total: 0, counts: {}, summary: {}, items: [], rendered: '',
+      };
+    }
+    return state.queue;
+  }
+
+  function queueParams(tab) {
+    const q = queueState();
+    const params = new URLSearchParams({
+      limit: String(q.pageSize),
+      offset: String((q.page - 1) * q.pageSize),
+      q: q.q,
+      sort: q.sort,
+    });
+    if (state.group) params.set('group', state.group);
+    if (tab !== 'done') params.set('state', QUEUE_TAB_STATE[tab] || 'all');
+    return params.toString();
+  }
+
   async function renderDownloadsView() {
-    const token = ++renderToken;
+    const q = queueState();
+    q.q = '';
+    q.sort = 'auto';
+    q.page = 1;
+    q.rendered = '';
     $('#view').innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
+    // 先探一次计数，再决定落在哪一页：有失败就直接开在失败页，绝不让它被排队埋掉
     try {
-      const [tasksRes, historyRes] = await Promise.all([
-        api(gurl('/tasks?state=downloading,queued,failed&limit=500')),
-        api(gurl('/history')),
-      ]);
-      if (token !== renderToken) return;
-      state.tasks = tasksRes.tasks || [];
-      state.history = historyRes.items || [];
-      renderDownloads();
+      const probe = await api(`/tasks?limit=1&state=all${state.group ? `&group=${encodeURIComponent(state.group)}` : ''}`);
+      q.counts = probe.counts || {};
+      q.summary = probe.summary || {};
+    } catch (_) {}
+    q.tab = Number(q.counts.failed) > 0 ? 'failed' : 'active';
+    await loadQueuePage(true);
+  }
+
+  async function loadQueuePage(initial = false) {
+    const q = queueState();
+    const token = ++queueToken;
+    try {
+      const res = await api(`/${q.tab === 'done' ? 'history' : 'tasks'}?${queueParams(q.tab)}`);
+      if (token !== queueToken) return;
+      applyQueueData(res);
+      if (initial || !$('#queue-list')) renderQueueShell();
+      else { renderQueueList(); updateQueueTiles(); }
     } catch (err) {
-      if (token === renderToken) $('#view').innerHTML = emptyHTML('下载队列加载失败', err.message, '重试', 'reload');
+      if (token !== queueToken) return;
+      if (initial || !$('#queue-list')) {
+        $('#view').innerHTML = emptyHTML('下载队列加载失败', err.message, '重试', 'queue-reload');
+      } else {
+        toast(err.message, 'err');
+      }
     }
   }
 
-  function summaryNumbers(s) {
-    return {
-      downloading: Number(s && s.downloading) || 0,
-      queued: Number(s && s.queued) || 0,
-      done: Number(s && s.done) || 0,
-      failed: Number(s && s.failed) || 0,
-    };
+  function applyQueueData(res) {
+    const q = queueState();
+    const isDone = q.tab === 'done';
+    q.items = (isDone ? res.items : res.tasks) || [];
+    q.total = Number(res.total) || 0;
+    if (isDone) {
+      state.history = q.items;
+    } else {
+      q.counts = res.counts || {};
+      q.summary = res.summary || q.summary || {};
+      state.tasks = q.items;
+    }
+    q.rendered = queueSignature(q.items);
   }
 
-  function updateSummaryCounts(s) {
-    const nums = summaryNumbers(s);
-    const set = (id, value) => { const el = document.getElementById(id); if (el) el.textContent = value; };
-    set('sum-downloading', nums.downloading);
-    set('sum-queued', nums.queued);
-    set('sum-done', nums.done);
-    set('sum-failed', nums.failed);
-    set('sum-workers', (s && s.workers) || 0);
-    const paused = !!(s && s.paused);
-    set('sum-state', paused ? '已暂停' : '运行中');
-    const stateEl = document.getElementById('sum-state');
-    if (stateEl) stateEl.className = paused ? 'warn' : 'ok';
+  function queueSignature(items) {
+    const q = queueState();
+    return items.map((it) => (q.tab === 'done' ? `${it.drama_id}:${it.ep}` : `${it.id}:${it.state}`)).join(',');
   }
 
-  function renderDownloads() {
-    const tasks = state.tasks;
-    const active = tasks.filter((t) => t.state === 'downloading' || t.state === 'queued');
-    const failed = tasks.filter((t) => t.state === 'failed');
-    const summary = { ...(state.activity.summary || {}) };
+  function queueDoneTotal() {
+    const q = queueState();
+    return Number((state.stats || {}).episodes_done) || (q.tab === 'done' ? q.total : 0);
+  }
+
+  function queueTilesHTML() {
+    const q = queueState();
+    const c = q.counts || {};
+    const downloading = Number(c.downloading) || 0;
+    const queued = Number(c.queued) || 0;
+    const failed = Number(c.failed) || 0;
+    const canceled = Number(c.canceled) || 0;
+    const doneTotal = queueDoneTotal();
+    const storage = fmtBytes(Number((state.stats || {}).storage_bytes) || 0);
+    const tile = (key, icon, num, label, sub, extra = '') => `
+      <button class="q-tile ${q.tab === key ? 'on' : ''} ${extra}" data-action="q-tab" data-tab="${key}">
+        <span class="q-tile-top"><span class="q-ico">${icon}</span><b class="q-num">${num}</b></span>
+        <span class="q-label">${label}</span>
+        <span class="q-sub">${sub}</span>
+      </button>`;
+    return tile('active', '↓', downloading + queued, '进行中', `${downloading} 下载 · ${queued} 排队`)
+      + tile('failed', '!', failed, '失败', failed ? '需要处理，点进去重试' : '没有失败任务', failed ? 'danger' : '')
+      + tile('done', '✓', doneTotal, '已完成', `累计 ${doneTotal} 集${doneTotal ? ` · ${storage}` : ''}`)
+      + tile('all', '≡', Number(c.all) || 0, '全部任务', canceled ? `含 ${canceled} 个已取消` : '队列全部记录');
+  }
+
+  function queueBulkHTML() {
+    const q = queueState();
+    const failed = Number((q.counts || {}).failed) || 0;
+    if (q.tab === 'failed') {
+      if (!failed) return '';
+      return '<button class="btn sm pri" data-action="retry-all-failed">↻ 重试全部失败</button>'
+        + '<button class="btn sm ghost" data-action="clear-failed">清理失败记录</button>';
+    }
+    if (q.tab === 'all') {
+      return '<button class="btn sm ghost" data-action="tasks-clear">清理已完成记录</button>';
+    }
+    return '';
+  }
+
+  function queueAlertHTML() {
+    const q = queueState();
+    const failed = Number((q.counts || {}).failed) || 0;
+    if (!failed || q.tab === 'failed') return '';
+    return `<button class="q-alert" data-action="q-tab" data-tab="failed">
+      <span class="q-alert-dot"></span><b>${failed}</b> 个任务下载失败，点这里查看并重试<span class="q-alert-go">→</span>
+    </button>`;
+  }
+
+  function updateQueueTiles() {
+    const tiles = $('#q-tiles');
+    if (tiles) tiles.innerHTML = queueTilesHTML();
+    const bulk = $('#q-bulk');
+    if (bulk) bulk.innerHTML = queueBulkHTML();
+    const alert = $('#q-alert');
+    if (alert) alert.innerHTML = queueAlertHTML();
+    updateQueueToggleLabel();
+  }
+
+  function updateQueueToggleLabel() {
+    const btn = document.querySelector('[data-action="queue-toggle"]');
+    if (!btn) return;
+    const paused = !!((queueState().summary || {}).paused);
+    btn.textContent = paused ? '▶ 继续队列' : 'Ⅱ 暂停队列';
+    btn.classList.toggle('pri', paused);
+  }
+
+  function renderQueueShell() {
+    const q = queueState();
+    const summary = q.summary || (state.activity && state.activity.summary) || {};
     $('#view').innerHTML = `
-      <div class="page-head"><h1>下载队列</h1><p>实时进度、失败重试与历史</p>
+      <div class="page-head queue-head">
+        <h1>下载队列</h1><p>进行中、失败与历史分开看，失败永远排在最前</p>
         <div class="right">
-          <button class="btn sm" data-action="queue-toggle">${summary.paused ? '▶ 继续队列' : 'Ⅱ 暂停队列'}</button>
-          ${failed.length ? '<button class="btn sm pri" data-action="retry-all-failed">重试全部失败</button><button class="btn sm ghost" data-action="clear-failed">清理失败</button>' : ''}
-          <button class="btn sm ghost" data-action="tasks-clear">清除已完成</button>
-        </div></div>
-      <div class="summary-row">
-        <span class="${summary.paused ? 'warn' : 'ok'}" id="sum-state">${summary.paused ? '已暂停' : '运行中'}</span>
-        <span class="warn">下载中 <b id="sum-downloading">${summary.downloading || 0}</b></span>
-        <span>排队 <b id="sum-queued">${summary.queued || 0}</b></span>
-        <span class="ok">完成 <b id="sum-done">${summary.done || 0}</b></span>
-        <span class="${summary.failed ? 'accent' : ''}">失败 <b id="sum-failed">${summary.failed || 0}</b></span>
-        <span>并发 <b id="sum-workers">${summary.workers || 0}</b> 路</span>
+          <button class="btn sm ${summary.paused ? 'pri' : ''}" data-action="queue-toggle">${summary.paused ? '▶ 继续队列' : 'Ⅱ 暂停队列'}</button>
+          <button class="btn sm ghost" data-action="queue-reload">刷新</button>
+        </div>
       </div>
-      <div id="downloads-live">${sectionActive(active)}${sectionFailed(failed)}</div>
-      <div class="section-title">最近完成 <span class="count">${state.history.length} 条</span></div>
-      ${state.history.length ? state.history.map(historyRow).join('') : '<div class="tag-empty">暂无下载记录</div>'}`;
+      <div class="q-tiles" id="q-tiles">${queueTilesHTML()}</div>
+      <div class="q-toolbar">
+        <label class="q-search"><span>⌕</span><input id="q-search" type="search" placeholder="搜索剧名或站点 ID…" value="${h(q.q)}" autocomplete="off"><button class="clr" data-action="q-search-clear" title="清空">×</button></label>
+        <select class="select" id="q-sort">
+          <option value="auto" ${q.sort === 'auto' ? 'selected' : ''}>智能排序：失败优先</option>
+          <option value="new" ${q.sort === 'new' ? 'selected' : ''}>最新任务在前</option>
+          <option value="title" ${q.sort === 'title' ? 'selected' : ''}>按剧名排序</option>
+        </select>
+        <div class="q-bulk" id="q-bulk">${queueBulkHTML()}</div>
+      </div>
+      <div id="q-alert">${queueAlertHTML()}</div>
+      <div class="q-list" id="queue-list"></div>
+      <div class="pager" id="q-pager"></div>`;
+    renderQueueList();
+    updateQueuePager();
+    bindQueueSearch();
   }
 
-  function sectionActive(active) {
-    return `<div class="section-title">队列 <span class="count">${active.length} 个任务</span></div>
-      ${active.length ? `<div class="task-list">${active.map(taskRow).join('')}</div>` : '<div class="tag-empty">队列空闲 · <a href="#/library">去媒体库选择剧集下载</a></div>'}`;
+  function bindQueueSearch() {
+    const input = $('#q-search');
+    if (!input) return;
+    const apply = () => {
+      queueState().q = input.value.trim();
+      queueState().page = 1;
+      loadQueuePage();
+    };
+    input.addEventListener('input', debounce(apply, 320));
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') { event.preventDefault(); apply(); }
+    });
   }
 
-  function sectionFailed(failed) {
-    if (!failed.length) return '';
-    return `<div class="section-title">失败 <span class="count">${failed.length}</span></div>
-      <div class="task-list">${failed.map((t) => taskRow(t, true)).join('')}</div>`;
+  function queueEmptyHTML() {
+    const q = queueState();
+    if (q.q) return emptyHTML('没有匹配的任务', `没找到和「${q.q}」相关的队列记录。`, '清空搜索', 'q-search-reset');
+    if (q.tab === 'failed') return emptyHTML('没有失败任务', '所有任务都跑通了，队列很干净。', '', '');
+    if (q.tab === 'done') return emptyHTML('还没有已完成的分集', '下载完成的集会按时间倒序列在这里。', '去媒体库', 'open-library');
+    if (q.tab === 'all') return emptyHTML('队列里没有任务', '去媒体库挑剧集开始下载，任务会出现在这里。', '去媒体库', 'open-library');
+    return emptyHTML('队列空闲', '没有正在下载或排队的任务。', '去媒体库', 'open-library');
   }
 
-  function taskRow(task, failed = false) {
-    const progress = Number(task.progress) || 0;
+  function renderQueueList() {
+    const q = queueState();
+    const list = $('#queue-list');
+    if (!list) return;
+    const items = q.items || [];
+    if (!items.length) {
+      list.innerHTML = queueEmptyHTML();
+      updateQueuePager();
+      return;
+    }
+    let html = '';
+    let lastState = '';
+    items.forEach((item, index) => {
+      if (q.tab === 'all') {
+        const st = String(item.state || 'done');
+        if (st !== lastState) { html += queueGroupHTML(st); lastState = st; }
+      }
+      html += q.tab === 'done' ? historyRow(item) : taskRow(item, index);
+    });
+    const anchor = window.scrollY;
+    list.innerHTML = html;
+    if (anchor) window.scrollTo(0, anchor);
+    updateQueuePager();
+  }
+
+  function queueGroupHTML(st) {
+    const q = queueState();
+    const n = Number((q.counts || {})[st]) || 0;
+    return `<div class="q-group ${st}"><span>${QUEUE_STATE_LABEL[st] || st}</span><i>${n} 个任务</i></div>`;
+  }
+
+  function queueMetaHTML(task, st, index) {
+    const q = queueState();
+    const bits = [`第 ${task.ep} 集`, moduleLabel(task.module), QUALITY_LABEL[task.quality] || task.quality || ''];
+    if (st === 'downloading' && task.started_at) bits.push(`开始于 ${shortTime(task.started_at)}`);
+    if ((st === 'done' || st === 'canceled') && task.finished_at) bits.push(shortTime(task.finished_at));
+    const body = bits.filter(Boolean).map((bit) => `<span>${h(bit)}</span>`).join('<i>·</i>');
+    if (st === 'failed') {
+      const line = String(task.error || '').split('\n').map((s) => s.trim()).filter(Boolean).slice(-1)[0] || '未知错误';
+      return `<div class="q-meta">${body}<i>·</i><button class="q-err" data-action="task-error" data-id="${task.id}" title="${h(task.error || '')}">${h(line.slice(0, 90))}</button></div>`;
+    }
+    return `<div class="q-meta">${body}</div>`;
+  }
+
+  function queueOps(task, st) {
+    if (st === 'failed') {
+      return `<button class="btn sm pri" data-action="task-retry" data-id="${task.id}" data-drama="${task.drama_id}" data-ep="${task.ep}" title="重新下载这一集">↻ 重试</button>`
+        + `<button class="q-icon" data-action="task-error" data-id="${task.id}" title="查看完整错误">ⓘ</button>`
+        + `<button class="q-icon danger" data-action="task-delete" data-id="${task.id}" title="移除这条失败记录">✕</button>`;
+    }
+    if (st === 'downloading' || st === 'queued') {
+      return `<button class="btn sm ghost" data-action="task-cancel" data-id="${task.id}" title="取消这一集">取消</button>`;
+    }
+    return `<button class="q-icon" data-action="open-detail" data-id="${task.drama_id}" title="打开详情">ⓘ</button>`
+      + `<button class="q-icon" data-action="task-retry" data-id="${task.id}" data-drama="${task.drama_id}" data-ep="${task.ep}" title="重新下载">↻</button>`;
+  }
+
+  function taskRow(task, index) {
+    const st = String(task.state || 'queued');
+    const progress = Math.max(0, Math.min(100, Number(task.progress) || 0));
     const speed = Number(task.speed) || 0;
-    const stateText = failed ? (task.error || '失败') : task.state === 'queued' ? '排队中' : '下载中';
-    return `<div class="task" data-task-id="${task.id}">
-      <div class="task-icon">${failed ? '!' : '↓'}</div>
-      <div class="task-main">
-        <div class="task-title">${h(task.drama_title || '')} <span style="color:var(--dim)">· 第 ${task.ep} 集</span></div>
-        <div class="task-sub ${failed ? 'task-error-link' : ''}" ${failed ? `data-action="task-error" data-id="${task.id}" title="${h(task.error || '')}"` : ''}>${h(stateText)} · ${h(QUALITY_LABEL[task.quality] || task.quality || '')}</div>
-        <div class="task-bar ${progress >= 100 ? 'done' : ''}"><span style="width:${progress}%"></span></div>
-      </div>
-      <div class="task-state">${failed ? '—' : progress.toFixed(0) + '%'}</div>
-      <div class="task-size">${fmtBytes(task.size || 0)}</div>
-      <div class="task-size">${failed ? '' : speed ? fmtBytes(speed) + '/s' : ''}</div>
-      <button class="icon" data-action="${failed ? 'task-retry' : 'task-cancel'}" data-id="${task.id}" data-drama="${task.drama_id}" data-ep="${task.ep}" title="${failed ? '重试' : '取消'}">${failed ? '↻' : '×'}</button>
+    const pct = st === 'done' ? 100 : progress;
+    const pos = (queueState().page - 1) * queueState().pageSize + index + 1;
+    let bar;
+    if (st === 'failed') bar = '<span class="q-prog-na">等待重试</span>';
+    else if (st === 'queued') {
+      bar = `<span class="q-queue-pos">${queueState().tab === 'active' ? `队列第 ${pos} 位` : '等待中'}</span>`;
+    } else {
+      bar = `<div class="q-bar ${st === 'done' ? 'done' : ''}"><span style="width:${pct}%"></span></div><b class="q-pct">${pct.toFixed(0)}%</b>`;
+    }
+    return `<div class="qrow ${st}" data-task-id="${task.id}">
+      <span class="q-badge ${st}">${QUEUE_STATE_LABEL[st] || st}</span>
+      <div class="q-main"><a class="q-title" href="#/drama/${task.drama_id}">${h(task.drama_title || '')}</a>${queueMetaHTML(task, st, index)}</div>
+      <div class="q-prog">${bar}</div>
+      <div class="q-size">${task.size ? fmtBytes(task.size) : '—'}</div>
+      <div class="q-speed">${st === 'downloading' && speed ? `${fmtBytes(speed)}/s` : ''}</div>
+      <div class="q-ops">${queueOps(task, st)}</div>
     </div>`;
   }
 
   function historyRow(item) {
-    return `<div class="task" style="grid-template-columns:32px minmax(0,1fr) 86px 66px 30px">
-      <div class="task-icon" style="color:var(--ok)">✓</div>
-      <div class="task-main"><div class="task-title">${h(item.title)} <span style="color:var(--dim)">· 第 ${item.ep} 集</span></div>
-        <div class="task-sub">${h(item.downloaded_at || '')}</div></div>
-      <div class="task-size">${fmtBytes(item.file_size || 0)}</div>
-      <div class="task-size">第 ${item.ep} 集</div>
-      <button class="icon" data-action="open-detail" data-id="${item.drama_id}" title="详情">ⓘ</button>
+    return `<div class="qrow done history">
+      <span class="q-badge done">完成</span>
+      <div class="q-main"><a class="q-title" href="#/drama/${item.drama_id}">${h(item.title)}</a>
+        <div class="q-meta"><span>第 ${item.ep} 集</span><i>·</i><span>${h(moduleLabel(item.module))}</span>${item.downloaded_at ? `<i>·</i><span>${h(shortTime(item.downloaded_at))}</span>` : ''}</div></div>
+      <div class="q-prog"><div class="q-bar done"><span style="width:100%"></span></div></div>
+      <div class="q-size">${item.file_size ? fmtBytes(item.file_size) : '—'}</div>
+      <div class="q-speed"></div>
+      <div class="q-ops"><button class="q-icon" data-action="open-detail" data-id="${item.drama_id}" title="打开详情">ⓘ</button></div>
     </div>`;
   }
 
-  function updateTaskRows(tasks) {
-    const live = $('#downloads-live');
-    if (!live) return;
-    const activeNow = (state.tasks || []).filter((t) => t.state === 'downloading' || t.state === 'queued');
-    // 只在队列成员变化时重画「队列」区，绝不重画整页：避免超过 400 条时每轮轮询都闪一下
-    const sameSet = activeNow.length === tasks.length
-      && tasks.every((t) => activeNow.some((old) => String(old.id) === String(t.id)));
-    if (!sameSet) {
-      const failed = (state.tasks || []).filter((t) => t.state === 'failed');
-      state.tasks = [...tasks, ...failed];
-      live.innerHTML = sectionActive(tasks) + sectionFailed(failed);
-      updateSummaryCounts(state.activity.summary);
-      return;
-    }
-    tasks.forEach((task) => {
-      const row = document.querySelector(`.task[data-task-id="${task.id}"]`);
+  function updateQueuePager() {
+    const el = $('#q-pager');
+    if (!el) return;
+    const q = queueState();
+    const pages = Math.max(1, Math.ceil(q.total / q.pageSize));
+    if (q.page > pages) q.page = pages;
+    const btn = (p, label, disabled = false, active = false) =>
+      `<button data-action="q-page" data-page="${p}" ${disabled ? 'disabled' : ''} class="${active ? 'active' : ''}">${label}</button>`;
+    const nums = [];
+    for (let i = Math.max(1, q.page - 2); i <= Math.min(pages, q.page + 2); i++) nums.push(i);
+    const unit = q.tab === 'done' ? '集' : '条';
+    el.innerHTML = `${btn(1, '«', q.page <= 1)}${btn(q.page - 1, '‹', q.page <= 1)}`
+      + nums.map((n) => btn(n, n, false, n === q.page)).join('')
+      + `${btn(q.page + 1, '›', q.page >= pages)}${btn(pages, '»', q.page >= pages)}`
+      + `<span class="info">共 ${q.total} ${unit} · ${q.page}/${pages} 页</span>`
+      + `<select class="select sm" id="q-size">${[50, 100, 200].map((n) => `<option value="${n}" ${q.pageSize === n ? 'selected' : ''}>${n} 条/页</option>`).join('')}</select>`;
+  }
+
+  function patchQueueRows(items) {
+    items.forEach((task) => {
+      const row = document.querySelector(`.qrow[data-task-id="${task.id}"]`);
       if (!row) return;
-      const bar = row.querySelector('.task-bar span');
-      if (bar) bar.style.width = `${Number(task.progress) || 0}%`;
-      const stateEl = row.querySelector('.task-state');
-      if (stateEl) stateEl.textContent = `${(Number(task.progress) || 0).toFixed(0)}%`;
-      const sizes = row.querySelectorAll('.task-size');
-      if (sizes[0]) sizes[0].textContent = fmtBytes(task.size || 0);
-      if (sizes[1]) sizes[1].textContent = task.speed ? fmtBytes(task.speed) + '/s' : '';
+      const pct = Math.max(0, Math.min(100, Number(task.progress) || 0));
+      const bar = row.querySelector('.q-bar span');
+      if (bar) bar.style.width = `${task.state === 'done' ? 100 : pct}%`;
+      const pctEl = row.querySelector('.q-pct');
+      if (pctEl) pctEl.textContent = task.state === 'queued' ? '排队' : `${pct.toFixed(0)}%`;
+      const sizeEl = row.querySelector('.q-size');
+      if (sizeEl) sizeEl.textContent = task.size ? fmtBytes(task.size) : '—';
+      const speedEl = row.querySelector('.q-speed');
+      if (speedEl) speedEl.textContent = task.state === 'downloading' && Number(task.speed) ? `${fmtBytes(task.speed)}/s` : '';
     });
-    updateSummaryCounts(state.activity.summary);
+  }
+
+  // 轮询只做增量：成员没变就只改进度条/体积/速度，避免整页每两秒重画一次
+  async function refreshQueueLive(force = false) {
+    const q = queueState();
+    if (state.route.name !== 'downloads' || document.hidden || !$('#queue-list')) return;
+    if (!force && Date.now() - queueLiveAt < 1200) return;
+    queueLiveAt = Date.now();
+    const token = ++queueToken;
+    try {
+      const res = await api(`/${q.tab === 'done' ? 'history' : 'tasks'}?${queueParams(q.tab)}`);
+      if (token !== queueToken || state.route.name !== 'downloads') return;
+      const prevSig = q.rendered;
+      const prevTotal = q.total;
+      applyQueueData(res);
+      updateQueueTiles();
+      if (q.rendered !== prevSig || q.total !== prevTotal) renderQueueList();
+      else { patchQueueRows(q.items); updateQueuePager(); }
+    } catch (_) {}
   }
 
   // ------------------------------------------------------------------ updates
@@ -3549,14 +3768,22 @@
         break;
       }
       case 'task-cancel':
-        try { await api(`/tasks/${id}/cancel`, { method: 'POST' }); toast('已请求取消', 'ok'); refreshActivity(); }
-        catch (err) { toast(err.message, 'err'); }
+        try {
+          await api(`/tasks/${id}/cancel`, { method: 'POST' });
+          toast('已请求取消', 'ok');
+          refreshActivity();
+          refreshQueueLive(true);
+        } catch (err) { toast(err.message, 'err'); }
         break;
       case 'retry-all-failed': {
         try {
           const res = await api(gurl('/tasks/retry-failed'), { method: 'POST' });
           toast(res.message || '已重新入队', 'ok');
-          await renderDownloadsView();
+          const q = queueState();
+          q.tab = 'active';   // 重试后任务变成排队，直接切到进行中看进度
+          q.page = 1;
+          await loadQueuePage(true);
+          refreshActivity();
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
@@ -3565,21 +3792,73 @@
         try {
           await api('/tasks/clear', { method: 'POST', body: { states: ['failed'], group: state.group } });
           toast('已清理失败记录', 'ok');
-          await renderDownloadsView();
+          await loadQueuePage(true);
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
+      case 'task-delete': {
+        try {
+          await api('/tasks/clear', { method: 'POST', body: { states: ['failed'], ids: [Number(id)] } });
+          toast('已移除这条失败记录', 'ok');
+          queueState().rendered = '';
+          await loadQueuePage();
+          refreshActivity();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'q-tab': {
+        const tab = String(el.dataset.tab || '');
+        if (!QUEUE_TAB_STATE[tab] && tab !== 'done') break;
+        const q = queueState();
+        if (q.tab === tab) break;
+        q.tab = tab;
+        q.page = 1;
+        await loadQueuePage(true);
+        break;
+      }
+      case 'q-page': {
+        const page = Math.max(1, Number(el.dataset.page) || 1);
+        const q = queueState();
+        if (q.page === page) break;
+        q.page = page;
+        await loadQueuePage();
+        $('#q-tiles') && window.scrollTo({ top: $('#q-tiles').offsetTop - 70, behavior: 'smooth' });
+        break;
+      }
+      case 'q-search-clear':
+      case 'q-search-reset': {
+        queueState().q = '';
+        queueState().page = 1;
+        const input = $('#q-search');
+        if (input) input.value = '';
+        await loadQueuePage();
+        break;
+      }
+      case 'queue-reload':
+        queueLiveAt = 0;
+        await loadQueuePage();
+        break;
       case 'task-error': {
         const task = (state.tasks || []).find((t) => Number(t.id) === Number(el.dataset.id));
         if (!task) break;
+        state.copyText = task.error || '';
         openModal(`
           ${modalHead('下载失败')}
           <div class="mbody">
             <div class="task-error-title">${h(task.drama_title || '')} · 第 ${task.ep} 集</div>
             <pre class="task-error-box">${h(task.error || '未知错误')}</pre>
           </div>
-          <div class="mfoot"><button class="btn pri" data-close>关闭</button></div>
+          <div class="mfoot"><button class="btn" data-action="copy-text">复制错误</button><button class="btn pri" data-close>关闭</button></div>
         `);
+        break;
+      }
+      case 'copy-text': {
+        try {
+          await navigator.clipboard.writeText(state.copyText || '');
+          toast('错误信息已复制', 'ok');
+        } catch (_) {
+          toast('复制失败，请手动选择文本', 'err');
+        }
         break;
       }
       case 'task-retry': {
@@ -3589,6 +3868,7 @@
           await api(`/dramas/${dramaId}/download`, { method: 'POST', body: { scope: 'eps', eps: [ep], quality: state.quality, force: true } });
           toast('已重新加入队列', 'ok');
           refreshActivity();
+          refreshQueueLive(true);
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
@@ -3598,14 +3878,19 @@
           const res = await api(paused ? '/downloads/resume' : '/downloads/pause', { method: 'POST' });
           toast(res.message || (paused ? '已继续队列' : '已暂停队列'), 'ok');
           await refreshActivity();
-          await renderDownloadsView();
+          queueLiveAt = 0;
+          await loadQueuePage();
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
       case 'tasks-clear':
         await api('/tasks/clear', { method: 'POST', body: { group: state.group } });
         toast('已清理任务记录', 'ok');
-        renderDownloadsView();
+        queueLiveAt = 0;
+        await loadQueuePage(true);
+        break;
+      case 'open-library':
+        navigate('/library');
         break;
       case 'exclude-tag': {
         const input = $('#exclude-tag-input');
@@ -3728,7 +4013,15 @@
   });
 
   document.addEventListener('change', (event) => {
-    if (event.target.id === 'sort-filter') {
+    if (event.target.id === 'q-sort') {
+      queueState().sort = event.target.value;
+      queueState().page = 1;
+      loadQueuePage();
+    } else if (event.target.id === 'q-size') {
+      queueState().pageSize = Number(event.target.value) || 50;
+      queueState().page = 1;
+      loadQueuePage();
+    } else if (event.target.id === 'sort-filter') {
       state.sort = event.target.value; state.page = 1; loadLibrary();
     } else if (event.target.id === 'actor-filter') {
       state.actor = event.target.value; state.page = 1;

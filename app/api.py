@@ -1039,11 +1039,18 @@ def logs_tail(lines: int = 300):
 
 # ---------------------------------------------------------------------- tasks
 @router.get("/tasks")
-def tasks(state: str = "all", limit: int = 300, group: str = ""):
+def tasks(state: str = "all", limit: int = 300, group: str = "", offset: int = 0,
+          q: str = "", sort: str = "auto"):
     states = None if state == "all" else [s for s in state.split(",") if s]
+    limit = max(1, min(int(limit or 50), 1000))
+    offset = max(0, int(offset or 0))
     return ok(
-        tasks=db.list_tasks(states, limit, group=group),
+        tasks=db.list_tasks(states, limit, group=group, offset=offset, q=q, sort=sort),
+        total=db.count_tasks(states, group=group, q=q),
+        counts=db.task_state_counts(group=group),
         summary=downloads.summary(group=group),
+        limit=limit,
+        offset=offset,
         group=group,
     )
 
@@ -1078,14 +1085,23 @@ def clear_tasks(payload: dict | None = Body(None)):
     payload = payload or {}
     states = payload.get("states") or ["done", "canceled"]
     states = [str(s) for s in states]
+    ids = payload.get("ids") or []
     group = str(payload.get("group") or "")
-    db.clear_tasks(states, group=group)
-    return ok(message="已清理任务记录")
+    db.clear_tasks(states, group=group, ids=ids)
+    return ok(message="已清理任务记录", cleared=len(ids) if ids else None)
 
 
 @router.get("/history")
-def history(group: str = ""):
-    return ok(items=db.recent_activity(40, group=group))
+def history(group: str = "", limit: int = 40, offset: int = 0, q: str = ""):
+    limit = max(1, min(int(limit or 40), 500))
+    offset = max(0, int(offset or 0))
+    return ok(
+        items=db.recent_activity(limit, group=group, offset=offset, q=q),
+        total=db.recent_activity_count(group=group, q=q),
+        limit=limit,
+        offset=offset,
+        group=group,
+    )
 
 
 # ----------------------------------------------------------------------- scan

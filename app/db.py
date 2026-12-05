@@ -1413,19 +1413,63 @@ class Database:
         params.append(task_id)
         self.execute(f"UPDATE tasks SET {', '.join(parts)} WHERE id=?", params)
 
-    def list_tasks(self, states: list[str] | None = None, limit: int = 300,
-                   group: str = "") -> list[dict]:
+    # 队列排序口径统一放这里：失败最先看到，正在下载的在上，排队的按入队先后（FIFO），
+    # 其余（完成/取消）按时间倒序，避免「几百条排队把失败顶到看不见」。
+    TASK_ORDER_AUTO = (
+        "CASE t.state WHEN 'failed' THEN 0 WHEN 'downloading' THEN 1 WHEN 'queued' THEN 2 "
+        "WHEN 'done' THEN 3 ELSE 4 END, "
+        "CASE WHEN t.state IN ('queued','downloading') THEN t.id ELSE -t.id END ASC"
+    )
+    TASK_ORDERS = {"auto": TASK_ORDER_AUTO, "new": "t.id DESC",
+                   "title": "d.title COLLATE NOCASE ASC, t.ep ASC"}
+
+    def _task_filter(self, states: list[str] | None, group: str, q: str):
         table = self._scope_table(group)
-        sql = f"""SELECT t.*, d.title AS drama_title, d.site_id, d.module
-                 FROM tasks t JOIN dramas d ON d.id=t.drama_id
-                 JOIN {table} s ON s.id=d.id"""
+        where: list[str] = []
         params: list[Any] = []
         if states:
-            sql += f" WHERE t.state IN ({','.join('?' for _ in states)})"
+            where.append(f"t.state IN ({','.join('?' for _ in states)})")
             params.extend(states)
-        sql += " ORDER BY CASE t.state WHEN 'downloading' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, t.id DESC LIMIT ?"
-        params.append(limit)
+        q = (q or "").strip()
+        if q:
+            where.append("(d.title LIKE ? OR d.site_id LIKE ?)")
+            like = f"%{q}%"
+            params.extend([like, like])
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        return table, clause, params
+
+    def list_tasks(self, states: list[str] | None = None, limit: int = 300,
+                   group: str = "", offset: int = 0, q: str = "",
+                   sort: str = "auto") -> list[dict]:
+        table, clause, params = self._task_filter(states, group, q)
+        order = self.TASK_ORDERS.get(str(sort or "auto"), self.TASK_ORDER_AUTO)
+        sql = f"""SELECT t.*, d.title AS drama_title, d.site_id, d.module
+                 FROM tasks t JOIN dramas d ON d.id=t.drama_id
+                 JOIN {table} s ON s.id=d.id
+                 {clause} ORDER BY {order} LIMIT ? OFFSET ?"""
+        params = params + [max(1, int(limit)), max(0, int(offset))]
         return [dict(r) for r in self.query(sql, params)]
+
+    def count_tasks(self, states: list[str] | None = None, group: str = "",
+                    q: str = "") -> int:
+        table, clause, params = self._task_filter(states, group, q)
+        row = self.query_one(
+            f"""SELECT COUNT(*) AS n FROM tasks t JOIN dramas d ON d.id=t.drama_id
+                JOIN {table} s ON s.id=d.id {clause}""",
+            params,
+        )
+        return int(row["n"] or 0) if row else 0
+
+    def task_state_counts(self, group: str = "") -> dict[str, int]:
+        table = self._scope_table(group)
+        rows = self.query(
+            f"""SELECT t.state AS state, COUNT(*) AS n FROM tasks t
+                JOIN dramas d ON d.id=t.drama_id JOIN {table} s ON s.id=d.id
+                GROUP BY t.state"""
+        )
+        counts = {str(r["state"] or ""): int(r["n"] or 0) for r in rows}
+        counts["all"] = sum(counts.values())
+        return counts
 
     def active_tasks(self, group: str = "") -> list[dict]:
         return self.list_tasks(["queued", "downloading"], limit=500, group=group)
@@ -1433,21 +1477,30 @@ class Database:
     def clear_finished_tasks(self) -> None:
         self.execute("DELETE FROM tasks WHERE state IN ('done','canceled')")
 
-    def clear_tasks(self, states: list[str], group: str = "") -> None:
+    def clear_tasks(self, states: list[str], group: str = "",
+                    ids: list[int] | None = None) -> None:
         allowed = {"done", "canceled", "failed"}
         states = [s for s in states if s in allowed]
-        if not states:
+        ids = [int(i) for i in (ids or []) if str(i).strip().isdigit()]
+        if not states and not ids:
             return
-        placeholders = ",".join("?" for _ in states)
-        if group:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if ids:
+            clauses.append(f"id IN ({','.join('?' for _ in ids)})")
+            params.extend(ids)
+        if states:
+            clauses.append(f"state IN ({','.join('?' for _ in states)})")
+            params.extend(states)
+        where = " AND ".join(clauses)
+        if not ids and group:
             table = self._scope_table(group)
             self.execute(
-                f"DELETE FROM tasks WHERE state IN ({placeholders}) "
-                f"AND drama_id IN (SELECT id FROM {table})",
-                states,
+                f"DELETE FROM tasks WHERE {where} AND drama_id IN (SELECT id FROM {table})",
+                params,
             )
             return
-        self.execute(f"DELETE FROM tasks WHERE state IN ({placeholders})", states)
+        self.execute(f"DELETE FROM tasks WHERE {where}", params)
 
     def reset_running_tasks(self) -> None:
         self.execute("UPDATE tasks SET state='queued' WHERE state='downloading'")
@@ -2188,14 +2241,40 @@ class Database:
                 return item
         return None
 
-    def recent_activity(self, limit: int = 20, group: str = "") -> list[dict]:
+    def recent_activity(self, limit: int = 20, group: str = "",
+                        offset: int = 0, q: str = "") -> list[dict]:
         table = self._scope_table(group)
+        where = ["e.state='done'", "e.downloaded_at IS NOT NULL"]
+        params: list[Any] = []
+        q = (q or "").strip()
+        if q:
+            where.append("(d.title LIKE ? OR d.site_id LIKE ?)")
+            like = f"%{q}%"
+            params.extend([like, like])
         rows = self.query(
-            f"""SELECT e.downloaded_at, e.ep, e.file_size, d.id AS drama_id, d.title, d.site_id, d.module
+            f"""SELECT e.downloaded_at, e.ep, e.file_size, e.file_path,
+                   d.id AS drama_id, d.title, d.site_id, d.module
                FROM episodes e JOIN {table} d ON d.id=e.drama_id
-               WHERE e.state='done' AND e.downloaded_at IS NOT NULL
-               ORDER BY e.downloaded_at DESC LIMIT ?""",
-            (limit,),
+               WHERE {' AND '.join(where)}
+               ORDER BY e.downloaded_at DESC, e.ep DESC
+               LIMIT ? OFFSET ?""",
+            params + [max(1, int(limit)), max(0, int(offset))],
         )
         return [dict(r) for r in rows]
+
+    def recent_activity_count(self, group: str = "", q: str = "") -> int:
+        table = self._scope_table(group)
+        where = ["e.state='done'", "e.downloaded_at IS NOT NULL"]
+        params: list[Any] = []
+        q = (q or "").strip()
+        if q:
+            where.append("(d.title LIKE ? OR d.site_id LIKE ?)")
+            like = f"%{q}%"
+            params.extend([like, like])
+        row = self.query_one(
+            f"""SELECT COUNT(*) AS n FROM episodes e JOIN {table} d ON d.id=e.drama_id
+                WHERE {' AND '.join(where)}""",
+            params,
+        )
+        return int(row["n"] or 0) if row else 0
 
