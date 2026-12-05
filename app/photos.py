@@ -35,6 +35,7 @@ class PhotoManager:
         self.db = db
         self.settings = settings
         self.store = PhotoStore(db)
+        self.store.recover_interrupted()
         self.scraper = scraper or XiurenPhotoScraper(settings)
         self.lock = threading.RLock()
         self.queue: list[int] = []
@@ -61,8 +62,10 @@ class PhotoManager:
     # ------------------------------------------------------------------ paths
     @property
     def root(self) -> Path:
-        raw = self.settings.get("photo_subdir", "写真") or "写真"
-        path = self.settings.download_root / _safe_name(raw, 60)
+        """写真独立根目录：优先取 photo 分区的 download_root，未设置才回退全局。"""
+        raw = str(self.settings.get("photo_subdir", "写真", group="photo") or "").strip()
+        base = self.settings.root_for("photo")
+        path = base / _safe_name(raw, 60) if raw else base
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -133,7 +136,7 @@ class PhotoManager:
                 job["total"] = len(leaves)
             if not leaves:
                 raise XiurenError("没有可扫描的分类")
-            max_pages = int(pages or self.settings.get_int("photo_max_pages", 0) or 0)
+            max_pages = int(pages or self.settings.get_int("photo_max_pages", 0, group="photo") or 0)
             if incremental and not max_pages:
                 max_pages = 1
             for cat_index, cat in enumerate(leaves, 1):
@@ -177,7 +180,7 @@ class PhotoManager:
                 job["finished_at"] = now_str()
             self._log(job, f"扫描完成：{job['found']} 本，新增 {job['new']} 本")
             if auto_collect:
-                limit = max(0, self.settings.get_int("photo_auto_collect_limit", 50))
+                limit = max(0, self.settings.get_int("photo_auto_collect_limit", 50, group="photo"))
                 ids = self.store.collect_ids(filters={"state": "new"}, limit=limit)
                 if ids:
                     started, message = self.start_collect(ids=ids)
@@ -345,7 +348,7 @@ class PhotoManager:
             logger.info("写真已采集，跳过 id=%s path=%s", set_id, row["pdf_path"])
             return str(row["pdf_path"])
         free = shutil.disk_usage(self.root).free
-        min_free = self.settings.get_float("min_free_gb", 3) * 1024 ** 3
+        min_free = self.settings.get_float("min_free_gb", 3, group="photo") * 1024 ** 3
         if free < min_free:
             raise XiurenError(f"磁盘剩余 {free / 1024 ** 3:.1f}GB，低于保留值 {min_free / 1024 ** 3:.1f}GB")
         self.store.update_set(set_id, state="downloading", downloaded_images=0, error="")
@@ -363,7 +366,7 @@ class PhotoManager:
         if work.exists():
             shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True, exist_ok=True)
-        workers = max(1, min(self.settings.get_int("photo_workers", 4), 8))
+        workers = max(1, min(self.settings.get_int("photo_workers", 4, group="photo"), 8))
         failures: list[str] = []
 
         def fetch(item: dict) -> tuple[int, Path, int, str]:
@@ -396,11 +399,11 @@ class PhotoManager:
             if self.collect_job.get("current") == f"套图 #{set_id}":
                 self.collect_job["current"] = f"合并 PDF：{detail['title']}"
         result = make_pdf(ordered, target, title=detail["title"],
-                          quality=self.settings.get_int("photo_pdf_quality", 82))
+                          quality=self.settings.get_int("photo_pdf_quality", 82, group="photo"))
         pages = page_count(target)
         if pages != len(images):
             raise XiurenError(f"PDF 页数校验失败：{pages} != {len(images)}")
-        keep = self.settings.get_bool("photo_keep_images", False)
+        keep = self.settings.get_bool("photo_keep_images", False, group="photo")
         if keep:
             keep_dir = target.parent / f"{target.stem}_images"
             if keep_dir.exists():
@@ -455,7 +458,7 @@ class PhotoManager:
                 image = Image.open(io.BytesIO(content))
                 image.load()
                 image = image.convert("RGB")
-                width = max(300, self.settings.get_int("photo_cover_width", 600))
+                width = max(300, self.settings.get_int("photo_cover_width", 600, group="photo"))
                 image.thumbnail((width, 900), Image.LANCZOS)
                 image.save(target, "JPEG", quality=84, optimize=True)
                 self.store.update_set(set_id, cover_path=str(target))

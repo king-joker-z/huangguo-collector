@@ -133,6 +133,24 @@ class PhotoManagerTests(unittest.TestCase):
             self.assertEqual(len(ids), 2)
             db.conn.close()
 
+    def test_photo_root_is_group_scoped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            db = Database(base / "photo.db")
+            settings = Settings(db)
+            settings.update({"download_root": str(base / "short")}, group="duanju")
+            settings.update({
+                "download_root": str(base / "photo"),
+                "photo_subdir": "套图",
+            }, group="photo")
+            manager = PhotoManager(db, settings, scraper=FakeXiuren())
+            self.assertEqual(manager.root, base / "photo" / "套图")
+            self.assertEqual(settings.root_for("duanju"), base / "short")
+
+            settings.update({"photo_subdir": ""}, group="photo")
+            self.assertEqual(manager.root, base / "photo")
+            db.conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

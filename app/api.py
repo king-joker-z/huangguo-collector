@@ -1466,6 +1466,7 @@ def photo_status():
         stats=photos.store.stats(),
         tags=photos.store.tags(),
         categories=len(photos.store.categories()),
+        root=str(photos.root),
     )
 
 
@@ -1519,7 +1520,7 @@ def photo_tags():
 def photo_collect(payload: dict = Body(default={})):
     ids = payload.get("ids") or []
     if not ids:
-        limit = int(payload.get("limit") or settings.get_int("photo_batch_limit", 30) or 30)
+        limit = int(payload.get("limit") or settings.get_int("photo_batch_limit", 30, group="photo") or 30)
         started, message = photos.start_collect(
             filters=payload.get("filters") or {"state": "pending"}, limit=limit,
         )

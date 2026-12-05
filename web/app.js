@@ -476,7 +476,10 @@
       if (!ok) $('#health-text').textContent = 'ffmpeg 未就绪';
       else if (logBad) $('#health-text').textContent = '日志目录不可写';
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
-      else $('#health-text').textContent = `v${state.health.version || '1.11.1'} · ${state.health.workers || 0} 路下载`;
+      else {
+        const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
+        $('#health-text').textContent = `v${state.health.version || '1.15.2'} · ${tail}`;
+      }
     }
   }
 
@@ -492,6 +495,7 @@
     if ($('#module-head')) $('#module-head').classList.toggle('hidden', photoMode);
     if ($('#module-list')) $('#module-list').classList.toggle('hidden', photoMode);
     if ($('#nav-primary-label')) $('#nav-primary-label').textContent = photoMode ? '写真' : '导航';
+    if ($('#nav-tasks-label')) $('#nav-tasks-label').textContent = photoMode ? '采集队列' : '任务中心';
     if ($('#nav-tools-label')) $('#nav-tools-label').textContent = photoMode ? '管理' : '工具';
     const statusBox = $('#status-list');
     if (statusBox) {
@@ -1562,7 +1566,140 @@
     }).join('');
   }
 
+  // 写真自己的任务/队列页：只读 /api/photos/*，不混入短剧下载任务与全局维护任务。
+  let photoTaskBusy = false;
+
+  function photoTaskJobRows(status) {
+    const defs = [
+      ['扫描', status.scan],
+      ['采集', status.collect],
+      ['标签', status.tag],
+    ];
+    const stateText = { running: '进行中', done: '已完成', error: '失败', idle: '空闲' };
+    return defs.map(([label, job]) => {
+      const state = (job && job.state) || 'idle';
+      const total = Number((job && (job.current_total || job.total)) || 0);
+      const done = Number((job && (job.current_done || job.done)) || 0);
+      const message = (job && (job.current || job.message)) || '等待任务';
+      return `<div class="tc-dl ${state === 'error' ? 'failed' : (state === 'running' ? 'downloading' : '')}">
+        <span class="tc-dl-state">${h(stateText[state] || state)}</span>
+        <div class="tc-dl-title"><span>${h(label)}</span><small>${h(message)}</small></div>
+        <span class="tc-dl-num">${total ? `${done}/${total}` : '—'}</span>
+      </div>`;
+    }).join('');
+  }
+
+  function photoTaskListRows(items, kind, limit = 50) {
+    if (!items.length) {
+      const text = kind === 'failed' ? '没有失败套图' : (kind === 'downloading' ? '当前没有正在下载的套图' : '没有待采集套图');
+      return `<div class="tc-empty">${text}</div>`;
+    }
+    return items.slice(0, limit).map((item) => {
+      const total = Number(item.total_images || 0);
+      const done = Number(item.downloaded_images || 0);
+      const error = item.error ? `<small class="bad">${h(item.error)}</small>` : '';
+      const action = kind === 'failed'
+        ? `<button class="btn sm pri" data-action="photo-collect" data-id="${item.id}">重试</button>`
+        : (kind === 'pending' ? `<button class="btn sm" data-action="photo-collect" data-id="${item.id}">采集</button>` : '');
+      return `<div class="tc-dl ${kind === 'failed' ? 'failed' : (kind === 'downloading' ? 'downloading' : '')}">
+        <span class="tc-dl-state">${h(PHOTO_STATE_LABEL[item.state] || item.state || '')}</span>
+        <div class="tc-dl-title"><span>${h(item.title || item.site_id || `#${item.id}`)}</span><small>${h(item.category_label || '')}</small>${error}</div>
+        <span class="tc-dl-num">${total ? `${done}/${total}` : '—'}</span>
+        ${action}
+      </div>`;
+    }).join('');
+  }
+
+  async function renderPhotoTaskCenter() {
+    $('#view').innerHTML = `
+      <div class="page-head">
+        <div class="ph-main"><h1>写真采集队列</h1><p>只管理写真扫描、图片下载、PDF 合并与失败重试；不混入短剧下载队列。</p><p class="hint" id="pt-root">根目录读取中…</p></div>
+        <div class="right">
+          <button class="btn sm" data-action="photo-task-refresh">刷新</button>
+          <button class="btn sm" data-action="photo-scan-open">＋ 扫描套图</button>
+          <button class="btn sm" data-action="photo-tag-sync">同步标签</button>
+          <button class="btn sm ghost" data-action="photo-stop">停止队列</button>
+        </div>
+      </div>
+      <div class="tc-summary" id="pt-kpis"><div class="skeleton" style="height:90px"></div></div>
+      <div id="pt-banners"></div>
+      <div class="tc-grid">
+        <section class="panel tc-panel">
+          <div class="panel-head"><div class="ph-title"><h2>当前任务</h2><span class="hint" id="pt-jobs-meta">读取中…</span></div></div>
+          <div class="tc-jobs" id="pt-jobs"><div class="empty-line">读取中…</div></div>
+        </section>
+        <section class="panel tc-panel">
+          <div class="panel-head"><div class="ph-title"><h2>正在下载</h2><span class="hint" id="pt-active-meta">图片进度</span></div></div>
+          <div class="tc-dls" id="pt-active"><div class="empty-line">读取中…</div></div>
+        </section>
+        <section class="panel tc-panel">
+          <div class="panel-head"><div class="ph-title"><h2>待采集</h2><span class="hint" id="pt-pending-meta"></span></div></div>
+          <div class="tc-dls" id="pt-pending"><div class="empty-line">读取中…</div></div>
+        </section>
+        <section class="panel tc-panel">
+          <div class="panel-head"><div class="ph-title"><h2>失败重试</h2><span class="hint" id="pt-failed-meta"></span></div><button class="btn sm ghost" data-action="photo-retry-failed">全部重试</button></div>
+          <div class="tc-dls" id="pt-failed"><div class="empty-line">读取中…</div></div>
+        </section>
+      </div>`;
+    await loadPhotoTaskCenter(true);
+    if (taskTimer) clearInterval(taskTimer);
+    taskTimer = setInterval(() => {
+      if (!document.hidden && state.route.name === 'tasks' && state.group === 'photo') loadPhotoTaskCenter(false);
+    }, 2500);
+  }
+
+  async function loadPhotoTaskCenter(initial = false) {
+    if (photoTaskBusy) return;
+    photoTaskBusy = true;
+    try {
+      const [status, active, failed, pending] = await Promise.all([
+        api('/photos/status'),
+        api('/photos?state=downloading&per_page=60'),
+        api('/photos?state=failed&per_page=60'),
+        api('/photos?state=new&per_page=60'),
+      ]);
+      state.photo.stats = status.stats || {};
+      state.photo.scan = status.jobs.scan || null;
+      state.photo.job = status.jobs.collect || null;
+      state.photo.tagJob = status.jobs.tag || null;
+      state.photo.loaded = true;
+      state.stats.photos = state.photo.stats;
+      updateHeader();
+      updateSidebarCounts();
+      const kpis = $('#pt-kpis');
+      if (kpis) kpis.innerHTML = photoStatsHTML(state.photo.stats);
+      const banners = $('#pt-banners');
+      if (banners) banners.innerHTML = photoBannersHTML();
+      const jobs = $('#pt-jobs');
+      if (jobs) jobs.innerHTML = photoTaskJobRows(status.jobs || {});
+      const jm = $('#pt-jobs-meta');
+      if (jm) jm.textContent = `${status.queue || 0} 本排队`;
+      const ptRoot = $('#pt-root');
+      if (ptRoot) ptRoot.textContent = `写真根目录：${status.root || '未知'}`;
+      const activeBox = $('#pt-active');
+      if (activeBox) activeBox.innerHTML = photoTaskListRows(active.items || [], 'downloading');
+      const am = $('#pt-active-meta');
+      if (am) am.textContent = `${active.total || 0} 本正在下载`;
+      const pendingBox = $('#pt-pending');
+      if (pendingBox) pendingBox.innerHTML = photoTaskListRows(pending.items || [], 'pending', 20);
+      const pm = $('#pt-pending-meta');
+      if (pm) pm.textContent = `共 ${pending.total || 0} 本${pending.total > 20 ? ' · 显示前 20' : ''}`;
+      const failedBox = $('#pt-failed');
+      if (failedBox) failedBox.innerHTML = photoTaskListRows(failed.items || [], 'failed');
+      const fm = $('#pt-failed-meta');
+      if (fm) fm.textContent = `${failed.total || 0} 本`;
+    } catch (err) {
+      if (initial) {
+        const jobs = $('#pt-jobs');
+        if (jobs) jobs.innerHTML = `<div class="tc-empty">写真队列加载失败：${h(err.message)}</div>`;
+      }
+    } finally {
+      photoTaskBusy = false;
+    }
+  }
+
   async function renderTaskCenter() {
+    if (state.group === 'photo') { await renderPhotoTaskCenter(); return; }
     $('#view').innerHTML = `
       <div class="page-head">
         <div class="ph-main"><h1>任务中心</h1><p>下载、采集、补图、字幕与后台维护集中在这里；失败项永远优先显示。</p></div>
@@ -2732,11 +2869,11 @@
 
   async function photoCollectFilter() {
     const p = state.photo;
-    if (!confirm('将按当前分类 / 标签 / 状态筛选，采集最多 30 本。继续？')) return;
+    if (!confirm('将按当前分类 / 标签 / 状态筛选，采集上限由写真设置里的「按筛选采集上限」决定。继续？')) return;
     try {
       const res = await api('/photos/collect', {
         method: 'POST',
-        body: { filters: { category: p.category, tag: p.tag, q: p.q, state: p.state === 'favorite' ? 'all' : p.state, favorite: p.state === 'favorite' }, limit: 30 },
+        body: { filters: { category: p.category, tag: p.tag, q: p.q, state: p.state === 'favorite' ? 'all' : p.state, favorite: p.state === 'favorite' } },
       });
       toast(res.message || '已加入采集队列', 'ok');
       await refreshPhotoStatus();
@@ -3137,6 +3274,9 @@
     const s = state.settings || {};
     const health = state.health || {};
     const free = health.disk_free || 0;
+    const rootVal = s.download_root || '';
+    const subdirVal = s.photo_subdir == null ? '写真' : s.photo_subdir;
+    const rootHelp = `${rootVal || '全局下载目录'}${subdirVal ? '/' + subdirVal : ''}/分类/标题.pdf`;
     $('#view').innerHTML = `
       <div class="page-head set-head">
         <div class="ph-main">
@@ -3166,21 +3306,21 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field span2"><label>下载根目录</label>
+                <div class="field span2"><label>写真独立下载根目录</label>
                   <div class="field-row">
-                    <input type="text" data-setting="download_root" id="setting-root" value="${h(s.download_root || '')}" placeholder="留空沿用全局默认">
+                    <input type="text" data-setting="download_root" id="setting-root" value="${h(rootVal)}" placeholder="留空沿用全局下载根目录">
                     <button class="btn sm" data-action="browse-path">浏览</button>
                     <button class="btn sm" data-action="check-path">检测</button>
                   </div>
-                  <div class="help" id="path-check">实际写入：${h(s.download_root || '默认下载目录')}/${h(s.photo_subdir || '写真')}/分类/标题.pdf</div>
+                  <div class="help" id="path-check">保存后只影响写真，不再跟随短剧/欧美影视的下载根目录。实际写入：${h(rootHelp)}</div>
                 </div>
-                <div class="field"><label>写真子目录</label>
-                  <input type="text" data-setting="photo_subdir" value="${h(s.photo_subdir || '写真')}" placeholder="写真">
-                  <div class="help">PDF 和保留原图都放在这个子目录下。</div>
+                <div class="field"><label>写真子目录（可留空）</label>
+                  <input type="text" data-setting="photo_subdir" value="${h(subdirVal)}" placeholder="留空 = 直接放根目录">
+                  <div class="help">留空时 PDF 直接放「写真独立下载根目录」下。</div>
                 </div>
-                <div class="field"><label>磁盘最低保留（GB）</label>
+                <div class="field"><label>写真磁盘最低保留（GB）</label>
                   <input type="number" min="0" max="200" step="1" data-setting="min_free_gb" value="${h(s.min_free_gb || '3')}">
-                  <div class="help">低于该值停止入队，避免写满 NAS。</div>
+                  <div class="help">只对写真队列生效，低于该值停止入队。</div>
                 </div>
               </div>
             </div>
@@ -3246,7 +3386,7 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.1')}" readonly></div>
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.2')}" readonly></div>
                 <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
                 <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
               </div>
@@ -3548,8 +3688,18 @@
     if (bar) bar.hidden = !on;
     if (reset) reset.classList.toggle('hidden', !on);
   }
+  function updatePhotoPathHelp() {
+    const root = $('[data-setting="download_root"]');
+    const sub = $('[data-setting="photo_subdir"]');
+    const help = $('#path-check');
+    if (!root || !sub || !help) return;
+    const base = root.value.trim() || '全局下载目录';
+    const child = sub.value.trim();
+    help.textContent = `保存后只影响写真，不再跟随短剧/欧美影视的下载根目录。实际写入：${base}${child ? '/' + child : ''}/分类/标题.pdf`;
+  }
   document.addEventListener('input', (event) => {
     if (event.target.matches('[data-setting]') && $('#set-savebar')) markSettingsDirty(true);
+    if (event.target.matches('[data-setting="download_root"], [data-setting="photo_subdir"]')) updatePhotoPathHelp();
   });
   document.addEventListener('change', (event) => {
     if (event.target.matches('[data-setting]') && $('#set-savebar')) markSettingsDirty(true);
@@ -4455,6 +4605,18 @@
         break;
       }
       case 'photo-scan-open': openPhotoScanModal(); break;
+      case 'photo-task-refresh': await loadPhotoTaskCenter(true); break;
+      case 'photo-retry-failed': {
+        try {
+          const res = await api('/photos/collect', {
+            method: 'POST',
+            body: { filters: { state: 'failed' }, limit: 200 },
+          });
+          toast(res.message || '已加入失败重试队列', 'ok');
+          await loadPhotoTaskCenter(true);
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
       case 'photo-scan-stop':
         try { await api('/photos/scan/stop', { method: 'POST' }); toast('已请求停止扫描', 'ok'); } catch (err) { toast(err.message, 'err'); }
         break;
@@ -4462,13 +4624,19 @@
       case 'photo-collect-filter': await photoCollectFilter(); break;
       case 'photo-tag-sync': await photoSyncTags(); break;
       case 'photo-stop':
-        try { await api('/photos/collect/stop', { method: 'POST' }); toast('已停止写真队列，当前这一本会完成', 'ok'); await refreshPhotoStatus(); } catch (err) { toast(err.message, 'err'); }
+        try {
+          await api('/photos/collect/stop', { method: 'POST' });
+          toast('已停止写真队列，当前这一本会完成', 'ok');
+          if (state.route.name === 'tasks' && state.group === 'photo') await loadPhotoTaskCenter(true);
+          else await refreshPhotoStatus();
+        } catch (err) { toast(err.message, 'err'); }
         break;
       case 'photo-collect': {
         try {
           const res = await api(`/photos/${id}/collect`, { method: 'POST', body: { force: true } });
           toast(res.message || '已加入采集队列', 'ok');
-          await refreshPhotoStatus();
+          if (state.route.name === 'tasks' && state.group === 'photo') await loadPhotoTaskCenter(true);
+          else await refreshPhotoStatus();
         } catch (err) { toast(err.message, 'err'); }
         break;
       }

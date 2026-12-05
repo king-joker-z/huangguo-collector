@@ -371,6 +371,14 @@ class PhotoStore:
     def clear_image_paths(self, set_id: int) -> None:
         self.db.execute("UPDATE photo_images SET path='' WHERE set_id=?", (set_id,))
 
+    def recover_interrupted(self, message: str = "上次采集被中断，请重试") -> int:
+        """进程重启后把卡在 downloading 的套图落成 failed，避免状态永久悬空。"""
+        cur = self.db.execute(
+            "UPDATE photo_sets SET state='failed',error=?,updated_at=? WHERE state='downloading'",
+            (message, now_str()),
+        )
+        return int(cur.rowcount or 0)
+
     def update_set(self, set_id: int, **fields: Any) -> None:
         allowed = {
             "category_key", "category_label", "title", "url", "cover_url", "cover_path",
