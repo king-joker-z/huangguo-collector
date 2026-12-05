@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import re
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -22,6 +23,8 @@ from .settings import Settings
 # 图床公开解码协议（AES-128-CBC）。运行时优先从站点脚本读取，失败时用此回退。
 FALLBACK_IMAGE_KEY = b"f5d965df75336270"
 FALLBACK_IMAGE_IV = b"97b60394abc2fbe1"
+
+logger = logging.getLogger(__name__)
 
 
 class ScrapeError(RuntimeError):
@@ -381,22 +384,75 @@ class Scraper:
         except Exception:
             return None
 
+    @staticmethod
+    def _cover_url_candidates(cover_url: str) -> list[str]:
+        """同一张图的可尝试地址。
+
+        CDN 会对空响应做长时间负缓存：原路径 Age 已 33 万秒、Content-Length=0，
+        但把目录后的斜杠写成 ``//`` 会命中另一个缓存键并回源，能拿到完整图片。
+        这里把无签名地址和 ``//`` 变体都作为候选，避免一次空响应就判死。
+        """
+        urls: list[str] = []
+
+        def add(value: str) -> None:
+            value = (value or "").strip()
+            if value and value not in urls:
+                urls.append(value)
+
+        add(cover_url)
+        if "?" in cover_url:
+            add(cover_url.split("?", 1)[0])
+        parsed = urlparse(cover_url)
+        if parsed.scheme in ("http", "https") and parsed.path.count("/") >= 2:
+            parent, _, name = parsed.path.rpartition("/")
+            if parent and name:
+                add(urlunparse(parsed._replace(path=f"{parent}//{name}")))
+        return urls
+
+    def _fetch_image(self, cover_url: str) -> bytes:
+        """下载并验证封面；返回已确认能解码的原始字节。"""
+        candidates = self._cover_url_candidates(cover_url)
+        for attempt in range(2):
+            for candidate in candidates:
+                try:
+                    content, content_type = self.http.get_bytes(
+                        candidate,
+                        headers={"Referer": self.site_base + "/", "Accept": "image/*,*/*"},
+                    )
+                except ScrapeError as exc:
+                    logger.warning("封面候选下载失败 url=%s：%s", candidate, exc)
+                    continue
+                except Exception as exc:  # noqa: BLE001 - 网络异常不能让整部剧失败
+                    logger.warning("封面候选请求异常 url=%s：%s: %s",
+                                   candidate, type(exc).__name__, exc)
+                    continue
+                if not content:
+                    logger.warning("封面候选为空 url=%s type=%s bytes=0（可能命中 CDN 负缓存）",
+                                   candidate, content_type or "-")
+                    continue
+                image = self._decode_image(content)
+                if image is None:
+                    logger.warning("封面候选解码失败 url=%s type=%s bytes=%d head=%r",
+                                   candidate, content_type or "-", len(content), content[:24])
+                    continue
+                if candidate != cover_url:
+                    logger.info("封面缓存回退成功 url=%s type=%s bytes=%d size=%sx%s",
+                                candidate, content_type or "-", len(content),
+                                image.size[0], image.size[1])
+                else:
+                    logger.debug("封面候选可用 url=%s type=%s bytes=%d size=%sx%s",
+                                 candidate, content_type or "-", len(content),
+                                 image.size[0], image.size[1])
+                return content
+            if attempt == 0:
+                time.sleep(0.4)
+        logger.warning("封面全部候选不可用 url=%s candidates=%d", cover_url, len(candidates))
+        return b""
+
     def save_cover(self, site_id: str, cover_url: str) -> str:
         if not cover_url:
             return ""
-        candidates = [cover_url]
-        if "?" in cover_url:
-            candidates.append(cover_url.split("?", 1)[0])
-        content = b""
-        for candidate in candidates:
-            try:
-                content, _ = self.http.get_bytes(
-                    candidate, headers={"Referer": self.site_base + "/", "Accept": "image/*,*/*"}
-                )
-                if content:
-                    break
-            except ScrapeError:
-                continue
+        content = self._fetch_image(cover_url)
         image = self._decode_image(content) if content else None
         if image is None:
             return ""
@@ -405,7 +461,8 @@ class Scraper:
             image = image.convert("RGB")
             image.thumbnail((600, 900), Image.LANCZOS)
             image.save(target, "JPEG", quality=82, optimize=True)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("封面写入失败 site=%s target=%s：%s", site_id, target, exc)
             return ""
         self.set_cover_by_site_id(site_id, str(target))
         return str(target)

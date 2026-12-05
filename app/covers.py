@@ -466,9 +466,14 @@ def diagnose_cover(db: Database, settings: Settings, scrapers, drama_id: int) ->
         add("下载图片", False, "采集器不支持图片下载")
     if content:
         try:
-            image = Image.open(io.BytesIO(content))
-            image.load()
-            add("解码图片", True, f"{image.format} {image.size[0]}x{image.size[1]}")
+            image = None
+            decode = getattr(provider, "_decode_image", None)
+            if callable(decode):
+                image = decode(content)
+            if image is None:
+                image = Image.open(io.BytesIO(content))
+                image.load()
+            add("解码图片", True, f"{image.format or 'JPEG'} {image.size[0]}x{image.size[1]}")
         except Exception as exc:
             add("解码图片", False, f"{type(exc).__name__}: {exc}")
     target = COVERS_DIR / f"{drama.get('site_id')}.jpg"

@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-IMAGE="${IMAGE:-jokermelove/huangguo-collector:1.14.0}"
-TAR="${TAR:-huangguo-collector-1.14.0.tar}"
+IMAGE="${IMAGE:-jokermelove/huangguo-collector:1.14.1}"
+TAR="${TAR:-huangguo-collector-1.14.1.tar}"
 
 echo "Building $IMAGE ..."
 docker build --platform linux/amd64 -t "$IMAGE" .
