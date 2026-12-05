@@ -7,6 +7,7 @@ import logging
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urljoin, urlparse, urlunparse
 
@@ -95,6 +96,9 @@ class HttpClient:
 
 
 class Scraper:
+    SEGMENT_WORKERS = 6
+    SEGMENT_BACKOFF = 0.8
+
     def __init__(self, db, settings: Settings) -> None:
         self.db = db
         self.settings = settings
@@ -510,4 +514,370 @@ class Scraper:
         if cdn.get("app"):
             headers["x-cdn-app"] = str(cdn["app"])
         return headers
+
+    # ------------------------------------------------------------- HLS 分片
+    # 黄果的短剧/漫剧是 HLS，ffmpeg 直连时只能一片一片拉；漫剧单集 50+
+    # 个 6 秒分片，串行下载非常慢。这里把分片并发下到本地缓存，再让 ffmpeg
+    # 本地合并。AES-128 的流保留加密分片并把 key 下到本地，ffmpeg 仍能解。
+    @staticmethod
+    def _hls_attr(line: str, name: str) -> str:
+        match = re.search(rf'{name}\s*=\s*"([^"]*)"', line, re.IGNORECASE)
+        if match:
+            return match.group(1)
+        match = re.search(rf'{name}\s*=\s*([^,]+)', line, re.IGNORECASE)
+        return match.group(1).strip() if match else ""
+
+    def _hls_pick_variant(self, master_url: str, text: str, quality: str) -> str:
+        variants: list[tuple[int, str]] = []
+        height = 0
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("#EXT-X-STREAM-INF"):
+                match = re.search(r"RESOLUTION=(\d+)x(\d+)", line)
+                height = int(match.group(2)) if match else 0
+            elif line and not line.startswith("#"):
+                variants.append((height, urljoin(master_url, line)))
+                height = 0
+        if not variants:
+            return master_url
+        if quality == "720p":
+            return min(variants, key=lambda item: abs(item[0] - 720))[1]
+        return max(variants, key=lambda item: item[0])[1]
+
+    def _load_segments(self, url: str, quality: str = "") -> dict | None:
+        try:
+            text = self.http.get_text(url)
+        except ScrapeError:
+            return None
+        if "#EXTM3U" not in (text or ""):
+            return None
+        media_url = url
+        if "#EXT-X-STREAM-INF" in text:
+            media_url = self._hls_pick_variant(url, text, quality)
+            try:
+                text = self.http.get_text(media_url)
+            except ScrapeError:
+                return None
+            if "#EXTM3U" not in (text or ""):
+                return None
+        segments: list[dict] = []
+        duration = 0.0
+        map_url = ""
+        key_lines: list[str] = []
+        byterange = False
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("#EXT-X-MAP"):
+                uri = self._hls_attr(line, "URI")
+                if uri:
+                    map_url = urljoin(media_url, uri)
+            elif line.startswith("#EXT-X-KEY"):
+                method = self._hls_attr(line, "METHOD").upper()
+                if method and method != "NONE":
+                    key_lines.append(line)
+            elif line.startswith("#EXT-X-BYTERANGE"):
+                byterange = True
+            elif line.startswith("#EXTINF:"):
+                try:
+                    duration = float(line.split(":", 1)[1].split(",")[0])
+                except ValueError:
+                    duration = 0.0
+            elif line and not line.startswith("#"):
+                segments.append({"url": urljoin(media_url, line), "duration": duration})
+                duration = 0.0
+        if not segments:
+            return None
+        return {
+            "segments": segments,
+            "map": map_url,
+            "key_lines": key_lines,
+            "byterange": byterange,
+            "media_url": media_url,
+        }
+
+    @staticmethod
+    def _looks_like_init(path: Path) -> bool:
+        try:
+            with open(path, "rb") as handle:
+                head = handle.read(1 << 20)
+        except OSError:
+            return False
+        return b"ftyp" in head[:64] and b"moov" in head
+
+    @staticmethod
+    def _looks_like_segment(path: Path, ext: str) -> bool:
+        try:
+            with open(path, "rb") as handle:
+                head = handle.read(32)
+            size = path.stat().st_size
+        except OSError:
+            return False
+        if size <= 0 or not head:
+            return False
+        if head.lstrip()[:1] == b"<":
+            return False
+        if ext == ".ts":
+            return head[:1] == b"\x47"
+        return any(box in head for box in (b"styp", b"moof", b"sidx", b"mdat", b"ftyp"))
+
+    def _fetch_segment(self, url: str, target: Path, headers: dict[str, str],
+                       encrypted: bool = False) -> tuple[bool, str]:
+        part = target.parent / (target.name + ".part")
+        reason = "下载失败"
+        for attempt in range(3):
+            try:
+                response = self.http._session().get(url, headers=headers, stream=True, timeout=(8, 25))
+                code = int(response.status_code)
+                if code != 200:
+                    reason = f"HTTP {code}"
+                    try:
+                        detail = (response.text or "").strip().replace("\n", " ")[:60]
+                        if detail:
+                            reason += " " + detail
+                    except Exception:
+                        pass
+                    response.close()
+                    if attempt < 2:
+                        time.sleep(0.4 * (attempt + 1))
+                    continue
+                expected = int(response.headers.get("Content-Length") or 0)
+                written = 0
+                with open(part, "wb") as handle:
+                    for chunk in response.iter_content(chunk_size=64 * 1024):
+                        if chunk:
+                            handle.write(chunk)
+                            written += len(chunk)
+                response.close()
+                if written <= 0:
+                    reason = "空响应"
+                    part.unlink(missing_ok=True)
+                    time.sleep(0.3)
+                    continue
+                if expected and written != expected:
+                    reason = f"分片不完整 {written}/{expected}"
+                    part.unlink(missing_ok=True)
+                    time.sleep(0.3)
+                    continue
+                if not encrypted:
+                    with open(part, "rb") as handle:
+                        head = handle.read(64).lstrip()
+                    if not head or head.startswith(b"<"):
+                        reason = "返回网页而非视频"
+                        part.unlink(missing_ok=True)
+                        time.sleep(0.3)
+                        continue
+                part.replace(target)
+                return True, ""
+            except (requests.RequestException, OSError) as exc:
+                reason = f"{type(exc).__name__}: {exc}"[:90]
+                try:
+                    part.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if attempt < 2:
+                    time.sleep(0.4 * (attempt + 1))
+        return False, reason
+
+    def download_stream(self, payload: dict, site_id: str, ep: int, quality: str,
+                        workdir: Path, progress=None, should_cancel=None,
+                        max_speed_kbps: int = 0) -> dict:
+        """HLS 并发分片下载；拿不到未加密/单 key 的清单时返回空，回退 ffmpeg。"""
+        workdir = Path(workdir)
+        workdir.mkdir(parents=True, exist_ok=True)
+        url = self.stream_url(payload, quality)
+        info = self._load_segments(url, quality)
+        if not info:
+            raise ScrapeError("播放列表读取失败")
+        if info.get("byterange"):
+            return {}
+        key_lines = info.get("key_lines") or []
+        # 多段不同 key、SAMPLE-AES 这类复杂清单直接回退 ffmpeg，避免拼错 key。
+        if len(set(key_lines)) > 1:
+            return {}
+        key_line = ""
+        key_url = ""
+        if key_lines:
+            raw = key_lines[0]
+            method = self._hls_attr(raw, "METHOD").upper()
+            if method != "AES-128":
+                return {}
+            uri = self._hls_attr(raw, "URI")
+            if not uri:
+                return {}
+            key_url = urljoin(info["media_url"], uri)
+            iv_match = re.search(r"IV=([^,\s]+)", raw, re.IGNORECASE)
+            key_line = f'#EXT-X-KEY:METHOD=AES-128,URI="key.ts"'
+            if iv_match:
+                key_line += f",IV={iv_match.group(1)}"
+
+        headers = dict(self.cdn_headers(payload))
+        try:
+            cookie = "; ".join(f"{k}={v}" for k, v in self.http._session().cookies.get_dict().items())
+        except Exception:
+            cookie = ""
+        if cookie:
+            headers["Cookie"] = cookie
+        headers.setdefault("Accept", "*/*")
+
+        segs = info["segments"]
+        map_url = info["map"]
+        seg_ext = ".m4s" if map_url else ".ts"
+        total = len(segs)
+        key_path = workdir / "key.ts"
+        meta_path = workdir / "meta.json"
+        meta = {
+            "box": url.split("?", 1)[0],
+            "key": key_url.split("?", 1)[0],
+            "ext": seg_ext,
+            "total": total,
+            "quality": str(quality),
+        }
+        try:
+            old = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else None
+        except (OSError, ValueError):
+            old = None
+        if old and any(str(old.get(k) or "") != str(meta[k]) for k in ("box", "key", "ext", "total", "quality")):
+            for stale in workdir.glob("seg_*"):
+                stale.unlink(missing_ok=True)
+            for stale in workdir.glob("*.part"):
+                stale.unlink(missing_ok=True)
+            (workdir / "init.mp4").unlink(missing_ok=True)
+            key_path.unlink(missing_ok=True)
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+        if key_url:
+            if not key_path.exists() or key_path.stat().st_size != 16:
+                key_path.unlink(missing_ok=True)
+                ok, reason = self._fetch_segment(key_url, key_path, headers, encrypted=True)
+                if not ok or not key_path.exists() or key_path.stat().st_size != 16:
+                    key_path.unlink(missing_ok=True)
+                    return {}
+
+        init_target = workdir / "init.mp4"
+        if map_url:
+            if init_target.exists() and not self._looks_like_init(init_target):
+                init_target.unlink(missing_ok=True)
+            if not init_target.exists():
+                ok, reason = self._fetch_segment(map_url, init_target, headers)
+                if not ok or not self._looks_like_init(init_target):
+                    init_target.unlink(missing_ok=True)
+                    raise ScrapeError(f"init 段下载失败: {reason}")
+
+        def seg_file(index: int) -> Path:
+            return workdir / f"seg_{index:05d}{seg_ext}"
+
+        cached: list[int] = []
+        for index in range(total):
+            target = seg_file(index)
+            if not target.exists():
+                continue
+            if key_line:
+                if target.stat().st_size > 0:
+                    cached.append(index)
+                else:
+                    target.unlink(missing_ok=True)
+            elif self._looks_like_segment(target, seg_ext):
+                cached.append(index)
+            else:
+                target.unlink(missing_ok=True)
+        state = {
+            "done": len(cached),
+            "bytes": sum(seg_file(i).stat().st_size for i in cached),
+            "base": sum(seg_file(i).stat().st_size for i in cached),
+            "started": time.time(),
+        }
+        if callable(progress) and state["done"]:
+            progress(state["done"], total, state["bytes"])
+
+        def report(index: int) -> None:
+            state["done"] += 1
+            state["bytes"] += seg_file(index).stat().st_size
+            if max_speed_kbps > 0:
+                rate = max(1.0, max_speed_kbps * 1024 / 8)
+                expected = (state["bytes"] - state["base"]) / rate
+                elapsed = time.time() - state["started"]
+                if expected > elapsed:
+                    time.sleep(min(2.0, expected - elapsed))
+            if callable(progress):
+                progress(state["done"], total, state["bytes"])
+
+        pending = [i for i in range(total) if i not in set(cached)]
+        reasons: dict[int, str] = {}
+        workers = max(1, min(16, int(getattr(self, "SEGMENT_WORKERS", 6) or 6)))
+        for wave in range(4):
+            if not pending:
+                break
+            if callable(should_cancel) and should_cancel():
+                err = ScrapeError("任务已取消")
+                err.canceled = True
+                raise err
+            failed: list[int] = []
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(self._fetch_segment, segs[i]["url"], seg_file(i), headers, bool(key_line)): i
+                    for i in pending
+                }
+                for future in as_completed(futures):
+                    index = futures[future]
+                    try:
+                        ok, reason = future.result()
+                    except Exception as exc:
+                        ok, reason = False, f"异常 {exc}"[:70]
+                    if ok and not key_line and not self._looks_like_segment(seg_file(index), seg_ext):
+                        seg_file(index).unlink(missing_ok=True)
+                        ok, reason = False, "分片内容异常"
+                    if ok:
+                        report(index)
+                        reasons.pop(index, None)
+                    else:
+                        failed.append(index)
+                        reasons[index] = reason
+            if not failed:
+                pending = []
+                break
+            if len(failed) > max(2, len(pending) * 0.2):
+                workers = max(1, workers // 2)
+            pending = sorted(failed)
+            if wave < 3:
+                if len(failed) > max(2, len(pending) * 0.5):
+                    time.sleep(float(getattr(self, "SEGMENT_BACKOFF", 0.8) or 0) * (wave + 1))
+
+        if pending:
+            tally: dict[str, int] = {}
+            for index in pending:
+                text = str(reasons.get(index) or "未知")
+                match = re.match(r"HTTP \d{3}|[^\s：]{1,24}", text)
+                key = match.group(0).strip() if match else text[:24]
+                tally[key] = tally.get(key, 0) + 1
+            detail = "、".join(f"{k}×{v}" for k, v in sorted(tally.items(), key=lambda kv: -kv[1])[:3])
+            raise ScrapeError(
+                f"有 {len(pending)} 个分片下载失败（首个 #{pending[0] + 1}"
+                + (f"；{detail}" if detail else "") + "）"
+            )
+
+        playlist = workdir / "local.m3u8"
+        lines = [
+            "#EXTM3U",
+            f"#EXT-X-VERSION:{7 if map_url else 3}",
+            f"#EXT-X-TARGETDURATION:{max(1, int(max(float(s.get('duration') or 1) for s in segs) + 0.999))}",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+        ]
+        if key_line:
+            lines.append(key_line)
+        if map_url:
+            lines.append('#EXT-X-MAP:URI="init.mp4"')
+        total_duration = 0.0
+        for index, seg in enumerate(segs):
+            duration = float(seg.get("duration") or 0)
+            total_duration += duration
+            lines.append(f"#EXTINF:{duration:.3f},")
+            lines.append(seg_file(index).name)
+        lines.append("#EXT-X-ENDLIST")
+        playlist.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return {
+            "playlist": str(playlist),
+            "segments": total,
+            "duration": total_duration,
+            "bytes": state["bytes"],
+        }
 

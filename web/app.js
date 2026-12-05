@@ -478,7 +478,7 @@
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
       else {
         const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
-        $('#health-text').textContent = `v${state.health.version || '1.15.2'} · ${tail}`;
+        $('#health-text').textContent = `v${state.health.version || '1.15.3'} · ${tail}`;
       }
     }
   }
@@ -3392,7 +3392,7 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.2')}" readonly></div>
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.3')}" readonly></div>
                 <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
                 <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
               </div>
@@ -3417,6 +3417,9 @@
     try { state.settings = (await api(gurl('/settings'))).settings || {}; } catch (_) {}
     const s = state.settings || {};
     const health = state.health || {};
+    const runtimeConc = Number(health.concurrency || health.workers || 0);
+    const runtimeSite = Number(health.site_concurrency || 0);
+    const runtimeEff = Number(health.effective_concurrency || 0);
     const isFilm = state.group === 'film';
     const siteCard = isFilm ? `
       <section class="panel set-card" id="set-site">
@@ -3511,16 +3514,17 @@
           <div class="set-card-body">
             <div class="set-grid grid3">
               <div class="field"><label>下载并发</label>
-                <input type="number" min="1" max="6" data-setting="concurrency" value="${h(s.concurrency || '2')}">
-                <div class="help">同时下载的分集数，建议 2–3，重启生效。</div>
+                <input type="number" min="1" max="16" data-setting="concurrency" value="${h(s.concurrency || '2')}">
+                <div class="help">同时下载的分集数，最多 16；改完重启生效。</div>
+                <div class="help" id="concurrency-runtime">当前进程 ${runtimeConc} 路，实际最多 ${runtimeEff} 集同时下载（同站 ${runtimeSite > 0 ? runtimeSite : '不限'}${runtimeSite > 0 && runtimeSite < runtimeConc ? '，正在限制总并发' : ''}）。</div>
               </div>
               <div class="field"><label>磁盘保留空间（GB）</label>
                 <input type="number" min="0" max="200" step="1" data-setting="min_free_gb" value="${h(s.min_free_gb || '3')}">
                 <div class="help">剩余空间低于该值时暂停入队，避免写满 NAS。</div>
               </div>
               <div class="field"><label>同站同时下载</label>
-                <input type="number" min="0" max="4" step="1" data-setting="site_concurrency" value="${h(s.site_concurrency || '1')}">
-                <div class="help">同一站点串行、不同站点并行；0 表示不限制。</div>
+                <input type="number" min="0" max="16" step="1" data-setting="site_concurrency" value="${h(s.site_concurrency ?? '0')}">
+                <div class="help">0 = 不额外限制；大于 0 时实际并发 = min(下载并发, 同站上限)。</div>
               </div>
               <div class="field"><label>单任务限速（Mbps）</label>
                 <input type="number" min="0" max="200" step="1" data-setting="max_speed_mbps" value="${h(s.max_speed_mbps || '0')}">
@@ -5834,7 +5838,8 @@
         $$('[data-switch]').forEach((btn) => { payload[btn.dataset.switch] = btn.classList.contains('on') ? '1' : '0'; });
         try {
           await api(gurl('/settings'), { method: 'PUT', body: payload });
-          toast('设置已保存', 'ok');
+          const restart = 'concurrency' in payload || 'site_concurrency' in payload;
+          toast(restart ? '设置已保存，下载并发重启后生效' : '设置已保存', 'ok');
           markSettingsDirty(false);
           loadStats();
         }

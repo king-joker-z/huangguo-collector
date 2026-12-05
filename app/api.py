@@ -166,6 +166,10 @@ def health(group: str = ""):
         covers_dir=str(COVERS_DIR),
         covers_writable=cover_writable,
         workers=downloads.worker_count,
+        concurrency=downloads.worker_count,
+        configured_concurrency=downloads.configured_workers,
+        site_concurrency=downloads.site_limit,
+        effective_concurrency=downloads.effective_concurrency,
         version=VERSION,
         group=group,
     )

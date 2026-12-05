@@ -32,6 +32,7 @@ class DownloadManager:
     # 下载停滞看门狗：这么久没有新进度就杀掉 ffmpeg，走失败重试
     # （重试会重新 get_playback，拿到新 token / 换到可用 CDN）。
     STALL_KILL_SECONDS = 90
+    MAX_WORKERS = 16
 
     def __init__(self, db: Database, settings: Settings, scrapers, subtitles=None) -> None:
         self.db = db
@@ -90,11 +91,26 @@ class DownloadManager:
         )
         for task in self.db.query("SELECT id FROM tasks WHERE state='queued' ORDER BY priority DESC, id"):
             self.queue.put(int(task["id"]))
-        count = max(1, min(6, count or self.settings.get_int("concurrency", 2)))
+        count = max(1, min(self.MAX_WORKERS, count or self.configured_workers))
         for index in range(count):
             thread = threading.Thread(target=self._worker_loop, name=f"dl-{index + 1}", daemon=True)
             thread.start()
             self.workers.append(thread)
+
+    @property
+    def configured_workers(self) -> int:
+        return max(1, min(self.MAX_WORKERS, self.settings.get_max_int("concurrency", 2)))
+
+    @property
+    def site_limit(self) -> int:
+        return max(0, self.settings.get_max_int("site_concurrency", 0))
+
+    @property
+    def effective_concurrency(self) -> int:
+        if not self.workers:
+            return 0
+        limit = self.site_limit
+        return min(len(self.workers), limit) if limit else len(self.workers)
 
     def shutdown(self) -> None:
         self.stop_event.set()
@@ -304,7 +320,7 @@ class DownloadManager:
                     source = str(dict(drama).get("source") or "huangguo") if drama else "huangguo"
             except Exception:
                 source = "huangguo"
-            limit = max(0, self.settings.get_int("site_concurrency", 1))
+            limit = self.site_limit
             registered = False
             if limit:
                 with self.source_lock:

@@ -78,6 +78,23 @@ class Settings:
         except (TypeError, ValueError):
             return default
 
+    def get_max_int(self, key: str, default: int = 0) -> int:
+        """跨分区取最大值，用于全局共享资源（下载 worker、同站上限）。
+
+        设置页按分区保存成 ``{group}/{key}``，后台线程没有分区上下文；
+        如果只读全局值，用户在短剧页设置的并发会被静默忽略。
+        """
+        values: list[int] = []
+        with self.lock:
+            for storage_key, text in self._data.items():
+                if storage_key != key and not storage_key.endswith("/" + key):
+                    continue
+                try:
+                    values.append(int(float(text)))
+                except (TypeError, ValueError):
+                    continue
+        return max(values) if values else default
+
     def get_float(self, key: str, default: float = 0.0, group: str | None = None) -> float:
         try:
             return float(self.get(key, str(default), group=group))
