@@ -76,6 +76,19 @@ class RecollectTests(unittest.TestCase):
         self.assertTrue(Path(self.db.get_drama(self.drama_id)["cover_path"]).exists())
         self.assertEqual(self.scraper.episode_calls, [("ph_r1", False)])
 
+    def test_recollect_keeps_old_cover_when_refresh_fails(self):
+        target = self.root / "covers" / "ph_r1.jpg"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"old-cover")
+        self.db.execute("UPDATE dramas SET cover_path=? WHERE id=?", (str(target), self.drama_id))
+        with mock.patch.object(self.scraper, "save_cover", return_value=""), \
+                mock.patch("app.covers.COVERS_DIR", target.parent):
+            res = recollect_drama(self.db, self.settings, {"ph": self.scraper}, self.drama_id)
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(res["cover"])
+        self.assertTrue(res["cover_kept"])
+        self.assertFalse(res["cover_missing"])
+
     def test_recollect_unknown_source_reports_error(self):
         self.scraper2 = RecollectFakeScraper()
         res = recollect_drama(self.db, self.settings, {}, self.drama_id)

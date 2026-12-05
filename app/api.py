@@ -321,8 +321,10 @@ def recollect_drama_api(drama_id: int, payload: dict | None = Body(None)):
     bits: list[str] = []
     if result.get("cover"):
         bits.append("海报已更新")
+    elif result.get("cover_kept"):
+        bits.append("海报下载失败，已保留旧图")
     elif result.get("cover_missing"):
-        bits.append("海报仍缺失（站点原图不可用）")
+        bits.append("海报仍缺失（站点未返回原图）")
     saved = int(result.get("episodes_saved") or 0)
     failed = int(result.get("episodes_failed") or 0)
     if saved:

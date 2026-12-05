@@ -10,6 +10,7 @@ from PIL import Image
 from app.db import Database
 from app.settings import Settings
 from app.adapters import youzi as yz
+from app.scraper import ScrapeError
 
 
 LIST_HTML = """
@@ -403,6 +404,20 @@ class EpisodeCoverTests(YouziBase):
         buf = io.BytesIO()
         Image.new("RGB", (40, 60), (120, 30, 30)).save(buf, "JPEG")
         return buf.getvalue()
+
+    def test_fetch_image_retries_after_transient_failure(self):
+        calls = {"n": 0}
+
+        def flaky(url, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ScrapeError("HTTP 403: cdn")
+            return self._jpeg(), "image/jpeg"
+
+        with mock.patch.object(self.scraper.http, "get_bytes", side_effect=flaky):
+            content = self.scraper._fetch_image("https://youzidj.com/catalogue-art/x-960.webp")
+        self.assertEqual(content, self._jpeg())
+        self.assertEqual(calls["n"], 2)
 
     def test_episode_covers_are_downloaded_and_linked(self):
         ep1 = "https://youzidj.com/dramas/sweet-moans/season-1/episode-1/"

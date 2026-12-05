@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import re
 import threading
 import time
@@ -28,6 +29,8 @@ from PIL import Image
 
 from ..config import COVERS_DIR, EPISODE_COVERS_DIR, USER_AGENT
 from ..scraper import ScrapeError, Scraper
+
+logger = logging.getLogger(__name__)
 
 BASE = "https://youzidj.com"
 SOURCE = "youzi"
@@ -970,15 +973,22 @@ class YouziScraper(Scraper):
         cands = [url]
         if "?" in url:
             cands.append(url.split("?", 1)[0])
-        for candidate in cands:
-            try:
-                content, _ = self.http.get_bytes(
-                    candidate, headers={"Referer": BASE + "/", "Accept": "image/*,*/*"}
-                )
-            except ScrapeError:
-                continue
-            if content:
-                return content
+        # CDN 偶尔会抖动/拦一次，单次失败就报“站点原图不可用”会误导；
+        # 同一地址最多试两轮，仍失败才返回空。
+        for attempt in range(2):
+            for candidate in cands:
+                try:
+                    content, _ = self.http.get_bytes(
+                        candidate, headers={"Referer": BASE + "/", "Accept": "image/*,*/*"}
+                    )
+                except ScrapeError as exc:
+                    logger.warning("封面下载失败（第 %d 轮）%s：%s", attempt + 1, candidate, exc)
+                    continue
+                if content:
+                    return content
+                logger.warning("封面下载为空（第 %d 轮）%s", attempt + 1, candidate)
+            if attempt == 0:
+                time.sleep(0.4)
         return b""
 
     @staticmethod
@@ -992,7 +1002,8 @@ class YouziScraper(Scraper):
             image.thumbnail(box, Image.LANCZOS)
             target.parent.mkdir(parents=True, exist_ok=True)
             image.save(target, "JPEG", quality=84, optimize=True)
-        except Exception:
+        except Exception as exc:
+            logger.warning("封面解码/写入失败 %s：%s", target.name, exc)
             return False
         return target.is_file() and target.stat().st_size > 0
 
@@ -1000,6 +1011,7 @@ class YouziScraper(Scraper):
         content = self._fetch_image(cover_url) if cover_url else b""
         target = COVERS_DIR / f"{site_id}.jpg"
         if not self._write_image(content, target, (600, 900)):
+            logger.warning("封面未更新 site=%s url=%s（bytes=%d）", site_id, cover_url, len(content))
             return ""
         self.db.execute("UPDATE dramas SET cover_path=? WHERE site_id=?", (str(target), str(site_id)))
         return str(target)

@@ -346,6 +346,7 @@ def recollect_drama(db: Database, settings: Settings, scrapers, drama_id: int,
         return {"ok": False, "error": f"没有可用的采集器：{source}"}
     token = set_group(module_group(str(drama.get("module") or "")))
     try:
+        had_cover = not cover_missing(drama)
         detail = provider.fetch_detail(str(drama["site_id"]))
         db.apply_detail(str(drama["site_id"]), detail)
         cover = ""
@@ -369,6 +370,7 @@ def recollect_drama(db: Database, settings: Settings, scrapers, drama_id: int,
             "title": title,
             "cover": bool(cover),
             "cover_missing": cover_missing(fresh or drama),
+            "cover_kept": (not cover) and had_cover,
             "episodes_saved": eps_saved,
             "episodes_failed": eps_failed,
             "total_ep": int((fresh or {}).get("total_ep") or 0),
