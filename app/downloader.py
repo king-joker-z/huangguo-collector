@@ -445,7 +445,12 @@ class DownloadManager:
         # 流量；token 失效自动刷新续传），再让 ffmpeg 本地合并。所选流是
         # HLS 且适配器实现了 download_stream 时启用。
         local_input = False
-        seg_dir = TMP_DIR / f"{drama['site_id']}_{episode['ep']}_segs"
+        # 缓存目录按画质分开：1080p 失败回退 720p 时，绝不能再复用上一个画质的
+        # init/分片（track id 对不上，ffmpeg 会报 no tfhd was found）。
+        seg_dir = TMP_DIR / f"{drama['site_id']}_{episode['ep']}_{quality}_segs"
+        legacy_dir = TMP_DIR / f"{drama['site_id']}_{episode['ep']}_segs"
+        if legacy_dir.exists():
+            shutil.rmtree(legacy_dir, ignore_errors=True)
         download_stream = getattr(scraper, "download_stream", None)
         if callable(download_stream) and ".m3u8" in url:
             seg_state = {"last_db": 0.0, "bytes": 0, "time": time.time()}

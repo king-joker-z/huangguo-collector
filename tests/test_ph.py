@@ -513,13 +513,13 @@ class SegmentDownloadTests(PhBase):
         workdir = self.root / "segs"
         workdir.mkdir(parents=True)
         # 预置两个已下载分片（模拟上次中断）
-        (workdir / "seg_0000.ts").write_bytes(b"a" * 100)
-        (workdir / "seg_0001.ts").write_bytes(b"b" * 100)
+        (workdir / "seg_0000.ts").write_bytes(b"\x47" + b"a" * 99)
+        (workdir / "seg_0001.ts").write_bytes(b"\x47" + b"b" * 99)
         fetched = []
 
         def fake_fetch(url, target, headers, proxies):
             fetched.append(target.name)
-            target.write_bytes(b"c" * 50)
+            target.write_bytes(b"\x47" + b"c" * 49)
             return True
 
         with mock.patch.object(PhScraper, "_load_segments", return_value={
@@ -545,7 +545,7 @@ class SegmentDownloadTests(PhBase):
             calls["fetch"] += 1
             if calls["fetch"] == 1:
                 return False  # 第一片失败 → 触发 token 刷新
-            target.write_bytes(b"c" * 50)
+            target.write_bytes(b"\x47" + b"c" * 49)
             return True
 
         def fake_playback(site_id, ep):

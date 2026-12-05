@@ -10,6 +10,89 @@ from app.adapters import ph as ph_mod
 from app.adapters.ph import PhScraper
 
 
+class Fmp4ValidationTests(unittest.TestCase):
+    """init/分片体检 + 换画质不再复用旧缓存（no tfhd was found 的两个根因）。"""
+
+    VALID_INIT = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"moov" + b"\x00" * 32
+    VALID_SEG = b"\x00\x00\x00\x10stypmsdh" + b"moof" + b"\x00" * 64
+
+    def setUp(self):
+        from app.db import Database
+        from app.settings import Settings
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db = Database(self.root / "test.db")
+        self.settings = Settings(self.db)
+        self.settings.update({"ph_base": "https://www.example-site.com"}, group="film")
+        self.scraper = PhScraper(self.db, self.settings)
+
+    def tearDown(self):
+        self.db.conn.close()
+        self.tmp.cleanup()
+
+    def test_magic_checks(self):
+        init = self.root / "init.mp4"
+        init.write_bytes(self.VALID_INIT)
+        self.assertTrue(PhScraper._looks_like_init(init))
+        init.write_bytes(b"<!DOCTYPE html><html>403</html>")
+        self.assertFalse(PhScraper._looks_like_init(init))
+        seg = self.root / "a.m4s"
+        seg.write_bytes(self.VALID_SEG)
+        self.assertTrue(PhScraper._looks_like_segment(seg, ".m4s"))
+        seg.write_bytes(b"<html>expired</html>")
+        self.assertFalse(PhScraper._looks_like_segment(seg, ".m4s"))
+        ts = self.root / "a.ts"
+        ts.write_bytes(b"\x47" + b"\x00" * 187)
+        self.assertTrue(PhScraper._looks_like_segment(ts, ".ts"))
+
+    def test_quality_switch_clears_stale_cache(self):
+        """1080p 失败留下 init/分片，回退 720p 时必须清掉，否则 track id 对不上。"""
+        workdir = self.root / "segs"
+        workdir.mkdir()
+        (workdir / "init.mp4").write_bytes(b"old init from 1080p")
+        (workdir / "seg_0000.m4s").write_bytes(b"old seg from 1080p")
+        (workdir / "meta.json").write_text(
+            '{"box": "https://cdn/other/init.mp4", "ext": ".m4s", "total": 2, "quality": "1080p"}',
+            encoding="utf-8",
+        )
+        segs = [{"url": f"https://cdn/seg-{i}.m4s?token=t", "duration": 2.0} for i in range(2)]
+
+        def fake_fetch(url, target, headers, proxies):
+            target.write_bytes(self.VALID_INIT if "init" in url else self.VALID_SEG)
+            return True
+
+        info_playlist = {"segments": segs, "map": "https://cdn/init.mp4?token=t",
+                         "encrypted": False}
+        with mock.patch.object(PhScraper, "_load_segments", return_value=info_playlist), \
+             mock.patch.object(PhScraper, "_fetch_segment", side_effect=fake_fetch):
+            info = self.scraper.download_stream(
+                {"streams": {"main": "https://cdn/master.m3u8"}}, "ph_a", 1, "720p", workdir
+            )
+        self.assertTrue((workdir / "init.mp4").read_bytes().startswith(b"\x00\x00\x00\x18ftyp"))
+        self.assertIn("seg_0001.m4s", Path(info["playlist"]).read_text(encoding="utf-8"))
+
+    def test_broken_init_fails_instead_of_writing_playlist(self):
+        """init 下成报错页时宁可失败，也不能写出 ffmpeg 读不了的 local.m3u8。"""
+        workdir = self.root / "segs"
+        segs = [{"url": f"https://cdn/seg-{i}.m4s?token=t", "duration": 2.0} for i in range(2)]
+
+        def fake_fetch(url, target, headers, proxies):
+            target.write_bytes(b"<!DOCTYPE html>error page")
+            return True
+
+        info_playlist = {"segments": segs, "map": "https://cdn/init.mp4?token=t",
+                         "encrypted": False}
+        with mock.patch.object(PhScraper, "_load_segments", return_value=info_playlist), \
+             mock.patch.object(PhScraper, "_fetch_segment", side_effect=fake_fetch), \
+             mock.patch.object(ph_mod.time, "sleep"):
+            with self.assertRaises(ph_mod.ScrapeError):
+                self.scraper.download_stream(
+                    {"streams": {"main": "https://cdn/master.m3u8"}}, "ph_a", 1, "720p", workdir
+                )
+        self.assertFalse((workdir / "local.m3u8").exists())
+
+
 class Fmp4PlaylistTests(unittest.TestCase):
     def setUp(self):
         from app.db import Database

@@ -1195,9 +1195,43 @@ class PhScraper:
         if total == 0:
             raise ScrapeError("播放列表没有分片")
 
+        # 同一个缓存目录可能被不同画质/不同片源复用：init 与分片必须同源同画质，
+        # 否则 moov 里的 track id 对不上分片，ffmpeg 会报
+        # "trun track id unknown, no tfhd was found"。这里用 meta.json 记住来源，
+        # 一旦换了画质/分片结构就整目录重来（token 变化不算换源，去掉查询串比较）。
+        meta_path = workdir / "meta.json"
+        meta = {
+            "box": self._box_key(map_url),
+            "ext": seg_ext,
+            "total": total,
+            "quality": str(quality),
+        }
+        try:
+            old_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else None
+        except (OSError, ValueError):
+            old_meta = None
+        if old_meta and (
+            str(old_meta.get("box") or "") != meta["box"]
+            or str(old_meta.get("ext") or "") != meta["ext"]
+            or int(old_meta.get("total") or 0) != total
+            or str(old_meta.get("quality") or "") != meta["quality"]
+        ):
+            logger.info("分片缓存与本次片源不一致（%s），清掉重下：%s",
+                        old_meta.get("quality"), workdir)
+            for stale in workdir.glob("seg_*"):
+                stale.unlink(missing_ok=True)
+            init_target.unlink(missing_ok=True)
+            for stale in workdir.glob("*.part"):
+                stale.unlink(missing_ok=True)
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+        def init_ready() -> bool:
+            return (not map_url) or self._looks_like_init(init_target)
+
         if map_url:
-            have_init = init_target.exists() and init_target.stat().st_size > 0
-            if not have_init:
+            if init_target.exists() and not self._looks_like_init(init_target):
+                init_target.unlink(missing_ok=True)
+            if not init_target.exists():
                 if not self._fetch_segment(map_url, init_target, headers, proxies):
                     # init 段拿不到（token 失效）→ 走后面的刷新逻辑
                     pass
@@ -1210,8 +1244,13 @@ class PhScraper:
             done = []
             for position in range(total):
                 target = seg_file(position)
-                if target.exists() and target.stat().st_size > 0:
-                    done.append(position)
+                if not target.exists() or target.stat().st_size <= 0:
+                    continue
+                if not self._looks_like_segment(target, seg_ext):
+                    # 上次留下的坏分片（报错页/换源残留）不能当断点续传
+                    target.unlink(missing_ok=True)
+                    continue
+                done.append(position)
             return done
 
         cached = cached_indices()
@@ -1254,6 +1293,11 @@ class PhScraper:
                         ok = future.result()
                     except Exception:
                         ok = False
+                    if ok and not self._looks_like_segment(seg_file(position), seg_ext):
+                        seg_file(position).unlink(missing_ok=True)
+                        logger.warning("分片内容不是有效 %s 数据，已丢弃重下：%s",
+                                       seg_ext.lstrip("."), seg_file(position).name)
+                        ok = False
                     if ok:
                         report(position)
                     else:
@@ -1279,8 +1323,8 @@ class PhScraper:
 
         missing = [i for i in range(total) if i not in set(cached)]
         failure_rounds = 0
-        # init 段没下成时也进入重试流程（首轮会把它当失败处理）
-        if map_url and not (init_target.exists() and init_target.stat().st_size > 0):
+        # init 段没下成 / 文件坏了时也进入重试流程（首轮会把它当失败处理）
+        if map_url and not init_ready():
             failing = [-1, *missing]
         else:
             failing = missing
@@ -1289,7 +1333,11 @@ class PhScraper:
                 raise cancelled()
             failed = run_wave([i for i in failing if i >= 0])
             if -1 in failing and map_url:
-                if not self._fetch_segment(map_url, init_target, headers, proxies):
+                if init_target.exists() and not self._looks_like_init(init_target):
+                    init_target.unlink(missing_ok=True)
+                if not (init_target.exists() or self._fetch_segment(map_url, init_target, headers, proxies)) \
+                        or not self._looks_like_init(init_target):
+                    init_target.unlink(missing_ok=True)
                     failed.append(-1)
             if not failed:
                 break
@@ -1304,11 +1352,26 @@ class PhScraper:
             time.sleep(1.0)
             refresh_playlist()
             failing = [i for i in failed if i >= 0]
-            if -1 in failed and map_url:
-                if self._fetch_segment(map_url, init_target, headers, proxies):
-                    failing = [i for i in failing if i != -1]
-                else:
-                    failing = [-1, *failing]
+            # 刷新可能换掉 init 地址（已删掉旧 init），必须重新拉一次
+            if map_url and not init_ready():
+                failing = [-1, *[i for i in failing if i != -1]]
+
+        # 写播放列表前做最后体检：init 必须是有效 moov，分片必须齐全且格式正确，
+        # 否则宁可失败重试，也不要产出一个 ffmpeg 读不了的 local.m3u8。
+        if map_url:
+            if not init_target.exists():
+                init_target.unlink(missing_ok=True)
+                self._fetch_segment(map_url, init_target, headers, proxies)
+            if not self._looks_like_init(init_target):
+                raise ScrapeError(
+                    "init 段缺失或已损坏（CDN token 可能过期）；分片已保留，重试会接着续传"
+                )
+        bad = [i for i in range(total) if not self._looks_like_segment(seg_file(i), seg_ext)]
+        if bad:
+            raise ScrapeError(
+                f"有 {len(bad)} 个分片内容不完整（首个 #{bad[0] + 1}）；"
+                "分片已保留，重试会续传补齐"
+            )
 
         playlist = workdir / "local.m3u8"
         lines = [
@@ -1332,8 +1395,43 @@ class PhScraper:
             "playlist": str(playlist),
             "segments": total,
             "duration": total_duration,
-            "bytes": bytes_done,
+            "bytes": state["bytes"],
         }
+
+    @staticmethod
+    def _box_key(url: str) -> str:
+        """分片/init 地址去掉 token 查询串，只留 scheme+host+path。"""
+        try:
+            parts = urlparse(str(url or ""))
+            return f"{parts.scheme}://{parts.netloc}{parts.path}"
+        except ValueError:
+            return str(url or "")
+
+    @staticmethod
+    def _looks_like_init(path: Path) -> bool:
+        """init 段必须是 fMP4：带 ftyp 盒且里面有 moov（没有 moov 就是坏文件/报错页）。"""
+        try:
+            with open(path, "rb") as handle:
+                head = handle.read(1 << 20)
+        except OSError:
+            return False
+        if b"ftyp" not in head[:64]:
+            return False
+        return b"moov" in head
+
+    @staticmethod
+    def _looks_like_segment(path: Path, ext: str) -> bool:
+        """TS 分片以 0x47 开头；fMP4 分片以 styp/moof/sidx/mdat 盒开头。"""
+        try:
+            with open(path, "rb") as handle:
+                head = handle.read(16)
+        except OSError:
+            return False
+        if not head:
+            return False
+        if ext == ".ts":
+            return head[0] == 0x47
+        return any(tag in head for tag in (b"styp", b"moof", b"sidx", b"mdat", b"ftyp"))
 
     @staticmethod
     def _attr(tag: str, name: str) -> str:
