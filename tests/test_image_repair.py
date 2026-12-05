@@ -2,9 +2,10 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from app import nfo
-from app.covers import ImageRepairManager
+from app.covers import ImageRepairManager, recollect_drama
 from app.downloader import DownloadManager
 from app.db import Database
 from app.settings import Settings
@@ -27,6 +28,75 @@ class FakeScraper:
             "UPDATE dramas SET cover_path=? WHERE site_id=?", (str(target), str(site_id))
         )
         return str(target)
+
+
+class RecollectFakeScraper(FakeScraper):
+    def __init__(self):
+        super().__init__()
+        self.episode_calls = []
+
+    def save_episode_covers(self, site_id, force=False):
+        self.episode_calls.append((site_id, force))
+        return {"saved": 3, "failed": 1}
+
+
+class RecollectTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db = Database(self.root / "test.db")
+        self.settings = Settings(self.db)
+        self.settings.update({"download_root": str(self.root / "lib")})
+        self.settings.reload()
+        self.scraper = RecollectFakeScraper()
+        self.scraper.db = self.db
+        self.scraper.cover_dir = self.root / "covers"
+        self.drama_id, _, _ = self.db.upsert_card({
+            "site_id": "ph_r1", "module": "ph_creator", "title": "Recollect Me",
+            "url": "https://x.example.com/view_video.php?viewkey=r1",
+            "total_ep": 2, "tags": [], "badges": [], "source": "ph",
+        })
+        self.db.apply_detail("ph_r1", {
+            "site_id": "ph_r1", "title": "Recollect Me", "cover_url": "https://cdn.example.com/r.jpg",
+            "total_ep": 2,
+            "episodes": [{"ep": 1, "site_video_id": "v1", "title": "e1", "cover_url": ""}],
+        })
+
+    def tearDown(self):
+        self.db.conn.close()
+        self.tmp.cleanup()
+
+    def test_recollect_saves_cover_and_episode_covers(self):
+        res = recollect_drama(self.db, self.settings, {"ph": self.scraper}, self.drama_id)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["cover"])
+        self.assertFalse(res["cover_missing"])
+        self.assertEqual(res["episodes_saved"], 3)
+        self.assertEqual(res["episodes_failed"], 1)
+        self.assertTrue(Path(self.db.get_drama(self.drama_id)["cover_path"]).exists())
+        self.assertEqual(self.scraper.episode_calls, [("ph_r1", False)])
+
+    def test_recollect_unknown_source_reports_error(self):
+        self.scraper2 = RecollectFakeScraper()
+        res = recollect_drama(self.db, self.settings, {}, self.drama_id)
+        self.assertFalse(res["ok"])
+        self.assertIn("采集器", res["error"])
+
+    def test_drama_cover_falls_back_to_remote_when_file_gone(self):
+        drama = self.db.get_drama(self.drama_id)
+        self.db.execute("UPDATE dramas SET cover_path=? WHERE id=?",
+                        (str(self.root / "covers" / "gone.jpg"), self.drama_id))
+        detail = self.db.get_drama_detail(self.drama_id)
+        self.assertEqual(detail["cover"], "https://cdn.example.com/r.jpg")
+
+    def test_drama_cover_prefers_existing_local_file(self):
+        target = self.root / "covers" / "ph_r1.jpg"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"j")
+        self.db.execute("UPDATE dramas SET cover_path=? WHERE id=?", (str(target), self.drama_id))
+        with mock.patch("app.db.COVERS_DIR", target.parent):
+            detail = self.db.get_drama_detail(self.drama_id)
+        self.assertEqual(detail["cover"], "/covers/ph_r1.jpg")
 
 
 class DownloadMetaTests(unittest.TestCase):
@@ -113,6 +183,30 @@ class ImageRepairTests(unittest.TestCase):
         drama = dict(self.db.get_drama(self.drama_id))
         self.assertTrue(self.images._rescue_cover(drama, {"ph": self.scraper}))
         self.assertTrue(Path(self.db.get_drama(self.drama_id)["cover_path"]).exists())
+
+    def test_collect_includes_undownloaded_drama_missing_cover(self):
+        other, _, _ = self.db.upsert_card({
+            "site_id": "ph_n1", "module": "ph_creator", "title": "No Download Yet",
+            "url": "https://x.example.com/view_video.php?viewkey=n1",
+            "total_ep": 1, "tags": [], "badges": [], "source": "ph",
+        })
+        hits = {h["id"]: h for h in self.images.collect(group="film")}
+        self.assertIn(other, hits)
+        self.assertEqual(hits[other]["gaps"], ["cover"])
+
+    def test_run_repairs_cover_only_drama(self):
+        other, _, _ = self.db.upsert_card({
+            "site_id": "ph_n2", "module": "ph_creator", "title": "Cover Only",
+            "url": "https://x.example.com/view_video.php?viewkey=n2",
+            "total_ep": 1, "tags": [], "badges": [], "source": "ph",
+        })
+        started, _ = self.images.start(group="film", drama_ids=[other])
+        self.assertTrue(started)
+        self.images.thread.join(10)
+        st = self.images.status()
+        self.assertEqual(st["state"], "done")
+        self.assertEqual(st["fixed"], 1)
+        self.assertEqual(st["failed"], 0)
 
     def test_collect_empty_when_images_present(self):
         drama = dict(self.db.get_drama(self.drama_id))

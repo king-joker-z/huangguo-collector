@@ -26,7 +26,7 @@ import requests
 from bs4 import BeautifulSoup
 from PIL import Image
 
-from ..config import COVERS_DIR, USER_AGENT
+from ..config import COVERS_DIR, EPISODE_COVERS_DIR, USER_AGENT
 from ..scraper import ScrapeError, Scraper
 
 BASE = "https://youzidj.com"
@@ -520,7 +520,7 @@ class YouziScraper(Scraper):
     # ------------------------------------------------------------------ 播放
     def _episode_row(self, site_id: str, ep: int):
         return self.db.query(
-            "SELECT e.id AS ep_id, e.drama_id, e.site_video_id, e.cover_url, e.duration "
+            "SELECT e.id AS ep_id, e.drama_id, e.site_video_id, e.cover_url, e.cover_path, e.duration "
             "FROM episodes e JOIN dramas d ON d.id=e.drama_id "
             "WHERE d.site_id=? AND e.ep=? LIMIT 1",
             (site_id, int(ep)),
@@ -963,33 +963,116 @@ class YouziScraper(Scraper):
         }
 
     # ------------------------------------------------------------------ 封面
-    def save_cover(self, site_id: str, cover_url: str) -> str:
-        if not cover_url:
-            return ""
-        url = self._abs(cover_url)
-        content = b""
-        for candidate in (url, url.split("?", 1)[0]):
+    def _fetch_image(self, url: str) -> bytes:
+        url = self._abs(url)
+        if not url:
+            return b""
+        cands = [url]
+        if "?" in url:
+            cands.append(url.split("?", 1)[0])
+        for candidate in cands:
             try:
                 content, _ = self.http.get_bytes(
                     candidate, headers={"Referer": BASE + "/", "Accept": "image/*,*/*"}
                 )
-                if content:
-                    break
             except ScrapeError:
                 continue
+            if content:
+                return content
+        return b""
+
+    @staticmethod
+    def _write_image(content: bytes, target: Path, box: tuple[int, int]) -> bool:
         if not content:
-            return ""
+            return False
         try:
             image = Image.open(io.BytesIO(content))
             image.load()
-        except Exception:
-            return ""
-        target = COVERS_DIR / f"{site_id}.jpg"
-        try:
             image = image.convert("RGB")
-            image.thumbnail((600, 900), Image.LANCZOS)
+            image.thumbnail(box, Image.LANCZOS)
+            target.parent.mkdir(parents=True, exist_ok=True)
             image.save(target, "JPEG", quality=84, optimize=True)
         except Exception:
+            return False
+        return target.is_file() and target.stat().st_size > 0
+
+    def save_cover(self, site_id: str, cover_url: str) -> str:
+        content = self._fetch_image(cover_url) if cover_url else b""
+        target = COVERS_DIR / f"{site_id}.jpg"
+        if not self._write_image(content, target, (600, 900)):
             return ""
         self.db.execute("UPDATE dramas SET cover_path=? WHERE site_id=?", (str(target), str(site_id)))
         return str(target)
+
+    def episode_cover_url(self, site_id: str, ep: int) -> str:
+        """分集详情页的 og:image，就是站点给这一集配的封面。"""
+        with self._cache_lock:
+            pages = dict(self._ep_pages.get(site_id) or {})
+        if int(ep) not in pages:
+            try:
+                self.fetch_detail(site_id)
+            except ScrapeError:
+                return ""
+            with self._cache_lock:
+                pages = dict(self._ep_pages.get(site_id) or {})
+        page = pages.get(int(ep)) or {}
+        url = str(page.get("url") or "")
+        if not url:
+            return ""
+        try:
+            soup = self._soup(url)
+        except ScrapeError:
+            return ""
+        og = soup.select_one("meta[property='og:image']")
+        return self._abs(og.get("content") or "") if og else ""
+
+    def save_episode_cover(self, site_id: str, ep: int, cover_url: str = "") -> str:
+        rows = self._episode_row(site_id, ep)
+        if not rows:
+            return ""
+        if not cover_url:
+            with self._cache_lock:
+                row = rows[0]
+            cover_url = str(row["cover_url"] or "") or self.episode_cover_url(site_id, ep)
+        content = self._fetch_image(cover_url) if cover_url else b""
+        target = EPISODE_COVERS_DIR / f"{site_id}_{int(ep)}.jpg"
+        if not self._write_image(content, target, (720, 720)):
+            return ""
+        try:
+            self.db.set_episode_cover(int(rows[0]["drama_id"]), int(ep), str(target), cover_url)
+        except Exception:
+            return ""
+        return str(target)
+
+    def save_episode_covers(self, site_id: str, eps: list[int] | None = None,
+                            force: bool = False) -> dict:
+        """逐集抓站点封面，落到 data/covers/episodes/<site_id>_<ep>.jpg。"""
+        if not self._ep_pages.get(site_id):
+            try:
+                self.fetch_detail(site_id)
+            except ScrapeError as exc:
+                return {"saved": 0, "failed": 0, "error": str(exc)[:160]}
+        with self._cache_lock:
+            numbers = sorted((self._ep_pages.get(site_id) or {}).keys())
+        if eps:
+            wanted = {int(e) for e in eps}
+            numbers = [n for n in numbers if n in wanted]
+        saved = failed = 0
+        for ep in numbers:
+            target = EPISODE_COVERS_DIR / f"{site_id}_{int(ep)}.jpg"
+            if not force and target.is_file() and target.stat().st_size > 0:
+                rows = self._episode_row(site_id, ep)
+                if rows and not str(rows[0]["cover_path"] or ""):
+                    try:
+                        self.db.set_episode_cover(
+                            int(rows[0]["drama_id"]), int(ep), str(target),
+                            str(rows[0]["cover_url"] or ""),
+                        )
+                    except Exception:
+                        pass
+                continue
+            if self.save_episode_cover(site_id, int(ep)):
+                saved += 1
+            else:
+                failed += 1
+        return {"saved": saved, "failed": failed}

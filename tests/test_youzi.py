@@ -1,8 +1,11 @@
 """柚子短剧（youzidj.com）适配器：列表、详情、多季合并、播放、分片下载。"""
+import io
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+from PIL import Image
 
 from app.db import Database
 from app.settings import Settings
@@ -374,6 +377,68 @@ class DownloadStreamTests(YouziBase):
                 self.scraper.download_stream(self._payload(), "yz_drama_test", 1, "hevc",
                                              self.root / "segs")
         self.assertFalse((self.root / "segs" / "local.m3u8").exists())
+
+
+class EpisodeCoverTests(YouziBase):
+    SITE = "yz_drama_sweet-moans"
+
+    def setUp(self):
+        super().setUp()
+        self.db.upsert_card({
+            "site_id": self.SITE, "module": "yz_drama", "title": "好呻吟",
+            "url": "https://youzidj.com/dramas/sweet-moans/", "total_ep": 2,
+            "tags": [], "badges": [], "source": "youzi",
+        })
+        self.db.apply_detail(self.SITE, {
+            "site_id": self.SITE, "title": "好呻吟", "cover_url": "https://cdn.example.com/a.webp",
+            "total_ep": 2,
+            "episodes": [
+                {"ep": 1, "site_video_id": "vid-1", "title": "e1", "cover_url": ""},
+                {"ep": 2, "site_video_id": "vid-2", "title": "e2", "cover_url": ""},
+            ],
+        })
+
+    @staticmethod
+    def _jpeg() -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (40, 60), (120, 30, 30)).save(buf, "JPEG")
+        return buf.getvalue()
+
+    def test_episode_covers_are_downloaded_and_linked(self):
+        ep1 = "https://youzidj.com/dramas/sweet-moans/season-1/episode-1/"
+        ep2 = "https://youzidj.com/dramas/sweet-moans/season-1/episode-2/"
+        pages = {
+            "https://youzidj.com/dramas/sweet-moans/": DETAIL_ONE_SEASON,
+            ep1: '<html><head><meta property="og:image" content="https://cdn.example.com/e1.jpg"></head></html>',
+            ep2: '<html><head><meta property="og:image" content="https://cdn.example.com/e2.jpg"></head></html>',
+        }
+
+        def fake_text(url, **kwargs):
+            return pages[url]
+
+        target_dir = self.root / "epcovers"
+        with mock.patch.object(self.scraper.http, "get_text", side_effect=fake_text), \
+                mock.patch.object(self.scraper.http, "get_bytes", return_value=(self._jpeg(), "image/jpeg")), \
+                mock.patch.object(yz, "EPISODE_COVERS_DIR", target_dir):
+            res = self.scraper.save_episode_covers(self.SITE)
+        self.assertEqual(res, {"saved": 2, "failed": 0})
+        for ep in (1, 2):
+            cover = target_dir / f"{self.SITE}_{ep}.jpg"
+            self.assertTrue(cover.is_file() and cover.stat().st_size > 0)
+        eps = self.db.get_episodes(self.db.get_drama_by_site_id(self.SITE)["id"])
+        self.assertTrue(all(str(e["cover_path"]).endswith(".jpg") for e in eps))
+        self.assertTrue(all(str(e["cover_url"]).startswith("https://cdn.example.com/e") for e in eps))
+
+    def test_episode_covers_skips_existing_file(self):
+        target_dir = self.root / "epcovers"
+        target_dir.mkdir(parents=True)
+        (target_dir / f"{self.SITE}_1.jpg").write_bytes(self._jpeg())
+        with mock.patch.object(yz, "EPISODE_COVERS_DIR", target_dir), \
+                mock.patch.object(self.scraper.http, "get_text", return_value=DETAIL_ONE_SEASON), \
+                mock.patch.object(self.scraper, "save_episode_cover", return_value="/tmp/x.jpg") as saver:
+            res = self.scraper.save_episode_covers(self.SITE)
+        self.assertEqual(res["saved"], 1)
+        self.assertEqual(saver.call_count, 1)
 
 
 class DedupTests(YouziBase):

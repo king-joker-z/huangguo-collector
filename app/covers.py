@@ -116,16 +116,28 @@ class CoverBackfillManager:
                 )
 
 
+def cover_missing(drama) -> bool:
+    """站点封面：DB 路径失效或文件不存在时，再看 data/covers 里按 site_id 命名的缓存。"""
+    text = str(drama.get("cover_path") or "").strip()
+    if text:
+        cover = Path(text)
+        try:
+            if cover.is_file() and cover.stat().st_size > 0:
+                return False
+        except OSError:
+            pass
+    site_cover = COVERS_DIR / f"{drama.get('site_id') or ''}.jpg"
+    try:
+        return not (site_cover.is_file() and site_cover.stat().st_size > 0)
+    except OSError:
+        return True
+
+
 def missing_images(settings: Settings, drama, episodes) -> list[str]:
     """检查一条已下载条目的图片缺口：poster / fanart / 缩略图 / 站点封面。"""
     folder = nfo.show_folder(settings, drama)
     gaps: list[str] = []
-    cover_text = str(drama.get("cover_path") or "").strip()
-    cover = Path(cover_text) if cover_text else Path("/nonexistent-cover")
-    site_cover = COVERS_DIR / f"{drama.get('site_id') or ''}.jpg"
-    if not (cover_text and cover.is_file() and cover.stat().st_size > 0) and not (
-        site_cover.is_file() and site_cover.stat().st_size > 0
-    ):
+    if cover_missing(drama):
         gaps.append("cover")
     poster = folder / "poster.jpg"
     if not (poster.exists() and poster.stat().st_size > 0):
@@ -164,6 +176,7 @@ class ImageRepairManager:
             "done": 0,
             "fixed": 0,
             "failed": 0,
+            "episodes": 0,
             "missing": 0,
             "message": "",
             "errors": [],
@@ -175,31 +188,47 @@ class ImageRepairManager:
         with self.lock:
             return dict(self.job)
 
-    def collect(self, group: str = "", drama_ids: list[int] | None = None) -> list[dict]:
+    def collect(self, group: str = "", drama_ids: list[int] | None = None,
+                episode_covers: bool = False) -> list[dict]:
+        """只查必要字段，几千部短剧也能秒出结果；只有已下载的才去算 poster/thumb。"""
         table = self.db.scope_table(group)
-        sql = (f"SELECT d.id FROM dramas d JOIN {table} s ON s.id=d.id "
-               "WHERE EXISTS (SELECT 1 FROM episodes e WHERE e.drama_id=d.id AND e.state='done')")
+        sql = (f"SELECT d.id,d.title,d.cover_path,d.site_id,d.module,d.source,"
+               f"(SELECT COUNT(*) FROM episodes e WHERE e.drama_id=d.id AND e.state='done') done_ep "
+               f"FROM dramas d JOIN {table} s ON s.id=d.id")
         params: list = []
         if drama_ids:
-            sql += f" AND d.id IN ({','.join('?' for _ in drama_ids)})"
+            sql += f" WHERE d.id IN ({','.join('?' for _ in drama_ids)})"
             params.extend(int(i) for i in drama_ids)
+        rows = [dict(r) for r in self.db.query(sql, params)]
+        missing_eps: dict[int, int] = {}
+        if episode_covers:
+            for r in self.db.query(
+                "SELECT drama_id, COUNT(*) n FROM episodes WHERE IFNULL(cover_path,'')='' GROUP BY drama_id"
+            ):
+                missing_eps[int(r["drama_id"])] = int(r["n"])
         hits: list[dict] = []
-        for row in self.db.query(sql, params):
-            detail = self.db.get_drama_detail(int(row["id"]))
-            if not detail:
-                continue
-            episodes = detail.get("episodes") or []
-            gaps = missing_images(self.settings, detail, episodes)
+        for row in rows:
+            gaps: list[str] = []
+            if cover_missing(row):
+                gaps.append("cover")
+            if int(row.get("done_ep") or 0) > 0:
+                detail = self.db.get_drama_detail(int(row["id"]))
+                if detail:
+                    gaps = missing_images(self.settings, detail, detail.get("episodes") or [])
+            if episode_covers and missing_eps.get(int(row["id"])):
+                provider = self.scrapers.get(str(row.get("source") or "huangguo"))
+                if provider is not None and hasattr(provider, "save_episode_covers"):
+                    gaps.append("episode_covers")
             if gaps:
-                hits.append({"id": int(row["id"]), "title": detail.get("title_zh") or detail.get("title") or "",
-                             "gaps": gaps})
+                hits.append({"id": int(row["id"]), "title": row.get("title") or "", "gaps": gaps})
         return hits
 
-    def start(self, group: str = "", drama_ids: list[int] | None = None) -> tuple[bool, str]:
+    def start(self, group: str = "", drama_ids: list[int] | None = None,
+              episode_covers: bool = False) -> tuple[bool, str]:
         with self.lock:
             if self.job.get("state") == "running":
                 return False, "补图任务正在进行中"
-            hits = self.collect(group, drama_ids)
+            hits = self.collect(group, drama_ids, episode_covers=episode_covers)
             self.job = self._idle()
             self.job.update({
                 "state": "running",
@@ -209,7 +238,7 @@ class ImageRepairManager:
                 "started_at": now_str(),
             })
             self.thread = threading.Thread(
-                target=self._run, args=(hits,), name="image-repair", daemon=True
+                target=self._run, args=(hits, episode_covers), name="image-repair", daemon=True
             )
             self.thread.start()
         return True, f"开始补全 {len(hits)} 部的缺失图片"
@@ -236,12 +265,14 @@ class ImageRepairManager:
         except Exception:
             return False
 
-    def _run(self, hits: list[dict]) -> None:
+    def _run(self, hits: list[dict], episode_covers: bool = False) -> None:
         fixed = failed = 0
+        ep_saved = ep_failed = 0
         errors: list[str] = []
         try:
             for index, hit in enumerate(hits, start=1):
-                drama = self.db.get_drama(int(hit["id"]))
+                row = self.db.get_drama(int(hit["id"]))
+                drama = dict(row) if row else None
                 token = set_group(module_group(str(drama["module"] or ""))) if drama else None
                 try:
                     if not drama:
@@ -258,9 +289,19 @@ class ImageRepairManager:
                             drama = fresh
                             detail = self.db.get_drama_detail(int(hit["id"])) or detail
                             episodes = detail.get("episodes") or episodes
-                    nfo.write_art(self.settings, detail, force=True)
-                    nfo.refresh_fanart_thumb(self.settings, detail, episodes)
-                    remaining = missing_images(self.settings, detail, episodes)
+                    if episode_covers and "episode_covers" in (hit.get("gaps") or []):
+                        provider = self.scrapers.get(str(drama.get("source") or "huangguo"))
+                        if provider is not None and hasattr(provider, "save_episode_covers"):
+                            res = provider.save_episode_covers(str(drama["site_id"]))
+                            ep_saved += int(res.get("saved") or 0)
+                            ep_failed += int(res.get("failed") or 0)
+                    done_eps = [e for e in episodes if e.get("state") == "done"]
+                    if done_eps:
+                        nfo.write_art(self.settings, detail, force=True)
+                        nfo.refresh_fanart_thumb(self.settings, detail, episodes)
+                        remaining = missing_images(self.settings, detail, episodes)
+                    else:
+                        remaining = ["cover"] if cover_missing(detail) else []
                     if remaining:
                         failed += 1
                         errors.append(f"#{hit['id']} {hit.get('title') or ''} 仍缺 {','.join(remaining)}")
@@ -274,18 +315,65 @@ class ImageRepairManager:
                         reset_group(token)
                 with self.lock:
                     self.job.update(
-                        done=index, fixed=fixed, failed=failed,
-                        message=f"补全缺失图片 {index}/{len(hits)}",
+                        done=index, fixed=fixed, failed=failed, episodes=ep_saved,
+                        message=f"补全缺失图片 {index}/{len(hits)}" + (f"，集封面 +{ep_saved}" if ep_saved else ""),
                     )
             with self.lock:
                 self.job.update(
                     state="done",
                     fixed=fixed,
                     failed=failed,
-                    message=f"完成：补齐 {fixed} 部" + (f"，仍缺 {failed} 部" if failed else ""),
+                    message=f"完成：补齐 {fixed} 部" + (f"，集封面 {ep_saved} 张" if ep_saved else "")
+                    + (f"，仍缺 {failed} 部" if failed else ""),
                     errors=errors[-20:],
                     finished_at=now_str(),
                 )
         except Exception as exc:
             with self.lock:
                 self.job.update(state="error", message=f"补图异常：{exc}", finished_at=now_str())
+
+
+def recollect_drama(db: Database, settings: Settings, scrapers, drama_id: int,
+                    force: bool = False) -> dict:
+    """单剧重采：详情 + 海报 + 分集封面（站点支持的）+ 已下载剧集的 NFO/art。"""
+    row = db.get_drama(drama_id)
+    if not row:
+        return {"ok": False, "error": "剧集不存在"}
+    drama = dict(row)
+    source = str(drama.get("source") or "huangguo")
+    provider = scrapers.get(source)
+    if provider is None:
+        return {"ok": False, "error": f"没有可用的采集器：{source}"}
+    token = set_group(module_group(str(drama.get("module") or "")))
+    try:
+        detail = provider.fetch_detail(str(drama["site_id"]))
+        db.apply_detail(str(drama["site_id"]), detail)
+        cover = ""
+        if detail.get("cover_url"):
+            cover = provider.save_cover(str(drama["site_id"]), str(detail["cover_url"])) or ""
+        eps_saved = eps_failed = 0
+        if hasattr(provider, "save_episode_covers"):
+            res = provider.save_episode_covers(str(drama["site_id"]), force=force)
+            eps_saved = int(res.get("saved") or 0)
+            eps_failed = int(res.get("failed") or 0)
+        fresh = db.get_drama_detail(drama_id)
+        if fresh and int(fresh.get("done_ep") or 0) > 0:
+            try:
+                nfo.write_art(settings, fresh, force=True)
+                nfo.refresh_fanart_thumb(settings, fresh, fresh.get("episodes") or [])
+            except Exception:
+                pass
+        title = (fresh or drama).get("title") or ""
+        return {
+            "ok": True,
+            "title": title,
+            "cover": bool(cover),
+            "cover_missing": cover_missing(fresh or drama),
+            "episodes_saved": eps_saved,
+            "episodes_failed": eps_failed,
+            "total_ep": int((fresh or {}).get("total_ep") or 0),
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:200]}
+    finally:
+        reset_group(token)

@@ -22,6 +22,7 @@ from .config import (
     module_media_type,
     modules_in_group,
 )
+from .covers import recollect_drama
 from .creators import CreatorManager, skip_short_video
 from .db import now_str
 from .groupctx import reset_group, set_group
@@ -307,6 +308,29 @@ def scan_drama(drama_id: int):
         reset_group(token)
     data = db.get_drama_detail(drama_id)
     return ok(drama=data, message="详情已更新")
+
+
+@router.post("/dramas/{drama_id}/recollect")
+def recollect_drama_api(drama_id: int, payload: dict | None = Body(None)):
+    """单剧重采：重新抓详情、海报、分集封面，并重建已下载剧集的图片与 NFO。"""
+    force = bool((payload or {}).get("force"))
+    result = recollect_drama(db, settings, scrapers, drama_id, force=force)
+    if not result.get("ok"):
+        fail(str(result.get("error") or "重采失败"), 502)
+    data = db.get_drama_detail(drama_id)
+    bits: list[str] = []
+    if result.get("cover"):
+        bits.append("海报已更新")
+    elif result.get("cover_missing"):
+        bits.append("海报仍缺失（站点原图不可用）")
+    saved = int(result.get("episodes_saved") or 0)
+    failed = int(result.get("episodes_failed") or 0)
+    if saved:
+        bits.append(f"集封面 +{saved}")
+    if failed:
+        bits.append(f"集封面失败 {failed}")
+    message = "重采完成：" + ("，".join(bits) if bits else "详情已更新")
+    return ok(drama=data, message=message, **result)
 
 
 @router.post("/dramas/{drama_id}/download")
@@ -1622,9 +1646,9 @@ def image_repair_status():
 
 
 @router.get("/images/repair/pending")
-def image_repair_pending(group: str = Query("")):
-    """列出已下载但缺图的条目，先预览再决定要不要补。"""
-    hits = images.collect(group)
+def image_repair_pending(group: str = Query(""), episodes: int = Query(0)):
+    """列出缺图的条目（含未下载但有海报缺口的短剧），先预览再决定要不要补。"""
+    hits = images.collect(group, episode_covers=bool(episodes))
     return ok(count=len(hits), items=hits[:200])
 
 
@@ -1633,7 +1657,10 @@ def image_repair_start(payload: dict | None = Body(None)):
     payload = payload or {}
     group = str(payload.get("group") or "")
     ids = [int(i) for i in (payload.get("ids") or [])]
-    started, message = images.start(group=group, drama_ids=ids or None)
+    started, message = images.start(
+        group=group, drama_ids=ids or None,
+        episode_covers=bool(payload.get("episodes")),
+    )
     if not started:
         fail(message, 409)
     return ok(images=images.status(), message=message)

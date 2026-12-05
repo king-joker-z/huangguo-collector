@@ -157,9 +157,13 @@
   }
 
   function coverHTML(item, extra = '') {
-    const src = item.cover || item.cover_url || '';
+    const src = item.cover || '';
+    const fallback = item.cover_url && item.cover_url !== src ? item.cover_url : '';
     const char = h((item.title || '?').trim().charAt(0));
-    return `${src ? `<img src="${h(src)}" alt="" loading="lazy" ${extra} onerror="this.style.display='none'">` : ''}
+    const onerr = fallback
+      ? `if(this.dataset.fb){this.src=this.dataset.fb;this.removeAttribute('data-fb')}else{this.style.display='none'}`
+      : `this.style.display='none'`;
+    return `${src ? `<img src="${h(src)}" data-fb="${h(fallback)}" alt="" loading="lazy" referrerpolicy="no-referrer" ${extra} onerror="${onerr}">` : ''}
       <div class="ph">${char}</div>`;
   }
 
@@ -1001,6 +1005,7 @@
             <button class="btn" data-action="detail-watch">▶ 观看</button>
             <button class="btn ${d.subscribed ? 'sub-on' : ''}" data-action="detail-subscribe">${d.subscribed ? '◉ 已订阅' : '◉ 订阅追更'}</button>
             <button class="btn" data-action="detail-scan">同步详情</button>
+            <button class="btn" data-action="detail-recollect" title="重新抓取详情、海报与分集封面；已下载的会重建图片和 NFO">重采本剧</button>
             <button class="btn ghost" data-action="detail-nfo">生成 NFO</button>
             <button class="btn ghost" data-action="detail-covers">补集封面</button>
             <button class="btn ghost" data-action="detail-subtitle">生成中文字幕</button>
@@ -1077,7 +1082,7 @@
     const stateClass = ep.state === 'done' ? 'done' : ep.state === 'downloading' ? 'downloading' : ep.state === 'queued' ? 'queued' : ep.state === 'failed' ? 'failed' : '';
     const stateText = ep.state === 'done' ? '已下载' : ep.state === 'downloading' ? '下载中' : ep.state === 'queued' ? '排队中' : ep.state === 'failed' ? '失败' : (ep.duration ? fmtDuration(ep.duration) : '待下载');
     return `<div class="ep ${stateClass} ${selected ? 'selected' : ''}" data-ep="${ep.ep}" title="${h(ep.synopsis || ep.title || '')}">
-      ${ep.thumb ? `<img src="${h(ep.thumb)}" alt="" loading="lazy" onerror="this.style.display='none'">` : ''}
+      ${ep.thumb ? `<img src="${h(ep.thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer" ${ep.cover_url ? `data-fb="${h(ep.cover_url)}"` : ''} onerror="if(this.dataset.fb){this.src=this.dataset.fb;this.removeAttribute('data-fb')}else{this.style.display='none'}">` : ''}
       <b>${String(ep.ep).padStart(2, '0')}</b>
       <small>${stateText}</small>
       <span class="ep-dot"></span>
@@ -2384,8 +2389,12 @@
                 <button class="btn sm" data-action="local-sync">开始</button>
               </div>
               <div class="tool">
-                <div><b>补全缺失图片</b><span>扫描已下载内容，重新采集海报与封面</span></div>
+                <div><b>补全缺失图片</b><span>扫描海报/封面缺口（含未下载的短剧），重新采集</span></div>
                 <button class="btn sm" data-action="image-repair">开始</button>
+              </div>
+              <div class="tool">
+                <div><b>补全短剧集封面</b><span>逐部抓分集封面，柚子短剧走站点原图，较慢</span></div>
+                <button class="btn sm" data-action="episode-covers">开始</button>
               </div>
               <div class="tool">
                 <div><b>重建 NFO / 海报</b><span>全部重写并同步改名，最彻底也最慢</span></div>
@@ -2403,6 +2412,7 @@
             <div class="tool-status">
               <div class="hint" id="local-sync-status"></div>
               <div class="hint" id="image-repair-status"></div>
+              <div class="hint" id="episode-covers-status"></div>
               <div class="hint" id="nfo-rebuild-status"></div>
               <div class="hint" id="art-refresh-status"></div>
             </div>
@@ -3695,6 +3705,23 @@
         el.disabled = false;
         break;
       }
+      case 'detail-recollect': {
+        el.disabled = true;
+        const label = el.textContent;
+        el.textContent = '重采中…';
+        try {
+          const res = await api(`/dramas/${state.detail.id}/recollect`, { method: 'POST', body: { force: true } });
+          state.detail = res.drama;
+          renderDetailView();
+          toast(res.message || '重采完成', 'ok');
+          loadStats();
+        } catch (err) {
+          toast(err.message, 'err');
+          el.disabled = false;
+          el.textContent = label;
+        }
+        break;
+      }
       case 'detail-nfo': {
         el.disabled = true;
         try { const res = await api(`/dramas/${state.detail.id}/nfo`, { method: 'POST' }); toast(res.message, 'ok'); }
@@ -3808,11 +3835,11 @@
       case 'image-repair': {
         el.disabled = true;
         const status = $('#image-repair-status');
-        if (status) status.textContent = '正在扫描已下载条目缺哪些图…';
+        if (status) status.textContent = '正在扫描海报/封面缺口…';
         try {
           const pending = await api(gurl('/images/repair/pending'));
           if (!pending.count) {
-            if (status) status.textContent = '已下载条目的图片都齐了，无需补全';
+            if (status) status.textContent = '当前分区的海报和封面都齐了，无需补全';
           } else {
             const res = await api(gurl('/images/repair'), { method: 'POST', body: { group: state.group } });
             toast(res.message || '补图已开始', 'ok');
@@ -3829,6 +3856,39 @@
                 }
               } catch (_) { clearInterval(poll); el.disabled = false; }
             }, 2000);
+            break;
+          }
+          el.disabled = false;
+        } catch (err) {
+          if (status) status.textContent = err.message;
+          toast(err.message, 'err');
+          el.disabled = false;
+        }
+        break;
+      }
+      case 'episode-covers': {
+        el.disabled = true;
+        const status = $('#episode-covers-status');
+        if (status) status.textContent = '正在统计缺集封面的剧集…';
+        try {
+          const pending = await api(gurl('/images/repair/pending?episodes=1'));
+          const hits = (pending.items || []).filter((x) => (x.gaps || []).includes('episode_covers'));
+          if (!hits.length) {
+            if (status) status.textContent = '这个分区没有缺集封面的剧，不用补。';
+          } else {
+            const res = await api(gurl('/images/repair'), { method: 'POST', body: { group: state.group, episodes: true } });
+            toast(res.message || '集封面补全已开始', 'ok');
+            const poll = setInterval(async () => {
+              try {
+                const st = (await api(gurl('/images/repair'))).images;
+                if (status) status.textContent = st.message || '';
+                if (st.state !== 'running') {
+                  clearInterval(poll);
+                  el.disabled = false;
+                  toast(st.message || '集封面补全完成', st.state === 'error' || st.failed ? 'err' : 'ok');
+                }
+              } catch (_) { clearInterval(poll); el.disabled = false; }
+            }, 2500);
             break;
           }
           el.disabled = false;

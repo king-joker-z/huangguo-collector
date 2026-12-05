@@ -10,9 +10,10 @@ import threading
 import time
 import unicodedata
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Iterable
 
-from .config import DB_PATH, DEDUP_GROUP, MODULES, SOURCES, modules_in_group
+from .config import COVERS_DIR, DB_PATH, DEDUP_GROUP, MODULES, SOURCES, modules_in_group
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dramas (
@@ -1717,6 +1718,29 @@ class Database:
         ]
         return data
 
+    @staticmethod
+    def _cover_src(d: dict) -> str:
+        """本地封面文件真的存在才发本地地址，否则退回站点原图，避免整页都是灰块。"""
+        base = COVERS_DIR.resolve()
+        text = str(d.get("cover_path") or "").strip()
+        if text:
+            path = Path(text)
+            try:
+                if path.is_file() and path.stat().st_size > 0:
+                    rel = path.resolve().relative_to(base)
+                    return f"/covers/{rel.as_posix()}"
+            except (OSError, ValueError):
+                pass
+        site_id = str(d.get("site_id") or "")
+        if site_id:
+            candidate = COVERS_DIR / f"{site_id}.jpg"
+            try:
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    return f"/covers/{site_id}.jpg"
+            except OSError:
+                pass
+        return str(d.get("cover_url") or "")
+
     def _drama_dict(self, row: sqlite3.Row) -> dict:
         d = dict(row)
         try:
@@ -1773,7 +1797,7 @@ class Database:
             d["download_state"] = "downloading"
         else:
             d["download_state"] = "none"
-        d["cover"] = f"/covers/{d['site_id']}.jpg" if d.get("cover_path") else (d.get("cover_url") or "")
+        d["cover"] = self._cover_src(d)
         return d
 
     # ----------------------------------------------------------- group scoping
