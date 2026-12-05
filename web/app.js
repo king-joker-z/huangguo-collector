@@ -588,8 +588,11 @@
   async function refreshActivity() {
     try {
       const data = await api(gurl('/activity'));
+      const knownPhotos = (state.stats && state.stats.photos) || (state.photo && state.photo.stats);
       state.activity = data;
       state.stats = data.stats || state.stats;
+      // /activity 只返回短剧/影视统计，写真统计单独来自 /photos 或 /stats?group=photo。
+      if (knownPhotos && !state.stats.photos) state.stats.photos = knownPhotos;
       updateHeader();
       updateSidebarCounts();
       updateNotifications();
@@ -3270,6 +3273,7 @@
 
   async function renderPhotoSettingsView() {
     await loadHealth();
+    await loadStats();
     try { state.settings = (await api(gurl('/settings'))).settings || {}; } catch (_) {}
     const s = state.settings || {};
     const health = state.health || {};
