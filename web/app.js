@@ -1448,7 +1448,7 @@
     const tone = job.state === 'error' ? 'bad' : (job.state === 'running' ? 'blue' : (job.state === 'done' ? 'good' : ''));
     const stateText = { queued: '排队', running: '进行中', done: '完成', error: '失败' }[job.state] || job.state;
     const logs = (job.logs || []).map((line) => `<div class="tc-logline ${line.level || 'info'}"><span>${h(line.at || '')}</span>${h(line.message || '')}</div>`).join('');
-    return `<details class="tc-job ${tone}">
+    return `<details class="tc-job ${tone}" data-job="${job.id}">
       <summary>
         <span class="tc-job-state">${stateText}</span>
         <span class="tc-job-title">${h(job.title || '')}</span>
@@ -1556,7 +1556,14 @@
         const summary = $('#tc-summary');
         if (summary) summary.innerHTML = tcSummaryHTML();
         const jobs = $('#tc-jobs');
-        if (jobs) jobs.innerHTML = taskCenter.jobs.length ? taskCenter.jobs.map(tcJobHTML).join('') : '<div class="tc-empty">没有后台维护任务。<br>在剧集详情点「重采本剧」会出现在这里。</div>';
+        if (jobs) {
+          const openJobs = new Set($$('#tc-jobs details[open]').map((node) => node.dataset.job));
+          jobs.innerHTML = taskCenter.jobs.length ? taskCenter.jobs.map(tcJobHTML).join('') : '<div class="tc-empty">没有后台维护任务。<br>在剧集详情点「重采本剧」会出现在这里。</div>';
+          openJobs.forEach((id) => {
+            const node = jobs.querySelector(`details[data-job="${id}"]`);
+            if (node) node.open = true;
+          });
+        }
         const meta = $('#tc-jobs-meta');
         if (meta) meta.textContent = taskCenter.jobs.length ? `${taskCenter.jobs.length} 条 · 每 3 秒刷新` : '空闲';
         const dls = $('#tc-dls');
