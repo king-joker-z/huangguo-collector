@@ -142,6 +142,7 @@
       job: null,
       scan: null,
       tagJob: null,
+      repair: null,
       loaded: false,
     },
   };
@@ -2790,6 +2791,20 @@
     </div>`;
   }
 
+  function photoRepairBannerHTML() {
+    const job = state.photo.repair;
+    if (!job || job.state !== 'running') return '';
+    const bits = [`已修 ${job.repaired || 0} 条`];
+    if (job.renamed) bits.push(`改名 ${job.renamed}`);
+    if (job.fetch_used) bits.push(`回源 ${job.fetch_used}`);
+    return photoJobHTML('正在修复乱码标题', {
+      state: 'running',
+      current_done: job.scanned || 0,
+      current_total: job.total || 0,
+      current: bits.join(' · '),
+    }, 'soft');
+  }
+
   function photoBannersHTML() {
     const p = state.photo;
     return [
@@ -2797,6 +2812,7 @@
       photoJobHTML('正在下载套图', p.job, 'busy'),
       photoJobHTML('正在合并 PDF', p.merge, 'soft'),
       photoJobHTML('正在同步写真标签', p.tagJob, 'soft'),
+      photoRepairBannerHTML(),
     ].join('');
   }
 
@@ -3027,6 +3043,7 @@
         <div id="photo-pager"></div>`;
       await loadPhotoList();
       if (token === renderToken) startPhotoPolling();
+      if (token === renderToken) syncPhotoRepair();
     } catch (err) {
       if (token === renderToken) $('#view').innerHTML = emptyHTML('写真采集加载失败', err.message, '重试', 'reload');
     }
@@ -3199,11 +3216,14 @@
   }
 
   async function photoRepairTitles() {
-    // 已经有一轮在跑：不再重复触发，直接看进度。
+    // 已经有一轮在跑：直接把进度条顶出来，不重复触发。
     let current = null;
     try { current = await api('/photos/title-repair/status'); } catch (err) { /* 老版本没有这个接口 */ }
     if (current && current.state === 'running') {
-      toast(`正在修复中：已扫描 ${current.scanned || 0} / ${current.total || '?'}`, 'warn');
+      state.photo.repair = current;
+      updatePhotoBanners();
+      startPhotoRepairPolling();
+      toast('已经在修复了，进度见上方', 'warn');
       return;
     }
     // 预览是纯数据库判断，不碰文件系统，所以很快。
@@ -3230,34 +3250,57 @@
       + (fetchAll ? '\n\n回源要一条条打开详情页，会慢一些（每条 1～2 秒）。' : '')
       + hint + '\n\n继续？')) return;
     try {
-      await api('/photos/title-repair', {
+      const job = await api('/photos/title-repair', {
         method: 'POST',
         body: { fetch: fetchAll, fetch_limit: 100 },
         timeout: 30000,
       });
-    } catch (err) { toast(err.message, 'err'); return; }
-    // 后台任务：轮询状态，不再靠单个请求扛满整个过程。
-    const deadline = Date.now() + 20 * 60 * 1000;
-    let lastTip = 0;
-    while (true) {
-      await new Promise((resolve) => setTimeout(resolve, 1200));
+      state.photo.repair = job;
+      updatePhotoBanners();
+      startPhotoRepairPolling();
+    } catch (err) { toast(err.message, 'err'); }
+  }
+
+  function updatePhotoBanners() {
+    const el = $('#photo-banners');
+    if (el) el.innerHTML = photoBannersHTML();
+  }
+
+  // 修复是后台任务：所有进度都来自这一个轮询，页面上用 photo-banner 的进度条显示。
+  // 只有一份定时器，重复进入页面不会叠加请求。
+  function startPhotoRepairPolling() {
+    if (state.photo.repairTimer) return;
+    const tick = async () => {
       let job;
-      try { job = await api('/photos/title-repair/status'); } catch (err) { break; }
-      if (job.state !== 'running') {
-        toast(job.message || '修复结束', job.state === 'error' ? 'err' : 'ok');
-        break;
+      try {
+        job = await api('/photos/title-repair/status');
+      } catch (err) {
+        state.photo.repairTimer = null;
+        return;
       }
-      if (Date.now() - lastTip > 5000) {
-        lastTip = Date.now();
-        toast(`修复中：已扫描 ${job.scanned || 0} / ${job.total || '?'}，已修 ${job.repaired || 0} 条`, '');
+      state.photo.repair = job;
+      updatePhotoBanners();
+      if (!job || job.state !== 'running') {
+        state.photo.repairTimer = null;
+        toast((job && job.message) || '修复结束', job && job.state === 'error' ? 'err' : 'ok');
+        await refreshPhotoStatus();
+        if (state.route.name === 'photos') await renderPhotosView();
+        return;
       }
-      if (Date.now() > deadline) {
-        toast('还在后台跑，可以先干别的，稍后回来看结果', 'warn');
-        break;
-      }
-    }
-    await refreshPhotoStatus();
-    if (state.route.name === 'photos') await renderPhotosView();
+      state.photo.repairTimer = setTimeout(tick, 1200);
+    };
+    state.photo.repairTimer = setTimeout(tick, 700);
+  }
+
+  // 进入页面时对齐一次：任务可能是在别的页面启动的，也可能早就跑完了。
+  async function syncPhotoRepair() {
+    try {
+      const job = await api('/photos/title-repair/status');
+      if (!job || !job.state || job.state === 'idle') return;
+      state.photo.repair = job;
+      updatePhotoBanners();
+      if (job.state === 'running') startPhotoRepairPolling();
+    } catch (err) { /* 旧版后端没有这个接口，忽略 */ }
   }
 
   // --------------------------------------------------------------------- scans

@@ -323,6 +323,12 @@ def run(
     }
     samples: list[dict] = []
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if progress is not None:
+        # 先把总数报出去，界面一上来就能画出 0 / N 的进度条。
+        try:
+            progress(dict(stats))
+        except Exception:
+            pass
 
     for row in rows:
         set_id = int(row["id"])
@@ -335,7 +341,7 @@ def run(
         garbled = looks_garbled(title)
         fixed = repair_text(title) if garbled else None
 
-        if progress is not None and stats["scanned"] % 200 == 0:
+        if progress is not None and stats["scanned"] % 50 == 0:
             try:
                 progress(dict(stats))
             except Exception:
