@@ -270,6 +270,50 @@ class ParsingTests(PhBase):
         self.assertEqual(len(cards), 2)
         self.assertEqual({c["site_id"] for c in cards}, {"ph_ph987654", "ph_ph111222"})
 
+    def test_scope_main_list_picks_channel_grid_over_dropdowns(self):
+        """频道页：顶部有几个「最热/推荐/播放列表」下拉 ul，真正的主列表在下面。
+
+        以前按「文档顺序第一个带视频链接的 ul」取，会取到只有两条的下拉区，
+        整个频道订阅只入库两条影片。
+        """
+        cards_html = "".join(
+            f'<li class="pcVideoListItem"><a href="/view_video.php?viewkey=c{n:02d}">'
+            f'<img data-src="/cover{n}.jpg" alt="v{n}"></a></li>'
+            for n in range(1, 7)
+        )
+        html = (
+            '<html><body>'
+            '<ul id="hottestMenuSection" class="dropdownHottestVideos videos">'
+            '<li class="pcVideoListItem"><a href="/view_video.php?viewkey=drop1">x</a></li>'
+            '<li class="pcVideoListItem"><a href="/view_video.php?viewkey=drop2">x</a></li>'
+            "</ul>"
+            '<ul id="playListHeaderSection" class="dropdownPlaylistVideos videos">'
+            '<li class="pcVideoListItem"><a href="/view_video.php?viewkey=drop3">x</a></li>'
+            "</ul>"
+            '<ul id="showAllChanelVideos" class="videos row-5-thumbs videosGridWrapper">'
+            f"{cards_html}"
+            "</ul>"
+            "</body></html>"
+        )
+        cards = self.scraper.parse_listing(html, "ph_creator")
+        self.assertEqual(len(cards), 6)
+        self.assertEqual({c["site_id"] for c in cards},
+                         {f"ph_c{n:02d}" for n in range(1, 7)})
+        self.assertNotIn("ph_drop1", {c["site_id"] for c in cards})
+
+    def test_scope_main_list_falls_back_to_relative_majority(self):
+        """没有标准 id、没有可用翻页时：主列表数量级明显更大才按数量认定。"""
+        main = "".join(f'<li><a href="/view_video.php?viewkey=m{n:02d}">m</a></li>'
+                       for n in range(1, 11))
+        rec = "".join(f'<li><a href="/view_video.php?viewkey=r{n:02d}">r</a></li>'
+                      for n in range(1, 3))
+        html = (f'<html><body><ul class="rec">{rec}</ul>'
+                f'<ul class="videos">{main}</ul></body></html>')
+        cards = self.scraper.parse_listing(html, "ph_creator")
+        self.assertEqual(len(cards), 10)
+        self.assertEqual({c["site_id"] for c in cards},
+                         {f"ph_m{n:02d}" for n in range(1, 11)})
+
     def test_extract_media_from_flashvars(self):
         media = self.scraper.extract_media(VIDEO_PAGE)
         self.assertEqual(

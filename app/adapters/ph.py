@@ -408,6 +408,11 @@ class PhScraper:
         ".videoUList",
         "ul.pcVideosList",
         ".sectionVideos",
+        # 频道页（/channels/xxx）：主列表叫 showAllChanelVideos，页面上其余
+        # 同名 ul 是「最热 / 推荐 / 播放列表」的下拉区，只有一两条。
+        "#showAllChanelVideos",
+        "ul.videosGridWrapper",
+        "[class*='videosGridWrapper']",
     )
     PAGER_SELECTORS = (".pagination", ".pageList", "li.page_number", "[class*='pagination']")
 
@@ -417,7 +422,7 @@ class PhScraper:
                     if (m := VIEWKEY_RE.search(a.get("href", "")))})
 
     def _scope_main_list(self, soup):
-        """定位主视频列表节点：标准 id → 翻页前的最大列表 → 文档顺序第一个列表。"""
+        """定位主视频列表节点：标准 id → 翻页之前的最大列表 → 文档顺序第一个列表。"""
         for sel in self.MAIN_LIST_SELECTORS:
             node = soup.select_one(sel)
             if node is not None and node.find("a", href=VIEWKEY_RE):
@@ -437,7 +442,14 @@ class PhScraper:
             if before:
                 # 翻页属于主列表：取翻页之前视频最多的那个 ul
                 return max(before, key=lambda ul: (self._viewkey_count(ul), -ul.sourceline))
-        # 没有翻页：主列表在页面顶部（推荐位在底部），取文档顺序第一个
+        # 有些页面（频道页旧结构）既没有标准 id，解析器也不给 sourceline，
+        # 而文档里先出现的是「最热/推荐/播放列表」下拉区，只有一两条。
+        # 主列表的卡片数量级明显更大时按数量认定，否则仍按文档顺序取第一个。
+        ranked = sorted(lists, key=self._viewkey_count, reverse=True)
+        best = ranked[0]
+        if (len(ranked) > 1 and self._viewkey_count(best) >= 8
+                and self._viewkey_count(best) >= 4 * max(1, self._viewkey_count(ranked[1]))):
+            return best
         return lists[0]
 
     def parse_listing(self, html: str, module: str, page_url: str = "") -> list[dict]:
