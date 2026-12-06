@@ -500,7 +500,7 @@
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
       else {
         const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
-        $('#health-text').textContent = `v${state.health.version || '1.15.12'} · ${tail}`;
+        $('#health-text').textContent = `v${state.health.version || '1.15.13'} · ${tail}`;
       }
     }
   }
@@ -3563,6 +3563,10 @@
                   <input type="number" min="100" max="200" step="10" data-setting="photo_pdf_dpi" value="${h(s.photo_pdf_dpi || '150')}">
                   <div class="help">150 清晰；120 更快、体积更小；100 适合只看内容。</div>
                 </div>
+                <div class="field"><label>单本并行转码页数</label>
+                  <input type="number" min="1" max="4" step="1" data-setting="photo_pdf_workers" value="${h(s.photo_pdf_workers || '3')}">
+                  <div class="help">WebP 转 PDF 时一本内同时处理几页；建议 3，CPU 吃紧降到 1-2。</div>
+                </div>
                 <div class="field"><label>列表封面宽度</label>
                   <input type="number" min="300" max="1200" step="50" data-setting="photo_cover_width" value="${h(s.photo_cover_width || '600')}">
                   <div class="help">只影响列表缩略图，不影响 PDF。</div>
@@ -3578,7 +3582,7 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.12')}" readonly></div>
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.13')}" readonly></div>
                 <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
                 <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
               </div>

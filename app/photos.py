@@ -646,6 +646,7 @@ class PhotoManager:
             ordered, target, title=detail["title"],
             quality=self.settings.get_int("photo_pdf_quality", 82, group="photo"),
             dpi=self.settings.get_int("photo_pdf_dpi", 150, group="photo"),
+            workers=self.settings.get_int("photo_pdf_workers", 3, group="photo"),
             progress=self._merge_progress,
         )
         pages = page_count(target)

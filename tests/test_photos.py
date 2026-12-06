@@ -107,6 +107,22 @@ def wait_until(predicate, timeout=10.0):
     return False
 
 
+class PhotoPdfTests(unittest.TestCase):
+    def test_parallel_webp_pages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = []
+            for index in range(6):
+                path = root / f"{index:04d}.webp"
+                Image.new("RGB", (600, 900), (index * 30, 80, 120)).save(path, "WEBP")
+                paths.append(path)
+            out = root / "out.pdf"
+            result = photos_pdf.make_pdf(paths, out, workers=3)
+            self.assertEqual(result["pages"], 6)
+            self.assertEqual(page_count(out), 6)
+            self.assertTrue(out.is_file())
+
+
 class PhotoManagerTests(unittest.TestCase):
     def test_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:
