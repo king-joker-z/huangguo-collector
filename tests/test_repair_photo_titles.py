@@ -241,5 +241,55 @@ class FetchRepairTest(unittest.TestCase):
         self.assertEqual(stats["needs_fetch"], 1)
 
 
+class RunLoggingTest(unittest.TestCase):
+    """扫几千本时日志不能只有首尾两行：要能看到「跑到哪了」。"""
+
+    def _conn(self, rows: int) -> sqlite3.Connection:
+        conn = sqlite3.connect(":memory:")
+        conn.execute(
+            "CREATE TABLE photo_sets (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "title TEXT NOT NULL, pdf_path TEXT DEFAULT '', state TEXT DEFAULT 'new', "
+            "tags_json TEXT DEFAULT '[]', category_label TEXT DEFAULT '', "
+            "url TEXT DEFAULT '', updated_at TEXT NOT NULL)"
+        )
+        broken = ORIGINAL.encode("utf-8").decode("mac_cyrillic")
+        conn.executemany(
+            "INSERT INTO photo_sets (title,url,updated_at) VALUES (?,?,?)",
+            [(broken, "", "2026-01-01 00:00:00")] * rows,
+        )
+        return conn
+
+    def test_start_and_summary_logged(self) -> None:
+        conn = self._conn(3)
+        with self.assertLogs("app.repair_photo_titles", level="INFO") as cm:
+            run(conn, apply=False)
+        text = "\n".join(cm.output)
+        self.assertIn("乱码扫描开始", text)
+        self.assertIn("乱码扫描结束", text)
+
+    def test_heartbeat_logged_during_long_scan(self) -> None:
+        # 用假时钟把「每 3 秒一跳」逼出来，不真的等。
+        clock = {"t": 0.0}
+
+        def fake_monotonic() -> float:
+            clock["t"] += 0.5
+            return clock["t"]
+
+        conn = self._conn(20)
+        with mock.patch("app.repair_photo_titles.time.monotonic", fake_monotonic):
+            with self.assertLogs("app.repair_photo_titles", level="INFO") as cm:
+                run(conn, apply=False)
+        beats = [line for line in cm.output if "扫描中" in line]
+        self.assertGreaterEqual(len(beats), 2, cm.output)
+        self.assertIn("/20", beats[0])
+
+    def test_progress_total_respects_ids_filter(self) -> None:
+        conn = self._conn(10)
+        calls: list[dict] = []
+        run(conn, apply=False, ids={1}, progress=calls.append)
+        self.assertEqual(calls[0]["total"], 1)
+        self.assertEqual(calls[-1]["scanned"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

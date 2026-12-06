@@ -1636,7 +1636,7 @@ _photo_title_lock = threading.Lock()
 _PHOTO_JOB_FIELDS = (
     "state", "started_at", "finished_at", "total", "scanned", "suspect", "repaired",
     "renamed", "fetch_used", "fetch_skipped", "needs_fetch", "unresolved", "errors",
-    "message", "samples",
+    "message", "samples", "updated_at", "elapsed",
 )
 
 
@@ -1675,10 +1675,13 @@ def _photo_title_repair(*, apply: bool, limit: int = 0, ids: set[int] | None = N
 
 def _photo_title_repair_worker(params: dict) -> None:
     def on_progress(stats: dict) -> None:
+        started = _photo_title_job.get("_started_ts")
         _photo_job_update(
             scanned=stats.get("scanned"), total=stats.get("total"),
             repaired=stats.get("repaired"), renamed=stats.get("renamed"),
             suspect=stats.get("suspect"), fetch_used=stats.get("fetch_used"),
+            updated_at=time.time(),
+            elapsed=round(time.time() - started, 1) if started else None,
         )
 
     try:
@@ -1687,7 +1690,7 @@ def _photo_title_repair_worker(params: dict) -> None:
                                     progress=on_progress, **params)
     except Exception as exc:  # noqa: BLE001 - 后台线程必须把异常落到日志和状态里
         logger.exception("写真标题乱码修复失败")
-        _photo_job_update(state="error", finished_at=now_str(),
+        _photo_job_update(state="error", finished_at=now_str(), updated_at=time.time(),
                           message=f"修复失败：{type(exc).__name__}: {exc}")
         return
 
@@ -1714,6 +1717,8 @@ def _photo_title_repair_worker(params: dict) -> None:
         fetch_skipped=stats.get("fetch_skipped"),
         needs_fetch=stats.get("needs_fetch"), unresolved=stats.get("unresolved"),
         errors=stats.get("errors"), samples=stats.get("samples")[:6],
+        updated_at=time.time(),
+        elapsed=round(time.time() - _photo_title_job.get("_started_ts", time.time()), 1),
     )
 
 
@@ -1742,6 +1747,7 @@ def photo_title_repair_apply(payload: dict | None = Body(None)):
             state="running", started_at=now_str(), finished_at=None,
             scanned=0, total=0, repaired=0, renamed=0,
             fetch_used=0, fetch_skipped=0, errors=0, message="",
+            _started_ts=time.time(), updated_at=time.time(), elapsed=0,
         )
     params = {
         "limit": int(payload.get("limit") or 0),

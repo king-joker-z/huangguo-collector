@@ -2797,6 +2797,10 @@
     const bits = [`已修 ${job.repaired || 0} 条`];
     if (job.renamed) bits.push(`改名 ${job.renamed}`);
     if (job.fetch_used) bits.push(`回源 ${job.fetch_used}`);
+    if (job.elapsed) bits.push(`已跑 ${fmtDuration(job.elapsed)}`);
+    // 计数十几秒没动时给一句解释：大概率是卡在某个详情页回源上，不是死了。
+    const seen = state.photo.repairSeen;
+    if (seen && Date.now() - seen.at > 12000) bits.push('上游较慢，仍在跑');
     return photoJobHTML('正在修复乱码标题', {
       state: 'running',
       current_done: job.scanned || 0,
@@ -3221,6 +3225,7 @@
     try { current = await api('/photos/title-repair/status'); } catch (err) { /* 老版本没有这个接口 */ }
     if (current && current.state === 'running') {
       state.photo.repair = current;
+      markRepairProgress(current);
       updatePhotoBanners();
       startPhotoRepairPolling();
       toast('已经在修复了，进度见上方', 'warn');
@@ -3256,9 +3261,18 @@
         timeout: 30000,
       });
       state.photo.repair = job;
+      markRepairProgress(job);
       updatePhotoBanners();
       startPhotoRepairPolling();
     } catch (err) { toast(err.message, 'err'); }
+  }
+
+  // 记下「计数最后一次变化的时间」，用来判断是卡住了还是只是慢。
+  function markRepairProgress(job) {
+    if (!job) return;
+    const key = `${job.scanned || 0}|${job.repaired || 0}|${job.fetch_used || 0}`;
+    const seen = state.photo.repairSeen;
+    if (!seen || seen.key !== key) state.photo.repairSeen = { key, at: Date.now() };
   }
 
   function updatePhotoBanners() {
@@ -3279,6 +3293,7 @@
         return;
       }
       state.photo.repair = job;
+      markRepairProgress(job);
       updatePhotoBanners();
       if (!job || job.state !== 'running') {
         state.photo.repairTimer = null;
@@ -3298,6 +3313,7 @@
       const job = await api('/photos/title-repair/status');
       if (!job || !job.state || job.state === 'idle') return;
       state.photo.repair = job;
+      markRepairProgress(job);
       updatePhotoBanners();
       if (job.state === 'running') startPhotoRepairPolling();
     } catch (err) { /* 旧版后端没有这个接口，忽略 */ }

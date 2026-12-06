@@ -36,13 +36,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import re
 import sqlite3
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
 from .config import DB_PATH
+
+logger = logging.getLogger(__name__)
 
 CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 # 单字节乱码常见的「可疑字符」：西里尔、希腊、无穷、段落符号一类。
@@ -299,6 +303,9 @@ def run(
         "SELECT id,title,pdf_path,state,tags_json,category_label,url "
         "FROM photo_sets ORDER BY id"
     ).fetchall()
+    if ids:
+        # 只扫指定 id：total 也要按筛完的数量算，否则进度条永远到不了 100%。
+        rows = [row for row in rows if int(row["id"]) in ids]
 
     stats = {
         "scanned": 0,
@@ -323,6 +330,42 @@ def run(
     }
     samples: list[dict] = []
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    started = time.monotonic()
+    last_emit = started
+    last_log = started
+    log_budget = [250]
+
+    def emit(*, force: bool = False, log: bool = True) -> None:
+        """上报进度 + 打心跳日志。
+
+        进度回调最多每秒一次（界面轮询 1.2 秒，再快也没意义）；
+        日志每 3 秒一行——NAS 上扫几千本时，只有在日志里能看到「跑到哪了」，
+        才不至于让人以为卡死。
+        """
+        nonlocal last_emit, last_log
+        now_m = time.monotonic()
+        if progress is not None and (force or now_m - last_emit >= 1.0):
+            last_emit = now_m
+            try:
+                progress(dict(stats))
+            except Exception:  # 回调出错不能打断修复
+                pass
+        if log and (force or now_m - last_log >= 3.0):
+            last_log = now_m
+            pct = (100 * stats["scanned"] // stats["total"]) if stats["total"] else 0
+            logger.info(
+                "扫描中 %d/%d（%d%%）· 疑似 %d · 已修 %d · 改名 %d · 回源 %d · 用时 %.0fs",
+                stats["scanned"], stats["total"], pct, stats["suspect"],
+                stats["repaired"], stats["renamed"], stats["fetch_used"],
+                now_m - started,
+            )
+
+    logger.info(
+        "乱码扫描开始：共 %d 本写真 · 模式=%s · 回源=%s · 检查文件=%s · 筛选=%s",
+        stats["total"], "修复" if apply else "预览",
+        "开" if fetch else "关", "检查" if check_files else "跳过",
+        f"ids={len(ids)}" if ids else "全部",
+    )
     if progress is not None:
         # 先把总数报出去，界面一上来就能画出 0 / N 的进度条。
         try:
@@ -332,20 +375,14 @@ def run(
 
     for row in rows:
         set_id = int(row["id"])
-        if ids and set_id not in ids:
-            continue
         stats["scanned"] += 1
+        # 每行开头先给一次心跳：单条回源可能就要 8~20 秒，不能等整行处理完再报。
+        emit()
         title = _clean(row["title"])
         # 绝大多数标题是正常中文：先做一次极便宜的形态判断，别对每行都跑
         # 25 种编码的逆推（2 万本写真时这一项就要 3 秒以上，NAS 更慢）。
         garbled = looks_garbled(title)
         fixed = repair_text(title) if garbled else None
-
-        if progress is not None and stats["scanned"] % 50 == 0:
-            try:
-                progress(dict(stats))
-            except Exception:
-                pass
 
         # 回源只对「确实像乱码」的行做：正常中文标题、纯西文标题都不该白跑一趟；
         # 另外，离线只解出一半（lossy，尾巴被截断）时也优先回源拿全的。
@@ -353,14 +390,23 @@ def run(
         if (fetch and garbled and row["url"]
                 and (fixed is None or lossy)):
             if stats["fetch_used"] < max(0, int(fetch_limit)):
+                # 回源是整轮里最慢的一步（一条一个详情页），先记一行再动手，
+                # 这样日志里能看出「卡在哪一条」，而不是干等。
+                logger.info(
+                    "回源 id=%d（第 %d/%d 条）：%s",
+                    set_id, stats["fetch_used"] + 1, max(0, int(fetch_limit)), title,
+                )
                 try:
                     fetched = _fetch_title(str(row["url"]))
                     if (fetched and len(CJK_RE.findall(fetched)) >= 2
                             and not SUSPECT_RE.search(fetched)):
                         fixed = (fetched, "fetch")
                         stats["fetch_used"] += 1
-                except Exception:
-                    pass
+                        logger.info("回源 id=%d 成功：%s", set_id, fetched)
+                    else:
+                        logger.info("回源 id=%d 没拿到干净标题，保留离线结果", set_id)
+                except Exception as exc:  # noqa: BLE001 - 单条失败不影响整轮
+                    logger.warning("回源 id=%d 失败：%s: %s", set_id, type(exc).__name__, exc)
             else:
                 stats["fetch_skipped"] += 1
 
@@ -439,6 +485,15 @@ def run(
 
         stats["repaired"] += 1
         if apply:
+            # 逐条日志只留前 250 条：整库几千条全打会把 docker logs 冲掉，
+            # 真正需要的是「每 3 秒一行心跳 + 少量样本 → 汇总」。
+            if log_budget[0] > 0:
+                log_budget[0] -= 1
+                logger.info("修复 id=%d [%s] %s → %s", set_id, encoding, title, new_title)
+                if log_budget[0] == 0:
+                    logger.info("以上是前 250 条逐条日志，后续只保留心跳与汇总")
+            else:
+                logger.debug("修复 id=%d [%s]", set_id, encoding)
             try:
                 with conn:
                     conn.execute(
@@ -448,23 +503,28 @@ def run(
                     )
             except sqlite3.Error as exc:
                 stats["errors"] += 1
-                print(f"id={set_id} 写库失败：{exc}", file=sys.stderr)
+                logger.warning("写库失败 id=%d：%s", set_id, exc)
                 if renamed and new_pdf != old_pdf:
                     try:
                         Path(new_pdf).rename(Path(old_pdf))
                     except OSError as undo_exc:
-                        print(
-                            f"id={set_id} 回滚文件名失败：{undo_exc}；"
-                            f"请手工把 {new_pdf} 改回 {old_pdf}",
-                            file=sys.stderr,
+                        logger.error(
+                            "回滚文件名失败 id=%d：%s；请手工把 %s 改回 %s",
+                            set_id, undo_exc, new_pdf, old_pdf,
                         )
+        else:
+            logger.debug("可修复 id=%d [%s]", set_id, encoding)
 
     stats["samples"] = samples
-    if progress is not None:
-        try:
-            progress(dict(stats))
-        except Exception:
-            pass
+    emit(force=True, log=False)
+    pct = (100 * stats["scanned"] // stats["total"]) if stats["total"] else 100
+    logger.info(
+        "乱码扫描结束：扫描 %d/%d（%d%%）· 疑似 %d · 已修 %d · 改名 %d · 回源 %d "
+        "· 未识别 %d · 用时 %.1fs",
+        stats["scanned"], stats["total"], pct, stats["suspect"], stats["repaired"],
+        stats["renamed"], stats["fetch_used"], stats["unresolved"],
+        time.monotonic() - started,
+    )
     return stats
 
 
@@ -483,6 +543,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="每次最多回源抓多少条（默认 100，防止一口气把站点打烦）")
     parser.add_argument("--show-titles", action="store_true", help="打印标题前后内容")
     args = parser.parse_args(argv)
+    # 命令行直接跑时也要能看到心跳日志（否则 root logger 默认 WARNING，全部吞掉）。
+    from .logsetup import setup_logging
+
+    setup_logging()
 
     apply = bool(args.apply) and not args.dry_run
     db_path = Path(args.db).expanduser()
