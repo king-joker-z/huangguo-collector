@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import logging
 import shutil
 import sqlite3
 import threading
@@ -54,6 +55,7 @@ from .scraper import ScrapeError
 from .subtitles import LOCAL_MODEL_CHOICES, LOCAL_MODEL_HINT
 
 router = APIRouter(prefix="/api")
+logger = logging.getLogger(__name__)
 
 # 粗略码率（bps），用于下载前估算空间
 QUALITY_MBPS = {"hevc": 2.36, "h264": 8.30, "720p": 2.20}
@@ -1629,11 +1631,32 @@ def photo_list(
     return ok(**data)
 
 
+_photo_title_job: dict = {"state": "idle"}
+_photo_title_lock = threading.Lock()
+_PHOTO_JOB_FIELDS = (
+    "state", "started_at", "finished_at", "total", "scanned", "suspect", "repaired",
+    "renamed", "fetch_used", "fetch_skipped", "needs_fetch", "unresolved", "errors",
+    "message", "samples",
+)
+
+
+def _photo_job_update(**fields) -> None:
+    with _photo_title_lock:
+        _photo_title_job.update(fields)
+
+
+def _photo_job_snapshot() -> dict:
+    with _photo_title_lock:
+        return {key: _photo_title_job.get(key) for key in _PHOTO_JOB_FIELDS}
+
+
 def _photo_title_repair(*, apply: bool, limit: int = 0, ids: set[int] | None = None,
                         include_tags: bool = False,
                         include_categories: bool = False,
                         fetch: bool = False,
-                        fetch_limit: int = 100) -> dict:
+                        fetch_limit: int = 100,
+                        check_files: bool = True,
+                        progress=None) -> dict:
     """写真标题乱码修复。单独开一条连接：写库时机和主连接无关，避免长事务互锁。"""
     from .repair_photo_titles import run as run_repair
 
@@ -1644,47 +1667,95 @@ def _photo_title_repair(*, apply: bool, limit: int = 0, ids: set[int] | None = N
             conn, apply=apply, limit=limit, ids=ids,
             include_tags=include_tags, include_categories=include_categories,
             fetch=fetch, fetch_limit=fetch_limit,
+            check_files=check_files, progress=progress,
         )
     finally:
         conn.close()
 
 
+def _photo_title_repair_worker(params: dict) -> None:
+    def on_progress(stats: dict) -> None:
+        _photo_job_update(
+            scanned=stats.get("scanned"), total=stats.get("total"),
+            repaired=stats.get("repaired"), renamed=stats.get("renamed"),
+            suspect=stats.get("suspect"), fetch_used=stats.get("fetch_used"),
+        )
+
+    try:
+        logger.info("写真标题乱码修复开始：%s", params)
+        stats = _photo_title_repair(apply=True, check_files=True,
+                                    progress=on_progress, **params)
+    except Exception as exc:  # noqa: BLE001 - 后台线程必须把异常落到日志和状态里
+        logger.exception("写真标题乱码修复失败")
+        _photo_job_update(state="error", finished_at=now_str(),
+                          message=f"修复失败：{type(exc).__name__}: {exc}")
+        return
+
+    parts = []
+    if stats["repaired"]:
+        parts.append(f"修复 {stats['repaired']} 条")
+    if stats["renamed"]:
+        parts.append(f"改名 {stats['renamed']} 个")
+    if stats["fetch_used"]:
+        parts.append(f"回源 {stats['fetch_used']} 条")
+    if stats["errors"]:
+        parts.append(f"{stats['errors']} 条写库失败")
+    if stats["fetch_skipped"]:
+        parts.append(f"还有 {stats['fetch_skipped']} 条待回源，可再点一次")
+    message = "，".join(parts) or "没有可修复的乱码"
+    logger.info("写真标题乱码修复完成：%s | %s", message,
+                {k: stats[k] for k in ("scanned", "suspect", "repaired", "renamed",
+                                       "fetch_used", "fetch_skipped", "errors")})
+    _photo_job_update(
+        state="done", finished_at=now_str(), message=message,
+        total=stats.get("total"), scanned=stats.get("scanned"),
+        suspect=stats.get("suspect"), repaired=stats.get("repaired"),
+        renamed=stats.get("renamed"), fetch_used=stats.get("fetch_used"),
+        fetch_skipped=stats.get("fetch_skipped"),
+        needs_fetch=stats.get("needs_fetch"), unresolved=stats.get("unresolved"),
+        errors=stats.get("errors"), samples=stats.get("samples")[:6],
+    )
+
+
 @router.get("/photos/title-repair")
 def photo_title_repair_preview(limit: int = Query(0)):
-    """预览乱码标题（dry-run）：只读，不改库、不改文件名。
+    """预览乱码标题（只读、不碰文件系统）。
 
-    注意必须注册在 /photos/{set_id} 之前，否则会被当成 set_id。
+    必须注册在 /photos/{set_id} 之前，否则会被当成 set_id。
     """
-    return ok(**_photo_title_repair(apply=False, limit=limit))
+    return ok(**_photo_title_repair(apply=False, limit=limit, check_files=False))
+
+
+@router.get("/photos/title-repair/status")
+def photo_title_repair_status():
+    return ok(**_photo_job_snapshot())
 
 
 @router.post("/photos/title-repair")
 def photo_title_repair_apply(payload: dict | None = Body(None)):
     payload = payload or {}
-    stats = _photo_title_repair(
-        apply=True,
-        limit=int(payload.get("limit") or 0),
-        ids={int(i) for i in (payload.get("ids") or [])},
-        include_tags=bool(payload.get("tags")),
-        include_categories=bool(payload.get("categories")),
-        fetch=bool(payload.get("fetch")),
-        fetch_limit=int(payload.get("fetch_limit") or 100),
-    )
-    if stats["errors"]:
-        return ok(**stats, message=(
-            f"修复 {stats['repaired']} 条，其中 {stats['errors']} 条写库失败，"
-            "请查看容器日志"
-        ))
-    if not stats["repaired"]:
-        return ok(**stats, message="没有可修复的乱码")
-    parts = [f"已修复 {stats['repaired']} 条标题"]
-    if stats["renamed"]:
-        parts.append(f"{stats['renamed']} 个 PDF 已改名")
-    if stats["fetch_used"]:
-        parts.append(f"其中 {stats['fetch_used']} 条是回源重抓的")
-    if stats["fetch_skipped"]:
-        parts.append(f"还有 {stats['fetch_skipped']} 条排队等回源，再点一次可继续")
-    return ok(**stats, message="，".join(parts))
+    with _photo_title_lock:
+        if _photo_title_job.get("state") == "running":
+            fail("正在修复中，等这一轮结束再点", 409)
+        _photo_title_job.clear()
+        _photo_title_job.update(
+            state="running", started_at=now_str(), finished_at=None,
+            scanned=0, total=0, repaired=0, renamed=0,
+            fetch_used=0, fetch_skipped=0, errors=0, message="",
+        )
+    params = {
+        "limit": int(payload.get("limit") or 0),
+        "ids": {int(i) for i in (payload.get("ids") or [])},
+        "include_tags": bool(payload.get("tags")),
+        "include_categories": bool(payload.get("categories")),
+        "fetch": bool(payload.get("fetch")),
+        "fetch_limit": int(payload.get("fetch_limit") or 100),
+    }
+    threading.Thread(target=_photo_title_repair_worker, args=(params,),
+                     name="photo-title-repair", daemon=True).start()
+    snapshot = _photo_job_snapshot()
+    snapshot["message"] = "已开始修复，进度会自动刷新"
+    return ok(**snapshot)
 
 
 @router.post("/photos/{set_id}/favorite")

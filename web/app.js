@@ -3199,7 +3199,14 @@
   }
 
   async function photoRepairTitles() {
-    // 先 dry-run 看清楚有多少条：repaired = 离线能还原的；needs_fetch = 只能回源的。
+    // 已经有一轮在跑：不再重复触发，直接看进度。
+    let current = null;
+    try { current = await api('/photos/title-repair/status'); } catch (err) { /* 老版本没有这个接口 */ }
+    if (current && current.state === 'running') {
+      toast(`正在修复中：已扫描 ${current.scanned || 0} / ${current.total || '?'}`, 'warn');
+      return;
+    }
+    // 预览是纯数据库判断，不碰文件系统，所以很快。
     let preview;
     try {
       preview = await api('/photos/title-repair');
@@ -3217,24 +3224,40 @@
     const parts = [];
     if (preview.repaired) parts.push(`可离线还原 ${preview.repaired} 条`);
     if (preview.needs_fetch) parts.push(`${preview.needs_fetch} 条需要回源重抓`);
+    if (preview.with_pdf) parts.push(`涉及 ${preview.with_pdf} 个 PDF`);
     const fetchAll = preview.needs_fetch > 0;
     if (!confirm(`发现 ${preview.suspect} 条疑似乱码：${parts.join('，')}。`
-      + (preview.renamed ? `其中 ${preview.renamed} 个 PDF 会跟着改名。` : '')
       + (fetchAll ? '\n\n回源要一条条打开详情页，会慢一些（每条 1～2 秒）。' : '')
       + hint + '\n\n继续？')) return;
     try {
-      const res = await api('/photos/title-repair', {
+      await api('/photos/title-repair', {
         method: 'POST',
         body: { fetch: fetchAll, fetch_limit: 100 },
-        timeout: 300000,
+        timeout: 30000,
       });
-      toast(res.message || `已修复 ${res.repaired} 条`, 'ok');
-      if (res.fetch_skipped) {
-        toast(`还有 ${res.fetch_skipped} 条没回源，再点一次继续`, 'warn');
+    } catch (err) { toast(err.message, 'err'); return; }
+    // 后台任务：轮询状态，不再靠单个请求扛满整个过程。
+    const deadline = Date.now() + 20 * 60 * 1000;
+    let lastTip = 0;
+    while (true) {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      let job;
+      try { job = await api('/photos/title-repair/status'); } catch (err) { break; }
+      if (job.state !== 'running') {
+        toast(job.message || '修复结束', job.state === 'error' ? 'err' : 'ok');
+        break;
       }
-      await refreshPhotoStatus();
-      if (state.route.name === 'photos') await renderPhotosView();
-    } catch (err) { toast(err.message, 'err'); }
+      if (Date.now() - lastTip > 5000) {
+        lastTip = Date.now();
+        toast(`修复中：已扫描 ${job.scanned || 0} / ${job.total || '?'}，已修 ${job.repaired || 0} 条`, '');
+      }
+      if (Date.now() > deadline) {
+        toast('还在后台跑，可以先干别的，稍后回来看结果', 'warn');
+        break;
+      }
+    }
+    await refreshPhotoStatus();
+    if (state.route.name === 'photos') await renderPhotosView();
   }
 
   // --------------------------------------------------------------------- scans

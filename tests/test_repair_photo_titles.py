@@ -127,6 +127,21 @@ class RunRepairTest(unittest.TestCase):
             row = conn.execute("SELECT title FROM photo_sets").fetchone()
             self.assertEqual(row[0], broken)
 
+    def test_preview_never_touches_filesystem(self) -> None:
+        """预览必须完全不碰文件：NAS 上逐本 stat 会把 45 秒的请求超时吃穿。"""
+        conn = self._conn()
+        broken = ORIGINAL.encode("utf-8").decode("mac_cyrillic")
+        conn.execute(
+            "INSERT INTO photo_sets (title,pdf_path,state,updated_at) VALUES (?,?,?,?)",
+            (broken, "/nonexistent/dir/x.pdf", "done", "2026-01-01 00:00:00"),
+        )
+        stats = run(conn, apply=False, check_files=False)
+        self.assertEqual(stats["repaired"], 1)
+        self.assertEqual(stats["with_pdf"], 1)
+        self.assertEqual(stats["renamed"], 0)
+        self.assertEqual(stats["missing_pdf"], 0)
+        self.assertFalse(stats["check_files"])
+
     def test_limit_and_ids(self) -> None:
         conn = self._conn()
         broken = ORIGINAL.encode("utf-8").decode("mac_cyrillic")

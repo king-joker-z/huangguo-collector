@@ -282,9 +282,16 @@ def run(
     include_categories: bool = False,
     fetch: bool = False,
     fetch_limit: int = 100,
+    check_files: bool = True,
+    progress=None,
     sample_limit: int = 8,
 ) -> dict:
-    """扫描（并可选修复）乱码。CLI 与 /api 共用这一份实现。"""
+    """扫描（并可选修复）乱码。CLI 与 /api 共用这一份实现。
+
+    ``check_files=False`` 时完全不碰文件系统（不 stat、不改名），只做纯数据库
+    + 字符串判断。预览必须走这个模式：库里有几千本写真时，逐本 ``is_file()``
+    在 NAS 上要几十秒，前端 45 秒就超时了。
+    """
     ids = ids or set()
     limit = max(0, int(limit))
     conn.row_factory = sqlite3.Row
@@ -295,12 +302,15 @@ def run(
 
     stats = {
         "scanned": 0,
+        "total": len(rows),
         "suspect": 0,
         "repaired": 0,
         "unresolved": 0,
         "skipped_active": 0,
         "renamed": 0,
         "missing_pdf": 0,
+        "with_pdf": 0,
+        "check_files": bool(check_files),
         "tags_fixed": 0,
         "categories_fixed": 0,
         "fetch_used": 0,
@@ -320,8 +330,16 @@ def run(
             continue
         stats["scanned"] += 1
         title = _clean(row["title"])
+        # 绝大多数标题是正常中文：先做一次极便宜的形态判断，别对每行都跑
+        # 25 种编码的逆推（2 万本写真时这一项就要 3 秒以上，NAS 更慢）。
         garbled = looks_garbled(title)
-        fixed = repair_text(title)
+        fixed = repair_text(title) if garbled else None
+
+        if progress is not None and stats["scanned"] % 200 == 0:
+            try:
+                progress(dict(stats))
+            except Exception:
+                pass
 
         # 回源只对「确实像乱码」的行做：正常中文标题、纯西文标题都不该白跑一趟；
         # 另外，离线只解出一半（lossy，尾巴被截断）时也优先回源拿全的。
@@ -377,14 +395,20 @@ def run(
         new_pdf = old_pdf
         renamed = False
         rename_note = "no_pdf"
+        if old_pdf:
+            stats["with_pdf"] += 1
         if old_pdf and state not in NO_RENAME_STATES and fixed is not None:
-            new_pdf, renamed, rename_note = _rename_pdf(
-                set_id, old_pdf, fixed[0], dry_run=not apply
-            )
-            if renamed:
-                stats["renamed"] += 1
-            elif rename_note == "pdf_missing":
-                stats["missing_pdf"] += 1
+            if check_files:
+                new_pdf, renamed, rename_note = _rename_pdf(
+                    set_id, old_pdf, fixed[0], dry_run=not apply
+                )
+                if renamed:
+                    stats["renamed"] += 1
+                elif rename_note == "pdf_missing":
+                    stats["missing_pdf"] += 1
+            else:
+                # 预览模式：不碰文件系统。是否有文件、能不能改名，等真正执行时再说。
+                rename_note = "unchecked"
         elif old_pdf:
             # 正在下载/排队/合并的套图只改标题，文件留给任务自己处理，
             # 避免和 _merge_one 的临时文件/重命名抢同一路径。
@@ -430,6 +454,11 @@ def run(
                         )
 
     stats["samples"] = samples
+    if progress is not None:
+        try:
+            progress(dict(stats))
+        except Exception:
+            pass
     return stats
 
 
