@@ -500,7 +500,7 @@
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
       else {
         const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
-        $('#health-text').textContent = `v${state.health.version || '1.15.6'} · ${tail}`;
+        $('#health-text').textContent = `v${state.health.version || '1.15.7'} · ${tail}`;
       }
     }
   }
@@ -2652,12 +2652,15 @@
 
   function photoToolbarHTML() {
     const p = state.photo;
+    const doneScope = p.scope === 'done';
+    const bulkLabel = doneScope ? (p.category ? '采集该分类未下载全部' : '采集全部未下载') : '采集当前筛选全部';
+    const bulkAction = doneScope ? 'photo-collect-undone' : 'photo-collect-filter';
     return `<div class="photo-toolbar">
       <label class="photo-checkall"><input type="checkbox" id="photo-check-all"> 全选本页</label>
       <span class="photo-total" id="photo-toolbar-count">共 ${p.total || 0} 套</span>
       <span class="spacer"></span>
       <button class="btn sm pri" data-action="photo-collect-selected">采集选中 <b id="photo-selected-count">${p.selected.size}</b></button>
-      <button class="btn sm" data-action="photo-collect-filter">采集当前筛选全部</button>
+      <button class="btn sm" data-action="${bulkAction}">${bulkLabel}</button>
       <button class="btn sm ghost" data-action="photo-tag-sync">同步标签</button>
       <button class="btn sm ghost" data-action="photo-stop">停止队列</button>
     </div>`;
@@ -2732,6 +2735,17 @@
     state.stats.photos = p.stats;
   }
 
+  function photoCategoryTotal() {
+    const p = state.photo;
+    if (!p.category) return Number((p.stats || {}).total || 0);
+    const root = (p.tree || []).find((item) => item.key === p.category
+      || (item.children || []).some((child) => child.key === p.category));
+    if (!root) return 0;
+    if (root.key === p.category) return Number(root.sets_count || 0);
+    const child = (root.children || []).find((item) => item.key === p.category);
+    return Number((child && child.sets_count) || 0);
+  }
+
   function photoQuery() {
     const p = state.photo;
     const params = new URLSearchParams({
@@ -2761,7 +2775,10 @@
           ? p.items.map(photoCardHTML).join('')
           : emptyHTML('还没有写真套图', '先点「刷新分类」拉取站点导航，再点「扫描套图」抓列表。', '扫描套图', 'photo-scan-open');
         const count = $('#photo-toolbar-count');
-        if (count) count.textContent = `共 ${p.total} 套`;
+        if (count) {
+          const catTotal = p.scope !== 'all' && p.category ? photoCategoryTotal() : 0;
+          count.textContent = `共 ${p.total} 套${catTotal ? ` / 分类共 ${catTotal}` : ''}`;
+        }
         const pager = $('#photo-pager');
         if (pager) pager.innerHTML = photoPagerHTML();
         syncPhotoSelection();
@@ -2926,15 +2943,30 @@
     } catch (err) { toast(err.message, 'err'); }
   }
 
-  async function photoCollectFilter() {
+  async function photoCollectFilter(forceState = '') {
     const p = state.photo;
-    if (!p.total) { toast('当前筛选没有套图', 'err'); return; }
-    if (!confirm(`当前筛选共 ${p.total} 本，将全部加入采集队列（不再只取前 30 本）。继续？`)) return;
+    const targetState = forceState || (p.state === 'favorite' ? 'all' : p.state);
+    let total = p.total;
+    if (forceState && forceState !== p.state) {
+      try {
+        const params = new URLSearchParams({
+          category: p.category || '', tag: p.tag || '', q: p.q || '', state: targetState,
+          favorite: '0', sort: p.sort || 'published', page: '1', per_page: '1',
+        });
+        const res = await api(`/photos?${params.toString()}`);
+        total = res.total || 0;
+      } catch (err) { toast(err.message, 'err'); return; }
+    }
+    if (!total) { toast('当前筛选没有套图', 'err'); return; }
+    const label = forceState === 'undone'
+      ? (p.category ? '该分类未下载合成' : '全部未下载合成')
+      : '当前筛选';
+    if (!confirm(`${label}共 ${total} 本，将全部加入采集队列。继续？`)) return;
     try {
       const res = await api('/photos/collect', {
         method: 'POST',
         // 0 = 当前筛选全部；分页由后端继续翻页取完。
-        body: { filters: { category: p.category, tag: p.tag, q: p.q, state: p.state === 'favorite' ? 'all' : p.state, favorite: p.state === 'favorite' }, limit: 0 },
+        body: { filters: { category: p.category, tag: p.tag, q: p.q, state: targetState, favorite: targetState === 'all' && p.state === 'favorite' }, limit: 0 },
       });
       toast(res.message || '已加入采集队列', 'ok');
       await refreshPhotoStatus();
@@ -3462,7 +3494,7 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.6')}" readonly></div>
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.7')}" readonly></div>
                 <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
                 <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
               </div>
@@ -4707,6 +4739,7 @@
         break;
       case 'photo-collect-selected': await photoCollectSelected(); break;
       case 'photo-collect-filter': await photoCollectFilter(); break;
+      case 'photo-collect-undone': await photoCollectFilter('undone'); break;
       case 'photo-tag-sync': await photoSyncTags(); break;
       case 'photo-stop':
         try {
