@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -51,6 +52,32 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="黄果短剧采集器", version=VERSION, lifespan=lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=600)
+
+
+class SlowRequestMiddleware:
+    """纯 ASGI 中间件：记录超过 2 秒的 /api 请求，不包裹流式响应，没有额外拷贝。"""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "")
+        watch = path.startswith("/api/") and "/stream" not in path
+        started = time.perf_counter() if watch else 0.0
+        await self.app(scope, receive, send)
+        if watch:
+            elapsed = (time.perf_counter() - started) * 1000
+            if elapsed > 2000:
+                logger.warning(
+                    "慢请求 %.0f ms %s %s?%s", elapsed, scope.get("method"), path,
+                    (scope.get("query_string") or b"").decode("utf-8", "replace")[:120],
+                )
+
+
+app.add_middleware(SlowRequestMiddleware)
 app.include_router(router)
 
 THUMB_DIR = COVERS_DIR.parent / "cache" / "cover_thumbs"
@@ -75,9 +102,11 @@ def cover_thumb(name: str, w: int = 360):
             THUMB_DIR.mkdir(parents=True, exist_ok=True)
             with Image.open(source) as img:
                 img = img.convert("RGB")
-                img.thumbnail((width, width * 2), Image.Resampling.LANCZOS)
+                # 列表缩略图 360px 用 BILINEAR 足够；LANCZOS + optimize 在 NAS 上
+                # 首次浏览 40 张封面要串行做 40 次高成本缩放，和首屏加载抢 CPU。
+                img.thumbnail((width, width * 2), Image.Resampling.BILINEAR)
                 tmp = thumb.with_suffix(".tmp")
-                img.save(tmp, format="JPEG", quality=82, optimize=True)
+                img.save(tmp, format="JPEG", quality=82)
                 tmp.replace(thumb)
         return FileResponse(thumb, media_type="image/jpeg",
                             headers={"Cache-Control": "public, max-age=2592000"})

@@ -45,7 +45,8 @@ class HlsProxyTests(unittest.TestCase):
             calls.append(headers)
             return FakeResponse()
 
-        with patch("app.hlsproxy.requests.get", side_effect=fake_get):
+        # 分片代理线程内复用 Session（不再每片重新握手），打桩点随之改到 Session.get。
+        with patch("app.hlsproxy.requests.Session.get", side_effect=fake_get):
             self.proxy.stream(self.url_a, self.token_a)
             self.proxy.stream(self.url_b, self.token_b)
 

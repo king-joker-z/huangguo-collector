@@ -6,7 +6,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 
-from .db import Database, now_str
+from .db import BACKUP_HOUR, Database, now_str
 from .scan import ScanManager
 from .settings import Settings
 
@@ -91,6 +91,21 @@ class Scheduler:
         self._bootstrap()
         self.thread = threading.Thread(target=self._loop, name="scheduler", daemon=True)
         self.thread.start()
+        # 每天低峰时段（04:00 之后）生成一份 VACUUM INTO 快照，保留 7 份。
+        threading.Thread(target=self._backup_loop, name="db-backup", daemon=True).start()
+
+    def _backup_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                now = datetime.now()
+                if now.hour >= BACKUP_HOUR:
+                    target = self.db.backup()
+                    if target is not None and target.stem.endswith(now.strftime("%Y%m%d")):
+                        # 今天的快照已经有了，睡到明天再检查
+                        self.stop_event.wait(6 * 3600)
+            except Exception:
+                logger.exception("数据库快照调度失败")
+            self.stop_event.wait(600)
 
     def stop(self) -> None:
         self.stop_event.set()

@@ -239,16 +239,19 @@
     }, 3600);
   }
 
-  function thumbURL(src, width = 360) {
+  function thumbURL(src, width = 360, version = '') {
     const raw = String(src || '');
     if (!raw.startsWith('/covers/')) return raw;
     const rel = raw.split('?')[0].slice('/covers/'.length);
-    return rel ? `/cover-thumb/${rel.split('/').map(encodeURIComponent).join('/')}?w=${width}` : raw;
+    if (!rel) return raw;
+    // 带上条目更新时间：封面重采后 URL 变化，浏览器不会继续用 30 天的旧缩略图。
+    const ver = version ? `&v=${encodeURIComponent(String(version).replace(/\s+/g, ''))}` : '';
+    return `/cover-thumb/${rel.split('/').map(encodeURIComponent).join('/')}?w=${width}${ver}`;
   }
 
   function coverHTML(item, extra = '') {
     const src = item.cover || '';
-    const thumb = thumbURL(src, 360);
+    const thumb = thumbURL(src, 360, item.updated_at);
     const fallback = item.cover_url && item.cover_url !== src ? item.cover_url : '';
     const char = h((item.title || '?').trim().charAt(0));
     const onerr = fallback
@@ -903,9 +906,13 @@
       year: String(state.year || 0),
       creator: state.actor,
     });
+    let libraryAbort = null;
+    // 上一个列表请求还没回来就改筛选时直接中止，不让 NAS 白跑一次 LIKE 全表扫描。
+    if (libraryAbort) libraryAbort.abort();
+    libraryAbort = new AbortController();
     try {
       // 演员下拉不阻塞列表：它常有一两千个订阅，慢的时候要好几秒。
-      const data = await api(gurl('/dramas?' + params.toString()));
+      const data = await api(gurl('/dramas?' + params.toString()), { signal: libraryAbort.signal });
       if (token !== renderToken) return;
       state.items = data.items || [];
       state.total = data.total || 0;
@@ -2320,7 +2327,7 @@
   function updateRow(item) {
     const added = Math.max(0, (item.total_ep || 0) - (item.prev_total_ep || 0));
     return `<div class="update-row">
-      <img src="${h(thumbURL(item.cover, 240))}" alt="${h(item.title || '')}" loading="lazy" decoding="async" onerror="this.style.visibility='hidden'">
+      <img src="${h(thumbURL(item.cover, 240, item.updated_at))}" alt="${h(item.title || '')}" loading="lazy" decoding="async" onerror="this.style.visibility='hidden'">
       <div>
         <div class="update-title">${h(item.title)}</div>
         <div class="update-sub">${h(item.module_label || '')} · 已下载 ${item.done_ep || 0}/${item.total_ep || 0} 集 · ${h(item.status_text || '')}</div>
@@ -2388,7 +2395,7 @@
     const quality = item.sub_quality || state.quality;
     const lastAuto = item.last_auto_at ? `上次自动 ${shortTime(item.last_auto_at)} +${item.last_auto_count || 0} 集` : '尚未自动下载';
     return `<div class="sub-row">
-      <img src="${h(thumbURL(item.cover, 240))}" alt="${h(item.title || '')}" loading="lazy" decoding="async" onerror="this.style.visibility='hidden'">
+      <img src="${h(thumbURL(item.cover, 240, item.updated_at))}" alt="${h(item.title || '')}" loading="lazy" decoding="async" onerror="this.style.visibility='hidden'">
       <div class="sub-main">
         <div class="sub-title">${h(item.title)}
           ${item.has_update ? '<span class="badge red">有更新</span>' : ''}
@@ -3283,7 +3290,7 @@
             <div class="dup-grid">
               ${group.items.map((item) => `<div class="dup-card ${item.is_duplicate ? 'hidden-version' : 'preferred'} ${item.keep_separate ? 'kept-version' : ''} ${state.dupSelected.has(item.id) ? 'selected' : ''}" data-dup-id="${item.id}">
                 <label class="dup-check" title="选择"><input type="checkbox" data-action="dup-check" data-id="${item.id}" ${state.dupSelected.has(item.id) ? 'checked' : ''}></label>
-                <img src="${h(thumbURL(item.cover, 160))}" alt="${h(item.title || '')}" loading="lazy" decoding="async" onerror="this.style.visibility='hidden'">
+                <img src="${h(thumbURL(item.cover, 160, item.updated_at))}" alt="${h(item.title || '')}" loading="lazy" decoding="async" onerror="this.style.visibility='hidden'">
                 <div class="dup-main">
                   <div class="dup-title">${h(item.title)}</div>
                   <div class="dup-sub">${h(item.source_label || '')} · ${h(item.module_label || '')} · #${h(item.raw_site_id || '')} · ${item.done_ep || 0}/${item.total_ep || 0} 集</div>
@@ -6662,6 +6669,18 @@
     const delay = document.hidden ? 15000 : (busy ? 2000 : 8000);
     setTimeout(pollLoop, delay);
   }
+
+  // 从后台切回前台时立即刷新一次，不再等最长 15 秒的下一轮轮询。
+  document.addEventListener('visibilitychange', async () => {
+    if (document.hidden || pollBusy) return;
+    pollBusy = true;
+    try {
+      await refreshActivity();
+    } catch (_) {
+    } finally {
+      pollBusy = false;
+    }
+  });
 
   boot();
 })();

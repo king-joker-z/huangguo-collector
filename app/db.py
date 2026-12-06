@@ -4,16 +4,24 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
+import os
 import re
 import sqlite3
 import threading
 import time
 import unicodedata
 from datetime import datetime
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable
 
 from .config import COVERS_DIR, DB_PATH, DEDUP_GROUP, MODULES, SOURCES, modules_in_group
+
+logger = logging.getLogger(__name__)
+
+BACKUP_KEEP = 7
+BACKUP_HOUR = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dramas (
@@ -54,9 +62,18 @@ CREATE TABLE IF NOT EXISTS dramas (
     prev_total_ep INTEGER DEFAULT 0,
     has_update INTEGER DEFAULT 0,
     favorite INTEGER DEFAULT 0,
-    notes TEXT DEFAULT ''
+    notes TEXT DEFAULT '',
+    excluded INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_dramas_module ON dramas(module);
+
+-- modules_json 的关系化镜像：分区过滤走索引，不再对每一行 json_each。
+CREATE TABLE IF NOT EXISTS drama_modules (
+    drama_id INTEGER NOT NULL REFERENCES dramas(id) ON DELETE CASCADE,
+    module TEXT NOT NULL,
+    PRIMARY KEY (drama_id, module)
+);
+CREATE INDEX IF NOT EXISTS idx_drama_modules_module ON drama_modules(module, drama_id);
 CREATE INDEX IF NOT EXISTS idx_dramas_update ON dramas(has_update);
 CREATE INDEX IF NOT EXISTS idx_dramas_score ON dramas(score);
 CREATE INDEX IF NOT EXISTS idx_dramas_last_scraped ON dramas(last_scraped_at DESC);
@@ -257,19 +274,7 @@ CREATE TABLE IF NOT EXISTS translations (
 VISIBLE_VIEW = """
 CREATE VIEW IF NOT EXISTS visible_dramas AS
 SELECT d.* FROM dramas d
-WHERE d.is_duplicate=0
-  AND NOT EXISTS (
-    SELECT 1 FROM json_each(
-      CASE WHEN d.tags_json IS NULL OR d.tags_json='' THEN '[]' ELSE d.tags_json END
-    ) je
-    JOIN excluded_tags et ON et.name=je.value
-  )
-  AND NOT EXISTS (
-    SELECT 1 FROM drama_tags dt
-    JOIN tags t ON t.id=dt.tag_id
-    JOIN excluded_tags et ON et.name=t.name
-    WHERE dt.drama_id=d.id
-  )
+WHERE d.is_duplicate=0 AND d.excluded=0
 """
 
 
@@ -306,18 +311,15 @@ _DEDUP_MODULE_SET = frozenset(DEDUP_MODULES)
 def dedup_scope_sql(alias: str = "d") -> tuple[str, list[str]]:
     """返回 (SQL 片段, 参数)：剧集属于参与同名去重的分区（短剧）。
 
-    片段里 module 与 modules_json 各有一个 IN 列表，因此参数是模块列表的两倍。
+    模块镜像表 drama_modules 走索引；参数是模块列表的一份。
     """
     mods = list(DEDUP_MODULES)
     if not mods:
         return ("0=1", [])
     marks = ",".join("?" for _ in mods)
     return (
-        f"({alias}.module IN ({marks}) OR EXISTS ("
-        f"SELECT 1 FROM json_each("
-        f"CASE WHEN {alias}.modules_json IS NULL OR {alias}.modules_json='' "
-        f"THEN json_array({alias}.module) ELSE {alias}.modules_json END) jm "
-        f"WHERE jm.value IN ({marks})))",
+        f"({alias}.module IN ({marks}) OR {alias}.id IN ("
+        f"SELECT drama_id FROM drama_modules WHERE module IN ({marks})))",
         mods + mods,
     )
 
@@ -354,10 +356,23 @@ class Database:
             self._overview_file = None
         self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=60)
         self.conn.row_factory = sqlite3.Row
+        self._txn_depth = 0
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA busy_timeout=30000")
+        # NAS 默认 2MB 页缓存偏小：视图物化与排序的临时表会落盘。
+        # cache_size 为负值表示 KiB（32MB）；mmap 只读映射 256MB，减少 read 系统调用。
+        if str(path) != ":memory:":
+            for pragma in (
+                "PRAGMA cache_size=-32768",
+                "PRAGMA mmap_size=268435456",
+                "PRAGMA temp_store=MEMORY",
+            ):
+                try:
+                    self.conn.execute(pragma)
+                except sqlite3.DatabaseError:
+                    pass
         with self.lock:
             self.conn.executescript(SCHEMA)
             columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(dramas)")}
@@ -383,6 +398,8 @@ class Database:
                 self.conn.execute("ALTER TABLE dramas ADD COLUMN creator_key TEXT DEFAULT ''")
             if "duration" not in columns:
                 self.conn.execute("ALTER TABLE dramas ADD COLUMN duration INTEGER DEFAULT 0")
+            if "excluded" not in columns:
+                self.conn.execute("ALTER TABLE dramas ADD COLUMN excluded INTEGER DEFAULT 0")
             task_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(tasks)")}
             if "priority" not in task_columns:
                 self.conn.execute("ALTER TABLE tasks ADD COLUMN priority INTEGER DEFAULT 0")
@@ -421,6 +438,21 @@ class Database:
                 "UPDATE dramas SET modules_json=json_array(module) "
                 "WHERE modules_json IS NULL OR modules_json='' OR modules_json='[]'"
             )
+            # 旧版视图定义含 json_each 排除逻辑；CREATE VIEW IF NOT EXISTS 不会覆盖，必须先 DROP。
+            self.conn.execute("DROP VIEW IF EXISTS visible_dramas")
+            self.conn.execute(VISIBLE_VIEW)
+            # 媒体库默认列表的排序/过滤索引；旧库补列后再建。
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_dramas_visible "
+                "ON dramas(is_duplicate, excluded, last_scraped_at DESC)"
+            )
+            # 关系化镜像一次性回填（幂等）：之后由 upsert_card / apply_detail 同步维护。
+            if not self.conn.execute("SELECT 1 FROM drama_modules LIMIT 1").fetchone():
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO drama_modules(drama_id, module) "
+                    "SELECT d.id, jm.value FROM dramas d, json_each(d.modules_json) jm"
+                )
+            self._recompute_excluded_all(commit=False)
             self.conn.execute(
                 "UPDATE dramas SET source='huangguo' WHERE source IS NULL OR source=''"
             )
@@ -459,8 +491,31 @@ class Database:
     def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
         with self.lock:
             cur = self.conn.execute(sql, tuple(params))
-            self.conn.commit()
+            self._commit()
             return cur
+
+    def _commit(self) -> None:
+        """批量事务内不逐条提交，退出 transaction() 时一次性提交。"""
+        if not self._txn_depth:
+            self.conn.commit()
+
+    @contextmanager
+    def transaction(self):
+        """把一批写操作包进一个事务：扫描入库每页几百条 UPDATE 不再逐条提交。"""
+        with self.lock:
+            self._txn_depth += 1
+            try:
+                yield
+            except BaseException:
+                try:
+                    self.conn.rollback()
+                except sqlite3.DatabaseError:
+                    pass
+                raise
+            finally:
+                self._txn_depth -= 1
+                if not self._txn_depth:
+                    self.conn.commit()
 
     def query(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
         with self.lock:
@@ -471,6 +526,34 @@ class Database:
             return self.conn.execute(sql, tuple(params)).fetchone()
 
     # --------------------------------------------------------------- settings
+    def backup(self, keep: int = BACKUP_KEEP) -> Path | None:
+        """VACUUM INTO 生成一份可直接打开的压缩快照；保留最近 keep 份。
+
+        数据库是单副本放在 data/ 里，损坏后要全量重扫；每天一份快照是最低成本的保险。
+        内存库或路径不可用时静默跳过。
+        """
+        if self._overview_file is None:
+            return None
+        target_dir = self._overview_file.parent / "backup"
+        target = target_dir / f"huangguo-{datetime.now().strftime('%Y%m%d')}.db"
+        if target.is_file() and target.stat().st_size > 0:
+            return target
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_suffix(".tmp")
+            tmp.unlink(missing_ok=True)
+            with self.lock:
+                self.conn.execute("VACUUM INTO ?", (str(tmp),))
+            tmp.replace(target)
+            backups = sorted(target_dir.glob("huangguo-*.db"))
+            for stale in backups[:-keep] if keep > 0 else backups:
+                stale.unlink(missing_ok=True)
+            logger.info("数据库快照已生成：%s（%.1f MB）", target, target.stat().st_size / 1024 / 1024)
+            return target
+        except (sqlite3.DatabaseError, OSError) as exc:
+            logger.warning("生成数据库快照失败：%s", exc)
+            return None
+
     def get_settings(self) -> dict[str, str]:
         rows = self.query("SELECT key,value FROM settings")
         return {r["key"]: r["value"] for r in rows}
@@ -531,6 +614,8 @@ class Database:
                 )
                 self.conn.commit()
                 drama_id = int(cur.lastrowid)
+                self._sync_drama_modules(drama_id, [card["module"]])
+                self._sync_drama_excluded(drama_id, commit=True)
                 self.resolve_title_group(key)
                 return drama_id, True, False
 
@@ -578,7 +663,8 @@ class Database:
                     row["id"],
                 ),
             )
-            self.conn.commit()
+            self._sync_drama_modules(int(row["id"]), ordered)
+            self._sync_drama_excluded(int(row["id"]), commit=True)
             self.resolve_title_group(key)
             if old_key and old_key != key:
                 self.resolve_title_group(old_key)
@@ -667,7 +753,7 @@ class Database:
                         ep.get("cover_url") or "",
                     ),
                 )
-            self.conn.commit()
+            self._sync_drama_excluded(int(row["id"]), commit=True)
             self.resolve_title_group(key)
             if old_key and old_key != key:
                 self.resolve_title_group(old_key)
@@ -756,8 +842,8 @@ class Database:
                 return []
             placeholders = ",".join("?" for _ in modules)
             sql += (
-                " AND EXISTS (SELECT 1 FROM json_each(d.modules_json) jm "
-                f"WHERE jm.value IN ({placeholders}))"
+                " AND d.id IN (SELECT drama_id FROM drama_modules WHERE module IN "
+                f"({placeholders}))"
             )
             params.extend(modules)
         sql += " ORDER BY d.title_key, d.is_duplicate, d.manual_preferred DESC, d.total_ep DESC, d.id"
@@ -801,8 +887,8 @@ class Database:
                 return {"groups": [], "total": 0, "page": 1, "pages": 0, "per_page": per_page}
             placeholders = ",".join("?" for _ in modules)
             where.append(
-                "EXISTS (SELECT 1 FROM json_each(d.modules_json) jm "
-                f"WHERE jm.value IN ({placeholders}))"
+                "d.id IN (SELECT drama_id FROM drama_modules WHERE module IN "
+                f"({placeholders}))"
             )
             params.extend(modules)
         where_sql = " AND ".join(where)
@@ -1053,50 +1139,66 @@ class Database:
             "INSERT OR IGNORE INTO excluded_tags(name,created_at) VALUES(?,?)",
             (name, now_str()),
         )
+        self._recompute_excluded_all()
         self.invalidate_stats()
 
     def remove_excluded_tag(self, name: str) -> None:
         self.execute("DELETE FROM excluded_tags WHERE name=?", (normalize_tag(name),))
+        self._recompute_excluded_all()
         self.invalidate_stats()
 
     def invalidate_stats(self) -> None:
         with self._stats_lock:
             self._stats_cache = {}
 
-    def _excluded_clause(self, alias: str = "d") -> tuple[str, list[str]]:
-        names = self.excluded_tag_names()
-        if not names:
-            return "", []
-        placeholders = ",".join("?" for _ in names)
-        clause = f"""NOT EXISTS (
+    # ------------------------------------------------- 关系化镜像（模块 / 排除标记）
+    # 排除标签与分区过滤以前靠每行 json_each 计算，6 万行时每次列表、每次轮询都要全表扫。
+    # 现在把结果物化到 dramas.excluded 和 drama_modules，写入时同步维护，读取走索引。
+    _EXCLUDED_SQL = """EXISTS (
             SELECT 1 FROM json_each(
-              CASE WHEN {alias}.tags_json IS NULL OR {alias}.tags_json='' THEN '[]' ELSE {alias}.tags_json END
-            ) je WHERE je.value IN ({placeholders})
-          ) AND NOT EXISTS (
+              CASE WHEN d.tags_json IS NULL OR d.tags_json='' THEN '[]' ELSE d.tags_json END
+            ) je JOIN excluded_tags et ON et.name=je.value
+          ) OR EXISTS (
             SELECT 1 FROM drama_tags dt JOIN tags t ON t.id=dt.tag_id
-            WHERE dt.drama_id={alias}.id AND t.name IN ({placeholders})
+            JOIN excluded_tags et ON et.name=t.name WHERE dt.drama_id=d.id
           )"""
-        return clause, [*names, *names]
+
+    def _recompute_excluded_all(self, commit: bool = True) -> None:
+        """全量重算 dramas.excluded。排除标签增删、自建标签删除时调用（低频操作）。"""
+        with self.lock:
+            self.conn.execute(
+                f"UPDATE dramas AS d SET excluded=CASE WHEN {self._EXCLUDED_SQL} THEN 1 ELSE 0 END"
+            )
+            if commit:
+                self.conn.commit()
+
+    def _sync_drama_excluded(self, drama_id: int, commit: bool = False) -> None:
+        """单条剧集的排除标记重算；须在持有 self.lock 时调用。"""
+        row = self.conn.execute(
+            f"SELECT CASE WHEN {self._EXCLUDED_SQL} THEN 1 ELSE 0 END AS hit FROM dramas d WHERE d.id=?",
+            (drama_id,),
+        ).fetchone()
+        self.conn.execute(
+            "UPDATE dramas SET excluded=? WHERE id=? AND excluded<>?",
+            (int(row["hit"]) if row else 0, drama_id, int(row["hit"]) if row else 0),
+        )
+        if commit:
+            self._commit()
+
+    def _sync_drama_modules(self, drama_id: int, modules: Iterable[str]) -> None:
+        """替换一条剧集的模块镜像；须在持有 self.lock 时调用。"""
+        self.conn.execute("DELETE FROM drama_modules WHERE drama_id=?", (drama_id,))
+        for module in ordered_modules(modules):
+            self.conn.execute(
+                "INSERT OR IGNORE INTO drama_modules(drama_id, module) VALUES(?,?)", (drama_id, module)
+            )
+
+    def _excluded_clause(self, alias: str = "d") -> tuple[str, list[str]]:
+        return f"{alias}.excluded=0", []
 
     def is_tag_excluded(self, drama_id: int) -> bool:
-        names = self.excluded_tag_names()
-        if not names:
-            return False
-        placeholders = ",".join("?" for _ in names)
-        row = self.query_one(
-            f"""SELECT 1 AS hit FROM dramas d WHERE d.id=? AND (
-              EXISTS (
-                SELECT 1 FROM json_each(
-                  CASE WHEN d.tags_json IS NULL OR d.tags_json='' THEN '[]' ELSE d.tags_json END
-                ) je WHERE je.value IN ({placeholders})
-              ) OR EXISTS (
-                SELECT 1 FROM drama_tags dt JOIN tags t ON t.id=dt.tag_id
-                WHERE dt.drama_id=d.id AND t.name IN ({placeholders})
-              )
-            )""",
-            [drama_id, *names, *names],
-        )
-        return bool(row)
+        row = self.query_one("SELECT excluded FROM dramas WHERE id=?", (drama_id,))
+        return bool(row and int(row["excluded"] or 0))
 
     def ensure_tag(self, name: str, color: str = "#e5484d", kind: str = "custom",
                    group: str = "") -> int:
@@ -1169,12 +1271,21 @@ class Database:
         self.execute(
             "INSERT OR IGNORE INTO drama_tags(drama_id,tag_id) VALUES(?,?)", (drama_id, tag_id)
         )
+        self._refresh_excluded_for(drama_id)
 
     def remove_tag_from_drama(self, drama_id: int, tag_id: int) -> None:
         self.execute("DELETE FROM drama_tags WHERE drama_id=? AND tag_id=?", (drama_id, tag_id))
+        self._refresh_excluded_for(drama_id)
 
     def delete_tag(self, tag_id: int) -> None:
+        # 自建标签被删除后，原本因它被排除的剧集要重新可见。
         self.execute("DELETE FROM tags WHERE id=?", (tag_id,))
+        self._recompute_excluded_all()
+
+    def _refresh_excluded_for(self, drama_id: int) -> None:
+        """自建标签变化后重算单条排除标记（持锁执行，单条 UPDATE）。"""
+        with self.lock:
+            self._sync_drama_excluded(drama_id, commit=True)
 
     def set_drama_tags(self, drama_id: int, add: list[str], remove: list[str],
                        group: str = "") -> None:
@@ -1330,8 +1441,8 @@ class Database:
         if group_modules:
             placeholders = ",".join("?" for _ in group_modules)
             sql += (
-                " AND EXISTS (SELECT 1 FROM json_each(d.modules_json) jm "
-                f"WHERE jm.value IN ({placeholders}))"
+                " AND d.id IN (SELECT drama_id FROM drama_modules WHERE module IN "
+                f"({placeholders}))"
             )
             params.extend(group_modules)
         sql += " GROUP BY name ORDER BY n DESC, name COLLATE NOCASE ASC LIMIT 300"
@@ -1752,128 +1863,161 @@ class Database:
         include_duplicates: bool = False,
         group: str = "",
         creator: str = "",
-    ) -> dict:
+        ids_only: bool = False,
+    ) -> dict | list[int]:
         where: list[str] = []
         params: list[Any] = []
         if group:
             group_modules = modules_in_group(group)
             if not group_modules:
                 per_page = max(1, min(200, per_page))
+                if ids_only:
+                    return []
                 return {"items": [], "total": 0, "page": 1, "pages": 1, "per_page": per_page}
             placeholders = ",".join("?" for _ in group_modules)
-            where.append(
-                "EXISTS (SELECT 1 FROM json_each(x.modules_json) jm "
-                f"WHERE jm.value IN ({placeholders}))"
-            )
+            where.append(f"d.id IN (SELECT drama_id FROM drama_modules WHERE module IN ({placeholders}))")
             params.extend(group_modules)
         if not include_duplicates:
-            where.append("x.is_duplicate=0")
+            where.append("d.is_duplicate=0")
         else:
-            excluded_clause, excluded_params = self._excluded_clause("x")
+            excluded_clause, excluded_params = self._excluded_clause("d")
             if excluded_clause:
                 where.append(excluded_clause)
                 params.extend(excluded_params)
         if source in SOURCES:
-            where.append("x.source=?")
+            where.append("d.source=?")
             params.append(source)
         if module in MODULES:
-            where.append("EXISTS (SELECT 1 FROM json_each(x.modules_json) jm WHERE jm.value=?)")
+            where.append("EXISTS (SELECT 1 FROM drama_modules dm WHERE dm.drama_id=d.id AND dm.module=?)")
             params.append(module)
         if creator:
             # creator:KEY 按博主订阅精确匹配；actor:NAME 按详情页演员名匹配；
             # 裸字符串两种都试一次。
             value = str(creator).strip()
             actor_exists = (
-                "EXISTS (SELECT 1 FROM json_each(x.actors_json) je "
+                "EXISTS (SELECT 1 FROM json_each(d.actors_json) je "
                 "WHERE json_extract(je.value,'$.name')=?)"
             )
             if value.startswith("creator:"):
-                where.append("x.creator_key=?")
+                where.append("d.creator_key=?")
                 params.append(value[len("creator:"):])
             elif value.startswith("actor:"):
                 where.append(actor_exists)
                 params.append(value[len("actor:"):])
             else:
-                where.append(f"(x.creator_key=? OR {actor_exists})")
+                where.append(f"(d.creator_key=? OR {actor_exists})")
                 params.extend([value, value])
         if q:
             where.append(
-                "(x.title LIKE ? OR x.tags_json LIKE ? OR EXISTS ("
+                "(d.title LIKE ? OR d.tags_json LIKE ? OR EXISTS ("
                 "SELECT 1 FROM drama_tags dt JOIN tags t ON t.id=dt.tag_id "
-                "WHERE dt.drama_id=x.id AND t.name LIKE ?) OR EXISTS ("
-                "SELECT 1 FROM json_each(x.actors_json) je "
+                "WHERE dt.drama_id=d.id AND t.name LIKE ?) OR EXISTS ("
+                "SELECT 1 FROM json_each(d.actors_json) je "
                 "WHERE json_extract(je.value,'$.name') LIKE ?))"
             )
             params.extend([f"%{q}%", f"%{q}%", f"%{q}%", f"%{q}%"])
         if status == "done":
-            where.append("x.total_ep>0 AND x.done_ep>=x.total_ep")
+            where.append("COALESCE(e.done_ep,0)>=d.total_ep AND d.total_ep>0")
         elif status == "partial":
-            where.append("x.done_ep>0 AND x.done_ep<x.total_ep")
+            where.append("COALESCE(e.done_ep,0)>0 AND COALESCE(e.done_ep,0)<d.total_ep")
         elif status == "none":
             # 「未下载」只算真正没动过的：排除正在下载/排队的，二者要分开看
-            where.append("x.done_ep=0 AND COALESCE(x.active_tasks,0)=0")
+            where.append("COALESCE(e.done_ep,0)=0 AND COALESCE(t.active_tasks,0)=0")
         elif status == "update":
-            where.append("x.has_update=1")
+            where.append("d.has_update=1")
         elif status == "downloading":
-            where.append("x.active_tasks>0")
+            where.append("COALESCE(t.active_tasks,0)>0")
         elif status == "favorite":
-            where.append("x.favorite=1")
+            where.append("d.favorite=1")
         elif status == "subscribed":
-            where.append("x.subscribed_flag>0")
+            where.append("EXISTS (SELECT 1 FROM subscriptions s WHERE s.drama_id=d.id AND s.enabled=1)")
         if tag:
             where.append(
                 "EXISTS (SELECT 1 FROM drama_tags dt JOIN tags t ON t.id=dt.tag_id "
-                "WHERE dt.drama_id=x.id AND t.name=?)"
+                "WHERE dt.drama_id=d.id AND t.name=?)"
             )
             params.append(tag)
         if site_tag:
             where.append(
-                "EXISTS (SELECT 1 FROM json_each(x.tags_json) je WHERE je.value=?)"
+                "EXISTS (SELECT 1 FROM json_each(d.tags_json) je WHERE je.value=?)"
             )
             params.append(site_tag)
         if score_min:
-            where.append("COALESCE(x.score,0)>=?")
+            where.append("COALESCE(d.score,0)>=?")
             params.append(float(score_min))
         if year:
-            where.append("x.year=?")
+            where.append("d.year=?")
             params.append(int(year))
 
         sort_sql = {
-            "updated": "x.last_scraped_at DESC, x.id DESC",
-            "added": "x.id DESC",
-            "score": "COALESCE(x.score,0) DESC, x.id DESC",
-            "episodes": "x.total_ep DESC, x.id DESC",
-            "title": "x.title COLLATE NOCASE ASC",
-            "progress": "CASE WHEN x.total_ep>0 THEN x.done_ep*1.0/x.total_ep ELSE 0 END DESC, x.id DESC",
-        }.get(sort, "x.last_scraped_at DESC, x.id DESC")
+            "updated": "d.last_scraped_at DESC, d.id DESC",
+            "added": "d.id DESC",
+            "score": "COALESCE(d.score,0) DESC, d.id DESC",
+            "episodes": "d.total_ep DESC, d.id DESC",
+            "title": "d.title COLLATE NOCASE ASC",
+            "progress": "CASE WHEN d.total_ep>0 THEN COALESCE(e.done_ep,0)*1.0/d.total_ep ELSE 0 END DESC, d.id DESC",
+        }.get(sort, "d.last_scraped_at DESC, d.id DESC")
 
+        # 只有「已下载/部分/未下载/下载中」筛选或按进度排序才需要分集与任务聚合；
+        # 其它情况 COUNT 只扫 dramas 本身，不再对每一行算 6 个相关子查询。
+        needs_progress = status in ("done", "partial", "none", "downloading") or sort == "progress"
         base_table = "dramas" if include_duplicates else "visible_dramas"
-        base = f"""
-            SELECT d.*,
-                (SELECT COUNT(*) FROM episodes e WHERE e.drama_id=d.id AND e.state='done') AS done_ep,
-                (SELECT COUNT(*) FROM episodes e WHERE e.drama_id=d.id) AS ep_rows,
-                (SELECT COUNT(*) FROM tasks t WHERE t.drama_id=d.id AND t.state IN ('queued','downloading')) AS active_tasks,
-                (SELECT COUNT(*) FROM subscriptions s WHERE s.drama_id=d.id AND s.enabled=1) AS subscribed_flag,
-                (SELECT s.quality FROM subscriptions s WHERE s.drama_id=d.id LIMIT 1) AS sub_quality,
-                (SELECT s.auto_download FROM subscriptions s WHERE s.drama_id=d.id LIMIT 1) AS sub_auto
-            FROM {base_table} d
-        """
+        joins = ""
+        if needs_progress:
+            joins = (
+                " LEFT JOIN (SELECT drama_id, SUM(state='done') AS done_ep, COUNT(*) AS ep_rows "
+                "FROM episodes GROUP BY drama_id) e ON e.drama_id=d.id"
+                " LEFT JOIN (SELECT drama_id, COUNT(*) AS active_tasks FROM tasks "
+                "WHERE state IN ('queued','downloading') GROUP BY drama_id) t ON t.drama_id=d.id"
+            )
         where_sql = (" WHERE " + " AND ".join(where)) if where else ""
-        count_row = self.query_one(f"SELECT COUNT(*) AS n FROM ({base}) x{where_sql}", params)
+        count_row = self.query_one(
+            f"SELECT COUNT(*) AS n FROM {base_table} d{joins}{where_sql}", params
+        )
         total = int(count_row["n"]) if count_row else 0
         per_page = max(1, min(200, per_page))
         pages = max(1, (total + per_page - 1) // per_page)
         page = max(1, min(page, pages))
         offset = (page - 1) * per_page
-        rows = self.query(
-            f"SELECT * FROM ({base}) x{where_sql} ORDER BY {sort_sql} LIMIT ? OFFSET ?",
-            [*params, per_page, offset],
+        if ids_only:
+            # 「全选筛选结果」只要 ID，一条查询拿完，不再按 200 条翻页重复 COUNT。
+            rows = self.query(
+                f"SELECT d.id FROM {base_table} d{joins}{where_sql} ORDER BY {sort_sql}", params
+            )
+            return [int(r["id"]) for r in rows]
+        # 先排序+分页再算展示用的相关子查询：只为当前页的几十行付费。
+        inner = (
+            f"SELECT d.*{', COALESCE(e.done_ep,0) AS done_ep' if needs_progress else ''}"
+            f"{', COALESCE(e.ep_rows,0) AS ep_rows' if needs_progress else ''}"
+            f"{', COALESCE(t.active_tasks,0) AS active_tasks' if needs_progress else ''} "
+            f"FROM {base_table} d{joins}{where_sql} ORDER BY {sort_sql} LIMIT ? OFFSET ?"
         )
-        items = [self._drama_dict(r) for r in rows]
+        page_sql = f"""
+            SELECT d.*,
+                (SELECT COUNT(*) FROM episodes e WHERE e.drama_id=d.id AND e.state='done') AS _done_ep,
+                (SELECT COUNT(*) FROM episodes e WHERE e.drama_id=d.id) AS _ep_rows,
+                (SELECT COUNT(*) FROM tasks t WHERE t.drama_id=d.id AND t.state IN ('queued','downloading')) AS _active_tasks,
+                (SELECT COUNT(*) FROM subscriptions s WHERE s.drama_id=d.id AND s.enabled=1) AS subscribed_flag,
+                (SELECT s.quality FROM subscriptions s WHERE s.drama_id=d.id LIMIT 1) AS sub_quality,
+                (SELECT s.auto_download FROM subscriptions s WHERE s.drama_id=d.id LIMIT 1) AS sub_auto
+            FROM ({inner}) d
+        """
+        rows = self.query(page_sql, [*params, per_page, offset])
+        items = []
+        for r in rows:
+            row = dict(r)
+            row["done_ep"] = row.pop("_done_ep", row.get("done_ep", 0))
+            row["ep_rows"] = row.pop("_ep_rows", row.get("ep_rows", 0))
+            row["active_tasks"] = row.pop("_active_tasks", row.get("active_tasks", 0))
+            items.append(self._drama_dict_row(row))
         tag_map = self.tags_for_dramas([int(r["id"]) for r in rows])
         for item in items:
             item["tags"] = tag_map.get(item["id"], [])
         return {"items": items, "total": total, "page": page, "pages": pages, "per_page": per_page}
+
+    def _drama_dict_row(self, row: dict) -> dict:
+        """把 dict 形式的剧集行整理成 API 结构（与 _drama_dict 共用后续处理）。"""
+        return self._drama_dict_finish(row)
 
     def list_drama_ids(
         self,
@@ -1891,21 +2035,14 @@ class Database:
         creator: str = "",
     ) -> list[int]:
         """返回当前筛选条件下的全部剧集 ID，供“全选筛选结果”使用。"""
-        ids: list[int] = []
-        page = 1
-        while True:
-            data = self.list_dramas(
-                module=module, q=q, status=status, tag=tag, sort=sort,
-                page=page, per_page=200, score_min=score_min, year=year,
-                site_tag=site_tag, source=source,
-                include_duplicates=include_duplicates, group=group,
-                creator=creator,
-            )
-            ids.extend(int(item["id"]) for item in data.get("items", []))
-            if page >= int(data.get("pages") or 1):
-                break
-            page += 1
-        return ids
+        result = self.list_dramas(
+            module=module, q=q, status=status, tag=tag, sort=sort,
+            page=1, per_page=200, score_min=score_min, year=year,
+            site_tag=site_tag, source=source,
+            include_duplicates=include_duplicates, group=group,
+            creator=creator, ids_only=True,
+        )
+        return [int(item) for item in result]
 
     def get_drama_detail(self, drama_id: int) -> dict | None:
         row = self.query_one(
@@ -1949,15 +2086,20 @@ class Database:
 
     @staticmethod
     def _cover_src(d: dict) -> str:
-        """本地封面文件真的存在才发本地地址，否则退回站点原图，避免整页都是灰块。"""
-        base = COVERS_DIR.resolve()
+        """本地封面文件真的存在才发本地地址，否则退回站点原图，避免整页都是灰块。
+
+        这里不能对每张卡片调 Path.resolve()：它在 Windows 上每次都是一次
+        _getfinalpathname 系统调用，40 张卡片就是 80 次，占列表接口 90% 的耗时。
+        封面路径由本程序自己写入，词法规范化足以判断是否在封面目录内。
+        """
         text = str(d.get("cover_path") or "").strip()
         if text:
-            path = Path(text)
             try:
-                if path.is_file() and path.stat().st_size > 0:
-                    rel = path.resolve().relative_to(base)
-                    return f"/covers/{rel.as_posix()}"
+                if os.stat(text).st_size > 0:
+                    rel = os.path.relpath(os.path.normcase(os.path.normpath(text)),
+                                          os.path.normcase(os.path.normpath(str(COVERS_DIR))))
+                    if not rel.startswith("..") and rel != ".":
+                        return f"/covers/{rel.replace(os.sep, '/')}"
             except (OSError, ValueError):
                 pass
         site_id = str(d.get("site_id") or "")
@@ -1971,7 +2113,9 @@ class Database:
         return str(d.get("cover_url") or "")
 
     def _drama_dict(self, row: sqlite3.Row) -> dict:
-        d = dict(row)
+        return self._drama_dict_finish(dict(row))
+
+    def _drama_dict_finish(self, d: dict) -> dict:
         try:
             d["tags_site"] = json.loads(d.pop("tags_json", "[]") or "[]")
         except Exception:
@@ -2054,8 +2198,7 @@ class Database:
                 values = ",".join("'" + str(m).replace("'", "''") + "'" for m in modules)
                 self.conn.execute(
                     f"CREATE TEMP VIEW {name} AS SELECT * FROM visible_dramas d "
-                    "WHERE EXISTS (SELECT 1 FROM json_each(d.modules_json) jm "
-                    f"WHERE jm.value IN ({values}))"
+                    f"WHERE d.id IN (SELECT drama_id FROM drama_modules WHERE module IN ({values}))"
                 )
             self.conn.commit()
             self._scope_views.add(name)
@@ -2111,8 +2254,8 @@ class Database:
         by_module = {
             str(r["module"]): int(r["n"])
             for r in self.query(
-                "SELECT jm.value AS module, COUNT(*) AS n "
-                "FROM visible_dramas d, json_each(d.modules_json) jm GROUP BY jm.value"
+                "SELECT dm.module AS module, COUNT(*) AS n "
+                "FROM drama_modules dm JOIN visible_dramas d ON d.id=dm.drama_id GROUP BY dm.module"
             )
         }
         group_modules_map: dict[str, list[str]] = {}
@@ -2122,8 +2265,8 @@ class Database:
         for group_key, group_modules in group_modules_map.items():
             placeholders = ",".join("?" for _ in group_modules)
             row = self.query_one(
-                "SELECT COUNT(DISTINCT d.id) AS n FROM visible_dramas d, "
-                f"json_each(d.modules_json) jm WHERE jm.value IN ({placeholders})",
+                "SELECT COUNT(DISTINCT dm.drama_id) AS n FROM drama_modules dm "
+                f"JOIN visible_dramas d ON d.id=dm.drama_id WHERE dm.module IN ({placeholders})",
                 group_modules,
             )
             by_group[group_key] = int(row["n"]) if row else 0
@@ -2208,8 +2351,8 @@ class Database:
         by_module = {
             r["module"]: int(r["n"])
             for r in self.query(
-                "SELECT jm.value AS module, COUNT(*) AS n "
-                f"FROM {table} d, json_each(d.modules_json) jm GROUP BY jm.value"
+                "SELECT dm.module AS module, COUNT(*) AS n "
+                f"FROM drama_modules dm JOIN {table} d ON d.id=dm.drama_id GROUP BY dm.module"
             )
         }
         by_source = {
@@ -2227,8 +2370,8 @@ class Database:
             for group_key, group_modules in group_modules_map.items():
                 placeholders = ",".join("?" for _ in group_modules)
                 row = self.query_one(
-                    "SELECT COUNT(DISTINCT d.id) AS n FROM visible_dramas d, "
-                    f"json_each(d.modules_json) jm WHERE jm.value IN ({placeholders})",
+                    "SELECT COUNT(DISTINCT dm.drama_id) AS n FROM drama_modules dm "
+                    f"JOIN visible_dramas d ON d.id=dm.drama_id WHERE dm.module IN ({placeholders})",
                     group_modules,
                 )
                 group_totals[group_key] = int(row["n"]) if row else 0
@@ -2292,9 +2435,8 @@ class Database:
             if modules:
                 placeholders = ",".join("?" for _ in modules)
                 duplicates = int(self.query_one(
-                    "SELECT COUNT(*) n FROM dramas d WHERE d.is_duplicate=1 AND EXISTS "
-                    "(SELECT 1 FROM json_each(d.modules_json) jm "
-                    f"WHERE jm.value IN ({placeholders}))",
+                    "SELECT COUNT(*) n FROM dramas d WHERE d.is_duplicate=1 AND d.id IN "
+                    f"(SELECT drama_id FROM drama_modules WHERE module IN ({placeholders}))",
                     modules,
                 )["n"])
             else:

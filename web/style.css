@@ -376,21 +376,21 @@ body.modal-open { overflow: hidden; }
 .cover-top { position: absolute; top: 8px; left: 8px; right: 8px; display: flex; align-items: flex-start; z-index: 4; }
 .cover-top .code {
   height: 20px; padding: 0 6px; display: inline-flex; align-items: center;
-  border-radius: 5px; background: rgba(4, 5, 8, .72); backdrop-filter: blur(6px);
+  border-radius: 5px; background: rgba(4, 5, 8, .82);
   border: 1px solid rgba(255, 255, 255, .1); color: #c5cbd8;
   font-size: 9.5px; letter-spacing: .4px; font-weight: 600;
 }
 .cover-top .score {
   margin-left: auto; height: 21px; padding: 0 6px;
   display: inline-flex; align-items: center; gap: 2px;
-  border-radius: 5px; background: rgba(4, 5, 8, .72); backdrop-filter: blur(6px);
+  border-radius: 5px; background: rgba(4, 5, 8, .82);
   color: var(--warn); font-size: 11.5px; font-weight: 700; font-variant-numeric: tabular-nums;
 }
 .cover-top .score span { color: var(--dim); font-size: 9px; font-weight: 500; }
 .cover-bottom { position: absolute; left: 8px; right: 8px; bottom: 8px; display: flex; align-items: center; gap: 5px; z-index: 3; }
 .cbadge {
   height: 20px; padding: 0 7px; display: inline-flex; align-items: center; gap: 3px;
-  border-radius: 5px; background: rgba(4, 5, 8, .72); backdrop-filter: blur(6px);
+  border-radius: 5px; background: rgba(4, 5, 8, .82);
   border: 1px solid rgba(255, 255, 255, .1); color: #d5dae6; font-size: 9.5px; font-weight: 600;
 }
 .cbadge.module.original { color: #ff9b9f; border-color: rgba(255, 92, 122, .32); }
@@ -408,7 +408,7 @@ body.modal-open { overflow: hidden; }
   position: absolute; left: 8px; top: 8px; z-index: 5;
   width: 19px; height: 19px; border-radius: 6px;
   border: 1.5px solid rgba(255, 255, 255, .5);
-  background: rgba(0, 0, 0, .38); backdrop-filter: blur(4px);
+  background: rgba(0, 0, 0, .6);
   display: grid; place-items: center; opacity: 0; transition: .15s; pointer-events: none;
 }
 .check::after { content: "✓"; color: #fff; font-size: 11px; font-weight: 800; opacity: 0; }
@@ -1969,4 +1969,24 @@ body.modal-open { overflow: hidden; }
     gap: 6px; padding-top: 7px; border-top: 1px dashed var(--line);
   }
   .dup-actions .btn { min-height: 34px; }
+}
+
+/* ------------------------------------------------------------------ 输入偏好
+   触屏设备上 :hover 会"粘住"，且卡片抬起/图片缩放会触发整图重绘；
+   只在真正支持鼠标悬停的设备上启用这些效果。 */
+@media (hover: none) {
+  .card:hover { transform: none; }
+  .card:hover .cover img { transform: none; }
+  .card:hover .check { opacity: 0; pointer-events: none; }
+  .grid.selecting .card:hover .check { opacity: 1; pointer-events: auto; }
+  .card:hover .cover-top { padding-left: 8px; }
+  .card:hover .cover-top .code { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: .01ms !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+  }
 }

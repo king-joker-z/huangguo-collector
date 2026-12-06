@@ -11,6 +11,7 @@ from urllib.parse import quote, urljoin, urlparse
 
 import requests
 from fastapi.responses import Response, StreamingResponse
+from requests.adapters import HTTPAdapter
 
 from .config import SITE_BASE, USER_AGENT
 from .db import Database
@@ -45,6 +46,18 @@ class HlsProxy:
         self.lock = threading.RLock()
         self._extra_hosts: set[str] | None = None
         self._extra_hosts_at = 0.0
+        # 分片代理线程内复用连接：原来每个分片都重新握手 TCP+TLS，每片多等 100-300ms。
+        self._local = threading.local()
+
+    def _upstream_session(self) -> requests.Session:
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = requests.Session()
+            adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+            self._local.session = session
+        return session
 
     def _collect_extra_hosts(self) -> set[str]:
         """从各适配器收集站点域名与 cdn_hosts，扩展播放代理白名单。"""
@@ -182,7 +195,7 @@ class HlsProxy:
         if range_header:
             headers["Range"] = range_header
         try:
-            response = requests.get(url, headers=headers, stream=True, timeout=60)
+            response = self._upstream_session().get(url, headers=headers, stream=True, timeout=60)
         except requests.RequestException as exc:
             return Response(status_code=502, content=str(exc))
         if response.status_code >= 400:

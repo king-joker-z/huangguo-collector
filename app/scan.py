@@ -254,27 +254,29 @@ class ScanManager:
                                 pages = target
                                 with self.lock:
                                     self.job["pages"] += extra
-                        for card in cards:
-                            try:
-                                drama_id, is_new, has_update = self.db.upsert_card(card)
-                            except Exception as exc:
-                                self._error(f"写入卡片失败 {card.get('site_id')}: {exc}")
-                                continue
-                            with self.lock:
-                                self.job["found"] += 1
-                                if is_new:
-                                    self.job["new_count"] += 1
-                                    tab_new += 1
-                                if has_update:
-                                    self.job["updated_count"] += 1
-                            if details and (
-                                is_new
-                                or has_update
-                                or refresh
-                                or self.db.need_detail(card["site_id"])
-                            ) and (drama_id not in seen_detail_ids or has_update):
-                                seen_detail_ids.add(drama_id)
-                                detail_ids.append(drama_id)
+                        # 每页卡片包进一个事务：几百条写入不再逐条提交。
+                        with self.db.transaction():
+                            for card in cards:
+                                try:
+                                    drama_id, is_new, has_update = self.db.upsert_card(card)
+                                except Exception as exc:
+                                    self._error(f"写入卡片失败 {card.get('site_id')}: {exc}")
+                                    continue
+                                with self.lock:
+                                    self.job["found"] += 1
+                                    if is_new:
+                                        self.job["new_count"] += 1
+                                        tab_new += 1
+                                    if has_update:
+                                        self.job["updated_count"] += 1
+                                if details and (
+                                    is_new
+                                    or has_update
+                                    or refresh
+                                    or self.db.need_detail(card["site_id"])
+                                ) and (drama_id not in seen_detail_ids or has_update):
+                                    seen_detail_ids.add(drama_id)
+                                    detail_ids.append(drama_id)
                         done_pages += 1
                         self._update(done_pages=done_pages)
                         page += 1

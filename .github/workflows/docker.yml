@@ -34,6 +34,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # 版本号只认 app/config.py 一处，镜像 tag / 冒烟测试都用它，不再手写。
+      - name: Read version
+        id: ver
+        run: |
+          echo "version=$(python3 -c 'from app.config import VERSION; print(VERSION)')" >> "$GITHUB_OUTPUT"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -50,7 +56,7 @@ jobs:
           images: ${{ secrets.DOCKERHUB_USERNAME }}/huangguo-collector
           tags: |
             type=raw,value=latest
-            type=raw,value=1.15.16
+            type=raw,value=${{ steps.ver.outputs.version }}
             type=sha,prefix=sha-
 
       - name: Build and push
@@ -61,13 +67,14 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: VERSION=${{ steps.ver.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Smoke test image
         run: |
           set -euo pipefail
-          IMAGE="${{ secrets.DOCKERHUB_USERNAME }}/huangguo-collector:1.15.16"
+          IMAGE="${{ secrets.DOCKERHUB_USERNAME }}/huangguo-collector:${{ steps.ver.outputs.version }}"
           docker pull "$IMAGE"
           docker run -d --name hg-smoke -p 8765:8765 -e TZ=Asia/Shanghai "$IMAGE"
           for i in $(seq 1 30); do

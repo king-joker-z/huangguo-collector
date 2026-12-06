@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import hashlib
+import gc
 import json
 import logging
 import os
@@ -60,7 +61,22 @@ LOCAL_MODEL_HINT = {
     "large-v3": "~3GB，最准，很吃 CPU",
 }
 _MODEL_CACHE: dict[str, object] = {}
+_MODEL_USED: dict[str, float] = {}
 _MODEL_LOCK = threading.Lock()
+# 本地识别模型常驻 0.5–3GB 内存；字幕队列空下来一段时间后释放，别和 Emby 抢 NAS 内存。
+MODEL_IDLE_SECONDS = 15 * 60
+
+
+def _unload_idle_models(keep: str = "") -> None:
+    """释放长时间没用的本地模型（调用方须持有 _MODEL_LOCK）。"""
+    now = time.time()
+    for key in [k for k in _MODEL_CACHE if k != keep]:
+        if now - _MODEL_USED.get(key, 0) < MODEL_IDLE_SECONDS:
+            continue
+        _MODEL_CACHE.pop(key, None)
+        _MODEL_USED.pop(key, None)
+        logger.info("本地识别模型 %s 已闲置 %.0f 分钟，释放内存", key, MODEL_IDLE_SECONDS / 60)
+        gc.collect()
 
 
 class SubtitleError(RuntimeError):
@@ -508,6 +524,8 @@ class SubtitleTranslator:
         with _MODEL_LOCK:
             cached = _MODEL_CACHE.get(cache_key)
             if cached is not None:
+                _MODEL_USED[cache_key] = time.time()
+                _unload_idle_models(keep=cache_key)
                 return cached
             if not self.local_installed():
                 raise SubtitleError(
@@ -538,6 +556,7 @@ class SubtitleTranslator:
                     f"加载本地识别模型 {size} 失败：{exc}（模型下载源可改 {endpoint}）", "config",
                 ) from exc
             _MODEL_CACHE[cache_key] = model
+            _MODEL_USED[cache_key] = time.time()
             logger.info("本地识别模型 %s 就绪，用时 %.1fs%s", size, time.time() - t0,
                         "" if present else "（含下载）")
             return model

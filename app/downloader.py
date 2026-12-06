@@ -487,6 +487,7 @@ class DownloadManager:
                     task_id, dict(drama), dict(episode), attempt_quality,
                     include_audio=include_audio,
                     transcode_video=transcode_video,
+                    deep_probe=attempt >= 2,
                 )
                 if task_id in self.canceled:
                     # 取消来得太晚：成品已经落盘，就当成功收尾，别把分集状态改回 pending
@@ -552,7 +553,8 @@ class DownloadManager:
 
     # ------------------------------------------------------------------ one file
     def _download_once(self, task_id: int, drama: dict, episode: dict, quality: str,
-                       include_audio: bool = True, transcode_video: bool = False) -> None:
+                       include_audio: bool = True, transcode_video: bool = False,
+                       deep_probe: bool = False) -> None:
         source = str(drama.get("source") or "huangguo")
         scraper = self.scrapers.get(source) or self.scraper
         if scraper is None:
@@ -640,6 +642,9 @@ class DownloadManager:
             raise CanceledError()
 
         duration = int(episode.get("duration") or 0)
+        # 100M 探测会让 ffmpeg 在正式解码前最多先读 100MB，每集启动多等几秒；
+        # 首次尝试用 20M，失败重试时再放宽到 100M 兜底异常流。
+        probe_size = "100M" if deep_probe else "20M"
         if local_input:
             # 分段流自带目标画质（1080/720 原生变体），本地合并直接封装，
             # 不再转码；也无需远程请求头/重连参数。
@@ -650,8 +655,8 @@ class DownloadManager:
                 "-loglevel", "error",
                 "-progress", "pipe:1",
                 "-nostats",
-                "-analyzeduration", "100M",
-                "-probesize", "100M",
+                "-analyzeduration", probe_size,
+                "-probesize", probe_size,
                 "-i", url,
                 "-map", "0:v:0",
             ]
@@ -676,8 +681,8 @@ class DownloadManager:
                 "-reconnect", "1",
                 "-reconnect_streamed", "1",
                 "-reconnect_delay_max", "5",
-                "-analyzeduration", "100M",
-                "-probesize", "100M",
+                "-analyzeduration", probe_size,
+                "-probesize", probe_size,
                 "-i", url,
                 "-map", "0:v:0",
             ]
