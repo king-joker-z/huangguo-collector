@@ -1921,12 +1921,20 @@ class Database:
         elif status == "partial":
             where.append("COALESCE(e.done_ep,0)>0 AND COALESCE(e.done_ep,0)<d.total_ep")
         elif status == "none":
-            # 「未下载」只算真正没动过的：排除正在下载/排队的，二者要分开看
-            where.append("COALESCE(e.done_ep,0)=0 AND COALESCE(t.active_tasks,0)=0")
+            # 「未下载」只算真正没动过的：排除正在下载/排队的，二者要分开看。
+            # 用 NOT EXISTS 而不是全表聚合：命中第一条就停，走 (drama_id,state) 索引。
+            where.append(
+                "NOT EXISTS (SELECT 1 FROM episodes e WHERE e.drama_id=d.id AND e.state='done') "
+                "AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.drama_id=d.id "
+                "AND t.state IN ('queued','downloading'))"
+            )
         elif status == "update":
             where.append("d.has_update=1")
         elif status == "downloading":
-            where.append("COALESCE(t.active_tasks,0)>0")
+            where.append(
+                "EXISTS (SELECT 1 FROM tasks t WHERE t.drama_id=d.id "
+                "AND t.state IN ('queued','downloading'))"
+            )
         elif status == "favorite":
             where.append("d.favorite=1")
         elif status == "subscribed":
@@ -1958,9 +1966,9 @@ class Database:
             "progress": "CASE WHEN d.total_ep>0 THEN COALESCE(e.done_ep,0)*1.0/d.total_ep ELSE 0 END DESC, d.id DESC",
         }.get(sort, "d.last_scraped_at DESC, d.id DESC")
 
-        # 只有「已下载/部分/未下载/下载中」筛选或按进度排序才需要分集与任务聚合；
-        # 其它情况 COUNT 只扫 dramas 本身，不再对每一行算 6 个相关子查询。
-        needs_progress = status in ("done", "partial", "none", "downloading") or sort == "progress"
+        # 「已下载 / 部分」需要分集计数、「按进度」排序需要计数，其余状态用 EXISTS 即可，
+        # 不必把 episodes / tasks 全表聚合一遍。
+        needs_progress = status in ("done", "partial") or sort == "progress"
         base_table = "dramas" if include_duplicates else "visible_dramas"
         joins = ""
         if needs_progress:

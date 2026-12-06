@@ -53,6 +53,7 @@ class DownloadManager:
         self.workers: list[threading.Thread] = []
         self.active_sources: dict[str, int] = {}
         self.source_lock = threading.Lock()
+        self.source_cond = threading.Condition(self.source_lock)
         self._summary_cache: dict[str, tuple[float, dict]] = {}
         self.ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
 
@@ -115,6 +116,9 @@ class DownloadManager:
 
     def shutdown(self) -> None:
         self.stop_event.set()
+        # 唤醒正在等同站槽位的 worker，避免停机时多等一个等待周期。
+        with self.source_cond:
+            self.source_cond.notify_all()
         for proc in list(self.procs.values()):
             try:
                 proc.kill()
@@ -126,6 +130,8 @@ class DownloadManager:
 
     def resume(self) -> None:
         self.paused.clear()
+        with self.source_cond:
+            self.source_cond.notify_all()
 
     @property
     def is_paused(self) -> bool:
@@ -136,6 +142,17 @@ class DownloadManager:
         return len(self.workers)
 
     # -------------------------------------------------------------------- enqueue
+    def _disk_guard(self, drama_group: str) -> tuple[bool, float, float]:
+        """返回 (是否够用, 剩余 GB, 阈值 GB)。读不到磁盘信息时按够用处理。"""
+        try:
+            min_free = self.settings.get_float("min_free_gb", 3.0, group=drama_group)
+            free = shutil.disk_usage(self.settings.root_for(drama_group)).free / 1024 ** 3
+            if min_free <= 0:
+                return True, free, min_free
+            return free >= min_free, free, min_free
+        except (OSError, ValueError):
+            return True, 0.0, 0.0
+
     def enqueue(self, drama_id: int, eps: list[int], quality: str | None = None,
                 force: bool = False) -> dict:
         drama = self.db.get_drama(drama_id)
@@ -146,16 +163,12 @@ class DownloadManager:
         if quality not in QUALITY_LABEL:
             quality = "hevc"
         # 磁盘守卫：剩余空间低于阈值时不再入队，避免下到一半把盘写满。
-        try:
-            min_free = self.settings.get_float("min_free_gb", 3.0, group=drama_group) * 1024 ** 3
-            free = shutil.disk_usage(self.settings.root_for(drama_group)).free
-            if min_free > 0 and free < min_free:
-                return {
-                    "queued": 0, "skipped": 0, "quality": quality,
-                    "error": f"磁盘剩余 {free / 1024 ** 3:.1f} GB，低于设置的 {min_free / 1024 ** 3:.1f} GB，已暂停入队",
-                }
-        except OSError:
-            pass
+        ok, free, min_free = self._disk_guard(drama_group)
+        if not ok:
+            return {
+                "queued": 0, "skipped": 0, "quality": quality,
+                "error": f"磁盘剩余 {free:.1f} GB，低于设置的 {min_free:.1f} GB，已暂停入队",
+            }
         max_ep = max(int(drama["total_ep"] or 0), max(eps or [0]))
         queued = 0
         skipped = 0
@@ -314,21 +327,49 @@ class DownloadManager:
                 self.queue.task_done()
                 continue
             source = ""
+            drama_group = "duanju"
             try:
                 task = self.db.get_task(task_id)
                 if task:
                     drama = self.db.get_drama(int(task["drama_id"]))
                     source = str(dict(drama).get("source") or "huangguo") if drama else "huangguo"
+                    if drama:
+                        drama_group = module_group(str(dict(drama).get("module") or ""))
             except Exception:
                 source = "huangguo"
+            # 入队时检查过一次，但批量入队几百集后中途可能被写满；
+            # 取任务前再确认一次，不够就整队暂停 60 秒，而不是让剩下几百集逐个失败。
+            disk_ok, free_gb, min_free_gb = self._disk_guard(drama_group)
+            if not disk_ok:
+                self.db.update_task(
+                    task_id,
+                    error=f"磁盘剩余 {free_gb:.1f} GB，低于 {min_free_gb:.1f} GB，等待空间释放",
+                )
+                self.queue.put(task_id)
+                self.queue.task_done()
+                if not self.stop_event.is_set():
+                    self.stop_event.wait(60)
+                continue
             limit = self.site_limit
             registered = False
             if limit:
-                with self.source_lock:
+                # 站点打满时等一个槽位释放，而不是立即放回队尾再睡 0.35s。
+                # 后者会让所有 worker 反复空转、并把任务顺序打乱；这里最多等 2 秒，
+                # 等不到才放回队尾，让其它站点的任务先跑。
+                deadline = time.monotonic() + 2.0
+                with self.source_cond:
+                    while (
+                        self.active_sources.get(source, 0) >= limit
+                        and not self.stop_event.is_set()
+                        and not self.paused.is_set()
+                    ):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self.source_cond.wait(min(remaining, 0.5))
                     if self.active_sources.get(source, 0) >= limit:
                         self.queue.put(task_id)
                         self.queue.task_done()
-                        self.stop_event.wait(0.35)
                         continue
                     self.active_sources[source] = self.active_sources.get(source, 0) + 1
                     registered = True
@@ -341,12 +382,14 @@ class DownloadManager:
                 self._fail_task(task_id, f"内部异常：{exc}"[:400])
             finally:
                 if registered:
-                    with self.source_lock:
+                    with self.source_cond:
                         left = max(0, self.active_sources.get(source, 1) - 1)
                         if left:
                             self.active_sources[source] = left
                         else:
                             self.active_sources.pop(source, None)
+                        # 唤醒正在等同站槽位的其它 worker。
+                        self.source_cond.notify_all()
                 self.queue.task_done()
 
     def _fail_task(self, task_id: int, message: str) -> None:

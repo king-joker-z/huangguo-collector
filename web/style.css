@@ -352,6 +352,10 @@ body.modal-open { overflow: hidden; }
   position: relative; background: var(--panel); border: 1px solid var(--line);
   border-radius: var(--r); overflow: hidden; display: flex; flex-direction: column;
   min-width: 0; transition: transform .16s, border-color .16s, box-shadow .16s;
+  /* 离屏卡片跳过布局与绘制：移动端/电视浏览器滚长列表时明显更跟手。
+     contain-intrinsic-size 给一个占位高度，避免滚动条跳动。 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 460px;
 }
 .card:hover { transform: translateY(-2px); border-color: #3a4152; box-shadow: var(--shadow); z-index: 1; }
 .card.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), 0 8px 24px rgba(255, 92, 122, .15); }

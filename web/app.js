@@ -249,15 +249,23 @@
     return `/cover-thumb/${rel.split('/').map(encodeURIComponent).join('/')}?w=${width}${ver}`;
   }
 
+  // 首屏前几张封面用高优先级加载，其余保持 lazy：网格一渲染 40 张时，
+  // 浏览器会把并发连接平均分给全部图片，首屏那几张反而要等。
+  let coverPriority = 0;
+  const COVER_EAGER = 8;
+  function resetCoverPriority() { coverPriority = 0; }
+
   function coverHTML(item, extra = '') {
     const src = item.cover || '';
     const thumb = thumbURL(src, 360, item.updated_at);
     const fallback = item.cover_url && item.cover_url !== src ? item.cover_url : '';
     const char = h((item.title || '?').trim().charAt(0));
+    const eager = coverPriority < COVER_EAGER;
+    coverPriority += 1;
     const onerr = fallback
       ? `if(this.dataset.fb){this.src=this.dataset.fb;this.removeAttribute('data-fb')}else{this.style.display='none'}`
       : `this.style.display='none'`;
-    return `${src ? `<img src="${h(thumb)}" data-fb="${h(fallback)}" alt="${h(item.title || '')}" loading="lazy" decoding="async" referrerpolicy="no-referrer" ${extra} onerror="${onerr}">` : ''}
+    return `${src ? `<img src="${h(thumb)}" data-fb="${h(fallback)}" alt="${h(item.title || '')}" loading="${eager ? 'eager' : 'lazy'}" ${eager ? 'fetchpriority="high" ' : ''}decoding="async" referrerpolicy="no-referrer" ${extra} onerror="${onerr}">` : ''}
       <div class="ph">${char}</div>`;
   }
 
@@ -934,6 +942,7 @@
     // 电影模块（欧美影视）：横版卡片网格，列更宽
     const movieGrid = state.items.length > 0
       && state.items.every((item) => moduleMediaType(item.module) === 'movie');
+    resetCoverPriority();
     view.innerHTML = `${totalInLibrary > 0 ? toolbarHTML() + activeFiltersHTML() : ''}
       ${state.items.length ? `<div class="grid ${state.density === 'compact' ? 'compact' : ''} ${state.selectMode ? 'selecting' : ''} ${movieGrid ? 'movie' : ''}">${state.items.map(cardHTML).join('')}</div>` : empty}
       ${state.items.length ? pagerHTML() : ''}`;
@@ -3074,7 +3083,7 @@
     if (!document.hidden) await refreshPhotoStatus();
     const p = state.photo || {};
     const busy = [p.scan, p.job, p.merge, p.tagJob].some((job) => job && job.state === 'running');
-    photoTimer = setTimeout(photoPollTick, busy ? 1200 : 5000);
+    photoTimer = setTimeout(photoPollTick, document.hidden ? 15000 : (busy ? 1200 : 5000));
   }
 
   async function photoScanStart(payload, close = null) {
@@ -4288,17 +4297,26 @@
 
   function ensureSubtitleTimer() {
     if (subtitleTimer) return;
-    subtitleTimer = setInterval(() => {
-      if (!$('#subtitle-board')) {
-        clearInterval(subtitleTimer);
-        subtitleTimer = null;
-        return;
-      }
+    // 链式调度而不是固定 setInterval：后台标签页 15 秒一次，前台 2 秒一次；
+    // 上一次请求没回来之前不会叠加下一轮，避免 NAS 上请求越积越多。
+    const schedule = () => {
+      if (subtitleTimer || !$('#subtitle-board')) return;
+      subtitleTimer = setTimeout(tick, document.hidden ? 15000 : 2000);
+    };
+    const tick = async () => {
+      subtitleTimer = null;
+      if (!$('#subtitle-board')) return;
       const live = $('#sub-live');
-      if (live && !live.checked) return;
-      loadSubtitleBoard(true);
-      loadSubtitleLog(false);
-    }, 2000);
+      if (!document.hidden && live && live.checked) {
+        try {
+          await Promise.all([loadSubtitleBoard(true), loadSubtitleLog(false)]);
+        } catch (_) {
+          // 下一轮再试
+        }
+      }
+      schedule();
+    };
+    schedule();
   }
 
   async function loadSubtitleBoard(silent = false) {
