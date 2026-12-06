@@ -500,7 +500,7 @@
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
       else {
         const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
-        $('#health-text').textContent = `v${state.health.version || '1.15.10'} · ${tail}`;
+        $('#health-text').textContent = `v${state.health.version || '1.15.11'} · ${tail}`;
       }
     }
   }
@@ -1558,7 +1558,7 @@
       tcTile('已暂停', s.download_paused || 0, s.download_paused ? '可逐条恢复' : '没有暂停', s.download_paused ? 'warn' : '', '#/downloads'),
       tcTile('维护任务', s.jobs_active || 0, s.jobs_active ? '后台执行中' : '空闲', s.jobs_active ? 'blue' : '', '#/tasks'),
       tcTile('采集', s.scan_state === 'running' ? '进行中' : '空闲', s.scan_state === 'running' ? '正在扫描站点' : '等待下次扫描', s.scan_state === 'running' ? 'blue' : '', '#/scans'),
-      tcTile('写真', s.photo_state === 'running' ? '采集中' : `待采 ${s.photo_pending || 0}`, s.photo_failed ? `失败 ${s.photo_failed}` : (s.photo_queue ? `队列 ${s.photo_queue}` : 'PDF 队列正常'), s.photo_failed ? 'bad' : (s.photo_state === 'running' ? 'blue' : ''), '#/photos'),
+      tcTile('写真', s.photo_state === 'running' ? '采集中' : s.photo_merge_state === 'running' ? '合并中' : `待采 ${s.photo_pending || 0}`, s.photo_failed ? `失败 ${s.photo_failed}` : (s.photo_merge_queue ? `合并队列 ${s.photo_merge_queue}` : (s.photo_queue ? `下载队列 ${s.photo_queue}` : 'PDF 队列正常')), s.photo_failed ? 'bad' : (s.photo_state === 'running' || s.photo_merge_state === 'running' ? 'blue' : ''), '#/photos'),
       tcTile('字幕', s.subtitles_busy || 0, s.subtitles_failed ? `失败 ${s.subtitles_failed}` : '队列正常', s.subtitles_failed ? 'warn' : '', '#/subtitles'),
     ].join('');
   }
@@ -2590,7 +2590,7 @@
     { key: 'failed', label: '失败' },
     { key: 'favorite', label: '收藏' },
   ];
-  const PHOTO_STATE_LABEL = { new: '未合成', downloading: '合成中', done: '已合成', failed: '合成失败', partial: '部分合成' };
+  const PHOTO_STATE_LABEL = { new: '未合成', downloading: '下载中', merging: '合并中', done: '已合成', failed: '合成失败', partial: '部分合成' };
   let photoTimer = null;
 
   function photoSynthSwitchHTML(stats = {}) {
@@ -2639,7 +2639,8 @@
     const p = state.photo;
     return [
       photoJobHTML('正在扫描写真分类', p.scan),
-      photoJobHTML('正在下载并合并 PDF', p.job, 'busy'),
+      photoJobHTML('正在下载套图', p.job, 'busy'),
+      photoJobHTML('正在合并 PDF', p.merge, 'soft'),
       photoJobHTML('正在同步写真标签', p.tagJob, 'soft'),
     ].join('');
   }
@@ -2711,21 +2712,25 @@
     const selected = p.selected.has(Number(item.id));
     const stateKey = String(item.state || 'new');
     const synthesized = stateKey === 'done' && !!item.pdf_url;
-    const stateText = synthesized ? '已下载合成' : stateKey === 'downloading' ? '合成中' : stateKey === 'failed' ? '合成失败' : '未下载合成';
-    const cls = synthesized ? 'ok' : stateKey === 'failed' ? 'bad' : stateKey === 'downloading' ? 'busy' : '';
+    const busyState = stateKey === 'downloading' || stateKey === 'merging';
+    const stateText = synthesized ? '已下载合成'
+      : stateKey === 'downloading' ? '下载中'
+      : stateKey === 'merging' ? '合并中'
+      : stateKey === 'failed' ? '合成失败' : '未下载合成';
+    const cls = synthesized ? 'ok' : stateKey === 'failed' ? 'bad' : busyState ? 'busy' : '';
     const tags = (item.tags || []).slice(0, 3).map((tag) => `<span>${h(tag)}</span>`).join('');
     const cover = item.cover || '';
     const fallback = item.cover_url && item.cover_url !== cover ? item.cover_url : '';
     const onerr = fallback ? `if(this.dataset.fb){this.src=this.dataset.fb;this.removeAttribute('data-fb')}else{this.style.display='none'}` : `this.style.display='none'`;
     const pdf = item.pdf_url ? `<a class="photo-pdf" href="${h(item.pdf_url)}" target="_blank" rel="noopener" title="打开 PDF">PDF ✓</a>` : '';
-    const progress = stateKey === 'downloading' && item.total_images
+    const progress = busyState && item.total_images
       ? `<span class="photo-progress">${item.downloaded_images || 0}/${item.total_images}</span>` : '';
     const pdfMeta = synthesized
       ? [item.page_count ? `${item.page_count} 页` : '', item.pdf_size ? fmtBytes(item.pdf_size) : ''].filter(Boolean).join(' · ')
       : '';
     const synthLine = `<div class="photo-synth-line ${synthesized ? 'ok' : 'miss'}">
       <span>${synthesized ? '✓ 已下载合成' : '○ 未下载合成'}</span>
-      <em>${synthesized ? (pdfMeta || 'PDF 可打开') : (stateKey === 'downloading' ? '正在合成' : (item.error ? h(item.error).slice(0, 26) : '等待采集'))}</em>
+      <em>${synthesized ? (pdfMeta || 'PDF 可打开') : (stateKey === 'downloading' ? '正在下载图片' : stateKey === 'merging' ? '图片已下完，正在合并 PDF' : (item.error ? h(item.error).slice(0, 26) : '等待采集'))}</em>
     </div>`;
     return `<article class="photo-card ${selected ? 'selected' : ''}" data-photo-id="${item.id}">
       <label class="photo-check"><input type="checkbox" data-photo-check="${item.id}" ${selected ? 'checked' : ''}></label>
@@ -2741,7 +2746,7 @@
         <div class="photo-tags">${tags || '<span class="dim">未同步标签</span>'}<em>${item.total_images ? `${item.total_images} 图` : '待同步'}</em></div>
         ${synthLine}
         <div class="photo-actions">
-          <button class="btn sm ${synthesized ? '' : 'pri'}" data-action="photo-collect" data-id="${item.id}" ${stateKey === 'downloading' ? 'disabled' : ''}>${synthesized ? '重新生成' : '采集 PDF'}</button>
+          <button class="btn sm ${synthesized ? '' : 'pri'}" data-action="photo-collect" data-id="${item.id}" ${busyState ? 'disabled' : ''}>${synthesized ? '重新生成' : '采集 PDF'}</button>
           <button class="photo-fav ${item.favorite ? 'on' : ''}" data-action="photo-fav" data-id="${item.id}" title="${item.favorite ? '取消收藏' : '收藏'}">${item.favorite ? '★' : '☆'}</button>
         </div>
       </div>
@@ -2890,9 +2895,10 @@
     try {
       const res = await api('/photos/status');
       const p = state.photo;
-      const wasRunning = [p.scan, p.job, p.tagJob].some((job) => job && job.state === 'running');
+      const wasRunning = [p.scan, p.job, p.merge, p.tagJob].some((job) => job && job.state === 'running');
       p.scan = res.jobs.scan;
       p.job = res.jobs.collect;
+      p.merge = res.jobs.merge;
       p.tagJob = res.jobs.tag;
       p.stats = res.stats || p.stats;
       p.tags = res.tags || p.tags;
@@ -2902,7 +2908,7 @@
       if (kpis) kpis.innerHTML = photoStatsHTML(p.stats);
       state.stats.photos = p.stats;
       updateHeader();
-      const nowRunning = [p.scan, p.job, p.tagJob].some((job) => job && job.state === 'running');
+      const nowRunning = [p.scan, p.job, p.merge, p.tagJob].some((job) => job && job.state === 'running');
       if (wasRunning && !nowRunning) {
         await loadPhotoCategories();
         await loadPhotoList();
@@ -2911,8 +2917,16 @@
   }
 
   function startPhotoPolling() {
-    if (photoTimer) clearInterval(photoTimer);
-    photoTimer = setInterval(refreshPhotoStatus, 2000);
+    if (photoTimer) clearTimeout(photoTimer);
+    photoPollTick();
+  }
+
+  async function photoPollTick() {
+    if (state.route.name !== 'photos') return;
+    if (!document.hidden) await refreshPhotoStatus();
+    const p = state.photo || {};
+    const busy = [p.scan, p.job, p.merge, p.tagJob].some((job) => job && job.state === 'running');
+    photoTimer = setTimeout(photoPollTick, busy ? 1200 : 5000);
   }
 
   async function photoScanStart(payload, close = null) {
@@ -3483,6 +3497,10 @@
                   <input type="number" min="1" max="6" step="1" data-setting="photo_set_concurrency" value="${h(s.photo_set_concurrency || '3')}">
                   <div class="help">建议 2-3；总下载线程 = 本值 × 每本图片并发。站点限流或磁盘吃紧时降到 1。</div>
                 </div>
+                <div class="field"><label>同时合并 PDF 数</label>
+                  <input type="number" min="1" max="2" step="1" data-setting="photo_merge_concurrency" value="${h(s.photo_merge_concurrency || '1')}">
+                  <div class="help">合并很吃 CPU，建议 1；下载完会立刻释放下载槽，进入独立合并队列。</div>
+                </div>
                 <div class="field"><label>扫描默认页数</label>
                   <input type="number" min="0" max="999" step="1" data-setting="photo_max_pages" value="${h(s.photo_max_pages || '0')}">
                   <div class="help">0 = 全部分页；定时任务始终只扫最新 1 页。</div>
@@ -3523,6 +3541,10 @@
                   <input type="number" min="60" max="95" step="1" data-setting="photo_pdf_quality" value="${h(s.photo_pdf_quality || '82')}">
                   <div class="help">越高越清晰，文件也越大；82 适合大部分套图。</div>
                 </div>
+                <div class="field"><label>PDF 取样 DPI</label>
+                  <input type="number" min="100" max="200" step="10" data-setting="photo_pdf_dpi" value="${h(s.photo_pdf_dpi || '150')}">
+                  <div class="help">150 清晰；120 更快、体积更小；100 适合只看内容。</div>
+                </div>
                 <div class="field"><label>列表封面宽度</label>
                   <input type="number" min="300" max="1200" step="50" data-setting="photo_cover_width" value="${h(s.photo_cover_width || '600')}">
                   <div class="help">只影响列表缩略图，不影响 PDF。</div>
@@ -3538,7 +3560,7 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.10')}" readonly></div>
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.11')}" readonly></div>
                 <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
                 <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
               </div>
@@ -6249,7 +6271,7 @@
     updateDocumentTitle();
     updateHeader();
     if (state.route.name !== 'photos' && photoTimer) {
-      clearInterval(photoTimer);
+      clearTimeout(photoTimer);
       photoTimer = null;
     }
     if (state.route.name !== 'tasks' && taskTimer) {
@@ -6334,7 +6356,7 @@
     pollLoop();
   }
 
-  // 轮询节奏：有任务时 1.5s，空闲时 4s；页面在后台或上一轮没回来就跳过，减少无谓刷屏
+  // 轮询节奏：有任务时 2s，空闲 8s，后台 15s；上一轮没回来就跳过，减少无谓刷屏
   let pollBusy = false;
   async function pollLoop() {
     if (!pollBusy) {
@@ -6351,8 +6373,10 @@
     const busy = !!(tasks.downloading || tasks.queued)
       || ((activity.scan || {}).state === 'running')
       || ((activity.covers || {}).state === 'running')
-      || ((activity.translate || {}).state === 'running');
-    setTimeout(pollLoop, busy ? 1500 : 4000);
+      || ((activity.translate || {}).state === 'running')
+      || ((state.photo || {}).merge || {}).state === 'running';
+    const delay = document.hidden ? 15000 : (busy ? 2000 : 8000);
+    setTimeout(pollLoop, delay);
   }
 
   boot();

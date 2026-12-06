@@ -7,9 +7,11 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
+from app import photos_pdf
 from app.db import Database
 from app.photos import PhotoManager
 from app.photos_pdf import page_count
@@ -128,6 +130,7 @@ class PhotoManagerTests(unittest.TestCase):
             started, _ = manager.start_collect(ids=[set_id])
             self.assertTrue(started)
             self.assertTrue(wait_until(lambda: manager.status()["collect"]["state"] == "done", timeout=20))
+            self.assertTrue(wait_until(lambda: manager.status()["merge"]["state"] == "done", timeout=20))
 
             row = manager.store.get_set(set_id)
             self.assertEqual(row["state"], "done")
@@ -239,6 +242,7 @@ class PhotoManagerTests(unittest.TestCase):
             started, _ = manager.start_collect(ids=ids)
             self.assertTrue(started)
             self.assertTrue(wait_until(lambda: manager.status()["collect"]["state"] == "done", timeout=30))
+            self.assertTrue(wait_until(lambda: manager.status()["merge"]["state"] == "done", timeout=30))
             self.assertGreaterEqual(fake.max_active, 2)
             for set_id in ids:
                 self.assertEqual(manager.store.get_set(set_id)["state"], "done")
@@ -253,6 +257,53 @@ class PhotoManagerTests(unittest.TestCase):
             keys = manager._scan_excluded(["girls"])
             self.assertIn("jigou-other", keys)
             self.assertIn("girls", keys)
+            db.conn.close()
+
+    def test_download_slot_releases_before_pdf_merge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = Database(root / "photo.db")
+            settings = Settings(db)
+            settings.update({
+                "download_root": str(root / "lib"),
+                "photo_workers": "1",
+                "photo_set_concurrency": "1",
+                "photo_merge_concurrency": "1",
+            })
+            settings.reload()
+            fake = FakeXiuren()
+            manager = PhotoManager(db, settings, scraper=fake)
+            manager.cover_dir = root / "covers"
+            manager.cover_dir.mkdir(parents=True, exist_ok=True)
+            ids = []
+            for i in range(2):
+                set_id, _ = manager.store.upsert_set({
+                    "site_id": f"set/{i}", "title": f"测试套图 {i}",
+                    "url": f"https://example.test/set/{i}",
+                    "cover_url": "https://example.test/cover.jpg",
+                    "published_at": "2026-12-01", "tags": [], "total_images": 3,
+                }, "jigou-xingyan", "星颜社")
+                ids.append(set_id)
+
+            merge_started = threading.Event()
+            release_merge = threading.Event()
+            real_make_pdf = photos_pdf.make_pdf
+
+            def slow_make_pdf(*args, **kwargs):
+                merge_started.set()
+                release_merge.wait(10)
+                return real_make_pdf(*args, **kwargs)
+
+            with mock.patch("app.photos.make_pdf", side_effect=slow_make_pdf):
+                started, _ = manager.start_collect(ids=ids)
+                self.assertTrue(started)
+                # 第一本进入合并并卡住；下载槽已经释放，第二本应该开始抓详情。
+                self.assertTrue(merge_started.wait(5))
+                self.assertTrue(wait_until(
+                    lambda: len([c for c in fake.calls if c[0] == "detail"]) >= 2, timeout=5
+                ))
+                release_merge.set()
+                self.assertTrue(wait_until(lambda: manager.status()["merge"]["state"] == "done", timeout=20))
             db.conn.close()
 
     def test_collect_ids_can_exclude_categories(self):

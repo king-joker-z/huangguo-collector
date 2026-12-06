@@ -1925,19 +1925,25 @@ class Database:
                 group_totals[group_key] = int(row["n"]) if row else 0
         status_row = self.query_one(
             f"""SELECT
-                 COALESCE(SUM(CASE WHEN active_tasks>0 THEN 1 ELSE 0 END),0) AS downloading,
-                 COALESCE(SUM(CASE WHEN active_tasks=0 AND total_ep>0 AND done_ep>=total_ep THEN 1 ELSE 0 END),0) AS done,
-                 COALESCE(SUM(CASE WHEN active_tasks=0 AND done_ep>0 AND done_ep<total_ep THEN 1 ELSE 0 END),0) AS partial,
-                 COALESCE(SUM(CASE WHEN active_tasks=0 AND done_ep=0 THEN 1 ELSE 0 END),0) AS none,
-                 COALESCE(SUM(CASE WHEN has_update=1 THEN 1 ELSE 0 END),0) AS upd,
-                 COALESCE(SUM(CASE WHEN favorite=1 THEN 1 ELSE 0 END),0) AS favorite,
-                 COALESCE(SUM(total_ep),0) AS total_ep_sum
-               FROM (
-                 SELECT d.id,d.total_ep,d.has_update,d.favorite,
-                   (SELECT COUNT(*) FROM episodes e WHERE e.drama_id=d.id AND e.state='done') AS done_ep,
-                   (SELECT COUNT(*) FROM tasks t WHERE t.drama_id=d.id AND t.state IN ('queued','downloading')) AS active_tasks
-                 FROM {table} d
-               ) x"""
+                 COALESCE(SUM(CASE WHEN COALESCE(t.active_tasks,0)>0 THEN 1 ELSE 0 END),0) AS downloading,
+                 COALESCE(SUM(CASE WHEN COALESCE(t.active_tasks,0)=0 AND d.total_ep>0
+                                   AND COALESCE(e.done_ep,0)>=d.total_ep THEN 1 ELSE 0 END),0) AS done,
+                 COALESCE(SUM(CASE WHEN COALESCE(t.active_tasks,0)=0 AND COALESCE(e.done_ep,0)>0
+                                   AND COALESCE(e.done_ep,0)<d.total_ep THEN 1 ELSE 0 END),0) AS partial,
+                 COALESCE(SUM(CASE WHEN COALESCE(t.active_tasks,0)=0 AND COALESCE(e.done_ep,0)=0
+                                   THEN 1 ELSE 0 END),0) AS none,
+                 COALESCE(SUM(CASE WHEN d.has_update=1 THEN 1 ELSE 0 END),0) AS upd,
+                 COALESCE(SUM(CASE WHEN d.favorite=1 THEN 1 ELSE 0 END),0) AS favorite,
+                 COALESCE(SUM(d.total_ep),0) AS total_ep_sum
+               FROM {table} d
+               LEFT JOIN (
+                 SELECT drama_id, COUNT(*) AS done_ep FROM episodes
+                 WHERE state='done' GROUP BY drama_id
+               ) e ON e.drama_id=d.id
+               LEFT JOIN (
+                 SELECT drama_id, COUNT(*) AS active_tasks FROM tasks
+                 WHERE state IN ('queued','downloading') GROUP BY drama_id
+               ) t ON t.drama_id=d.id"""
         )
         status = {
             "all": total,
@@ -1951,17 +1957,15 @@ class Database:
         done = status["done"]
         partial = status["partial"]
         updates = status["update"]
-        episodes_done = int(self.query_one(
-            f"SELECT COUNT(*) n FROM episodes e JOIN {table} d ON d.id=e.drama_id "
-            "WHERE e.state='done'"
-        )["n"])
-        episodes_total = int(self.query_one(
-            f"SELECT COUNT(*) n FROM episodes e JOIN {table} d ON d.id=e.drama_id"
-        )["n"])
-        storage = int(self.query_one(
-            f"SELECT COALESCE(SUM(e.file_size),0) n FROM episodes e "
-            f"JOIN {table} d ON d.id=e.drama_id WHERE e.state='done'"
-        )["n"])
+        episode_row = self.query_one(
+            f"""SELECT COUNT(*) AS total,
+                       COALESCE(SUM(CASE WHEN e.state='done' THEN 1 ELSE 0 END),0) AS done,
+                       COALESCE(SUM(CASE WHEN e.state='done' THEN e.file_size ELSE 0 END),0) AS bytes
+                FROM episodes e JOIN {table} d ON d.id=e.drama_id"""
+        )
+        episodes_done = int(episode_row["done"] or 0)
+        episodes_total = int(episode_row["total"] or 0)
+        storage = int(episode_row["bytes"] or 0)
         active = int(self.query_one(
             f"SELECT COUNT(*) n FROM tasks t JOIN {table} d ON d.id=t.drama_id "
             "WHERE t.state IN ('queued','downloading')"

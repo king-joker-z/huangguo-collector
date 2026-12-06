@@ -9,12 +9,14 @@ import io
 import os
 import re
 from pathlib import Path
+from typing import Callable
 
 from PIL import Image, ImageOps
 
 A4_PORTRAIT = (595.28, 841.89)
 MARGIN = 18.0
 DPI = 150.0
+RESAMPLE = Image.Resampling.BICUBIC
 
 
 def _pdf_text(value: str) -> bytes:
@@ -28,8 +30,10 @@ def _pdf_text(value: str) -> bytes:
         return f"<FEFF{hexed}>".encode("ascii")
 
 
-def _page_jpeg(image: Image.Image, quality: int) -> tuple[bytes, float, float, int, int]:
-    image = ImageOps.exif_transpose(image)
+def _page_jpeg(image: Image.Image, quality: int, dpi: float = DPI) -> tuple[bytes, float, float, int, int]:
+    # 只有带 EXIF 旋转标记时才复制像素；普通 JPEG 直接复用。
+    if image.getexif().get(274, 1) not in (0, 1):
+        image = ImageOps.exif_transpose(image)
     if image.mode not in ("RGB", "L"):
         image = image.convert("RGB")
     elif image.mode == "L":
@@ -43,17 +47,19 @@ def _page_jpeg(image: Image.Image, quality: int) -> tuple[bytes, float, float, i
     scale = min(max_w / width, max_h / height, 1.0)
     page_w = max(1.0, width * scale)
     page_h = max(1.0, height * scale)
-    # PDF 内按 150dpi 取样，但不放大原图。
-    px_w = max(1, min(width, int(page_w / 72.0 * DPI)))
-    px_h = max(1, min(height, int(page_h / 72.0 * DPI)))
-    resized = image.resize((px_w, px_h), Image.LANCZOS)
+    # PDF 内按 dpi 取样，但不放大原图。
+    px_w = max(1, min(width, int(page_w / 72.0 * dpi)))
+    px_h = max(1, min(height, int(page_h / 72.0 * dpi)))
+    resized = image.resize((px_w, px_h), RESAMPLE)
     buf = io.BytesIO()
-    resized.save(buf, "JPEG", quality=max(40, min(int(quality or 82), 95)), optimize=True)
+    # optimize=True 对 JPEG 只多花 CPU，体积几乎不变；关闭后 NAS 上合并快约一倍。
+    resized.save(buf, "JPEG", quality=max(40, min(int(quality or 82), 95)), optimize=False)
     return buf.getvalue(), page_w, page_h, px_w, px_h
 
 
 def make_pdf(image_paths: list[str | Path], out_path: str | Path, title: str = "",
-             quality: int = 82) -> dict:
+             quality: int = 82, dpi: int = 150,
+             progress: Callable[[int, int], None] | None = None) -> dict:
     paths = [Path(p) for p in image_paths if Path(p).is_file()]
     if not paths:
         raise ValueError("没有可合并的图片")
@@ -61,10 +67,13 @@ def make_pdf(image_paths: list[str | Path], out_path: str | Path, title: str = "
     out.parent.mkdir(parents=True, exist_ok=True)
     parts: list[tuple[bytes, float, float, int, int]] = []
     try:
-        for path in paths:
+        total = len(paths)
+        for index, path in enumerate(paths, 1):
             with Image.open(path) as image:
                 image.load()
-                parts.append(_page_jpeg(image, quality))
+                parts.append(_page_jpeg(image, quality, dpi=max(72, min(int(dpi or 150), 240))))
+            if progress:
+                progress(index, total)
     except Exception as exc:
         raise ValueError(f"图片转 PDF 失败：{path.name}: {exc}") from exc
 
@@ -130,7 +139,12 @@ def make_pdf(image_paths: list[str | Path], out_path: str | Path, title: str = "
 def page_count(path: str | Path) -> int:
     """轻量读取 PDF 页数，用于校验；不依赖第三方库。"""
     try:
-        raw = Path(path).read_bytes()
+        with open(path, "rb") as handle:
+            head = handle.read(65536)
+            match = re.search(rb"/Type\s*/Pages\b[^>]*?/Count\s+(\d+)", head)
+            if match:
+                return int(match.group(1))
+            raw = head + handle.read()
     except OSError:
         return 0
     return len(re.findall(rb"/Type\s+/Page\b", raw))

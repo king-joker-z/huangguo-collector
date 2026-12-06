@@ -243,9 +243,12 @@ def task_center(group: str = ""):
             "subtitles_busy": int(sub_counts.get("running") or 0) + int(sub_counts.get("queued") or 0),
             "jobs_active": len(active_jobs),
             "photo_state": (photo_jobs.get("collect") or {}).get("state") or "idle",
+            "photo_merge_state": (photo_jobs.get("merge") or {}).get("state") or "idle",
             "photo_pending": int(photo_stats.get("pending") or 0),
             "photo_failed": int(photo_stats.get("failed") or 0),
             "photo_queue": int(photo_jobs.get("queue") or 0),
+            "photo_merge_queue": int(photo_jobs.get("merge_queue") or 0),
+            "photo_merging": int(photo_stats.get("merging") or 0),
         },
         downloads=db.list_tasks(limit=30, group=group, sort="auto"),
         scan=scan.status(),
@@ -1470,7 +1473,7 @@ def photo_categories():
     return ok(
         items=items,
         tree=_photo_tree(items),
-        tags=photos.store.tags(),
+        tags=photos.store.tags(ttl=60),
         stats=photos.store.stats(ttl=10),
         source="xiuren",
         site="https://www.xiurenai.com/",
@@ -1484,7 +1487,7 @@ def photo_status():
     return ok(
         jobs=status,
         stats=stats,
-        tags=photos.store.tags(),
+        tags=photos.store.tags(ttl=60),
         categories=int(stats.get("categories") or 0),
         root=str(photos.root),
     )
@@ -1533,7 +1536,7 @@ def photo_tags_sync(payload: dict = Body(default={})):
 
 @router.get("/photos/tags")
 def photo_tags():
-    return ok(items=photos.store.tags())
+    return ok(items=photos.store.tags(ttl=10))
 
 
 @router.post("/photos/collect")

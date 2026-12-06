@@ -94,6 +94,8 @@ class PhotoStore:
         self._stats_lock = threading.Lock()
         self._stats_build_lock = threading.Lock()
         self._stats_cache: tuple[float, dict] = (0.0, {})
+        self._tags_lock = threading.Lock()
+        self._tags_cache: tuple[float, list[dict]] = (0.0, [])
         with db.lock:
             db.conn.executescript(PHOTO_SCHEMA)
             db.conn.commit()
@@ -296,6 +298,8 @@ class PhotoStore:
                 where.append("s.state IN ('new','partial','failed')")
             elif state == "undone":
                 where.append("s.state != 'done'")
+            elif state == "downloading":
+                where.append("s.state IN ('downloading','merging')")
             else:
                 where.append("s.state=?")
                 params.append(state)
@@ -395,7 +399,7 @@ class PhotoStore:
     def recover_interrupted(self, message: str = "上次采集被中断，请重试") -> int:
         """进程重启后把卡在 downloading 的套图落成 failed，避免状态永久悬空。"""
         cur = self.db.execute(
-            "UPDATE photo_sets SET state='failed',error=?,updated_at=? WHERE state='downloading'",
+            "UPDATE photo_sets SET state='failed',error=?,updated_at=? WHERE state IN ('downloading','merging')",
             (message, now_str()),
         )
         return int(cur.rowcount or 0)
@@ -421,8 +425,15 @@ class PhotoStore:
         params.append(now_str())
         params.append(int(set_id))
         self.db.execute(f"UPDATE photo_sets SET {', '.join(parts)} WHERE id=?", params)
+        if "tags" in fields:
+            self.invalidate_tags()
 
-    def tags(self, source: str = "xiuren", limit: int = 300) -> list[dict]:
+    def tags(self, source: str = "xiuren", limit: int = 300, ttl: float = 0.0) -> list[dict]:
+        if ttl > 0:
+            with self._tags_lock:
+                cached_at, cached = self._tags_cache
+                if cached_at and time.monotonic() - cached_at < ttl:
+                    return [dict(item) for item in cached]
         rows = self.db.query(
             """SELECT jt.value AS name, COUNT(*) AS count
                FROM photo_sets s, json_each(CASE WHEN s.tags_json='' THEN '[]' ELSE s.tags_json END) jt
@@ -430,7 +441,14 @@ class PhotoStore:
                GROUP BY jt.value ORDER BY count DESC, name LIMIT ?""",
             (source, int(limit)),
         )
-        return [{"name": str(row["name"]), "count": int(row["count"])} for row in rows]
+        data = [{"name": str(row["name"]), "count": int(row["count"])} for row in rows]
+        with self._tags_lock:
+            self._tags_cache = (time.monotonic(), [dict(item) for item in data])
+        return data
+
+    def invalidate_tags(self) -> None:
+        with self._tags_lock:
+            self._tags_cache = (0.0, [])
 
     def stats(self, source: str = "xiuren", ttl: float = 0.0) -> dict:
         if ttl > 0:
@@ -457,12 +475,14 @@ class PhotoStore:
                       SUM(CASE WHEN state IN ('new','partial','failed') THEN 1 ELSE 0 END) AS pending,
                       SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END) AS failed,
                       SUM(CASE WHEN state='downloading' THEN 1 ELSE 0 END) AS downloading,
+                      SUM(CASE WHEN state='merging' THEN 1 ELSE 0 END) AS merging,
                       COALESCE(SUM(total_images),0) AS images,
                       COALESCE(SUM(pdf_size),0) AS pdf_bytes
                FROM photo_sets WHERE source=?""",
             (source,),
         )
-        data = {key: int(row[key] or 0) for key in ("total", "done", "pending", "failed", "downloading", "images", "pdf_bytes")}
+        data = {key: int(row[key] or 0) for key in ("total", "done", "pending", "failed", "downloading", "merging", "images", "pdf_bytes")}
+        data["downloading"] += data.get("merging", 0)
         data["undone"] = max(0, data["total"] - data["done"])
         data["categories"] = int(self.db.query_one(
             "SELECT COUNT(*) AS n FROM photo_categories WHERE source=? AND enabled=1", (source,)

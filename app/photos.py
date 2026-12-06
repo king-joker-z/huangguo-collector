@@ -41,11 +41,15 @@ class PhotoManager:
         self.queue: list[int] = []
         self.force_ids: set[int] = set()
         self.worker: threading.Thread | None = None
+        self.merge_queue: list[int] = []
+        self.merge_active: set[int] = set()
+        self.merge_worker: threading.Thread | None = None
         self.stop_event = threading.Event()
         self.scan_stop = threading.Event()
         self.tag_stop = threading.Event()
         self.scan_job = self._job("扫描写真分类")
         self.collect_job = self._job("采集写真套图")
+        self.merge_job = self._job("合并写真 PDF")
         self.tag_job = self._job("同步写真标签")
         self.cover_dir = COVERS_DIR / "photos"
         self.cover_dir.mkdir(parents=True, exist_ok=True)
@@ -72,11 +76,17 @@ class PhotoManager:
     # ----------------------------------------------------------------- status
     def status(self) -> dict:
         with self.lock:
+            collect = copy.deepcopy(self.collect_job)
+            collect["queue"] = len(self.queue)
+            merge = copy.deepcopy(self.merge_job)
+            merge["queue"] = len(self.merge_queue)
             return {
                 "scan": copy.deepcopy(self.scan_job),
-                "collect": copy.deepcopy(self.collect_job),
+                "collect": collect,
+                "merge": merge,
                 "tag": copy.deepcopy(self.tag_job),
                 "queue": len(self.queue),
+                "merge_queue": len(self.merge_queue),
                 "root": str(self.root),
                 "stats": self.store.stats(ttl=10),
             }
@@ -86,8 +96,10 @@ class PhotoManager:
             return (
                 self.scan_job["state"] == "running"
                 or self.collect_job["state"] == "running"
+                or self.merge_job["state"] == "running"
                 or self.tag_job["state"] == "running"
                 or bool(self.queue)
+                or bool(self.merge_queue)
             )
 
     def _log(self, job: dict, message: str, level: str = "info") -> None:
@@ -333,11 +345,13 @@ class PhotoManager:
                 self.force_ids.update(int(item) for item in ids)
             added = 0
             for set_id in ids:
+                if set_id in self.merge_active or set_id in self.merge_queue:
+                    continue
                 if set_id not in self.queue:
                     self.queue.append(int(set_id))
                     added += 1
             if not added:
-                return False, "这些套图已经在队列中"
+                return False, "这些套图已经在下载或合并队列中"
             if self.collect_job.get("state") != "running":
                 self.collect_job = self._job("采集写真套图")
                 self.collect_job.update(state="running", started_at=now_str())
@@ -464,13 +478,131 @@ class PhotoManager:
         if failures:
             raise XiurenError(f"{len(failures)}/{len(images)} 张图片下载失败：{failures[0]}")
         ordered = [work / f"{int(item['idx']):04d}.img" for item in images]
-        target = self._pdf_target(row, detail)
+        for path in ordered:
+            if not path.is_file():
+                raise XiurenError(f"缺少待合并图片：{path.name}")
         self._save_cover(set_id, detail, work)
+        # 图片下载完就释放下载槽，PDF 合并进入独立队列；下一本可以立刻开始下载。
         with self.lock:
+            self.store.update_set(
+                set_id, state="merging", total_images=len(images),
+                downloaded_images=len(images), error="",
+            )
+            self._enqueue_merge_locked(set_id)
             if self.collect_job.get("current") == f"套图 #{set_id}":
-                self.collect_job["current"] = f"合并 PDF：{detail['title']}"
-        result = make_pdf(ordered, target, title=detail["title"],
-                          quality=self.settings.get_int("photo_pdf_quality", 82, group="photo"))
+                self.collect_job["current"] = f"已下载，等待合并：{detail['title']}"
+        logger.info("写真下载完成，转入合并 id=%s title=%s images=%d",
+                    set_id, detail["title"], len(images))
+        return f"queued:{set_id}"
+
+    def _enqueue_merge_locked(self, set_id: int) -> None:
+        """下载线程持锁调用：把套图放进合并队列，并确保合并线程已启动。"""
+        set_id = int(set_id)
+        if set_id in self.merge_active or set_id in self.merge_queue:
+            return
+        self.merge_queue.append(set_id)
+        if self.merge_job.get("state") != "running":
+            self.merge_job = self._job("合并写真 PDF")
+            self.merge_job.update(state="running", started_at=now_str())
+        else:
+            self.merge_job["stopping"] = False
+        self.merge_job["total"] = max(
+            int(self.merge_job.get("total") or 0),
+            int(self.merge_job.get("done", 0)) + int(self.merge_job.get("failed", 0))
+            + int(self.merge_job.get("active") or 0) + len(self.merge_queue),
+        )
+        self.merge_job["current"] = self.merge_job.get("current") or "准备合并"
+        if not self.merge_worker or not self.merge_worker.is_alive():
+            self.merge_worker = threading.Thread(
+                target=self._merge_worker, name="photo-merge", daemon=True
+            )
+            self.merge_worker.start()
+
+    def _merge_worker(self) -> None:
+        job = self.merge_job
+        workers = max(1, min(self.settings.get_int("photo_merge_concurrency", 1, group="photo"), 2))
+        futures = {}
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="photo-pdf")
+        try:
+            while True:
+                with self.lock:
+                    while self.merge_queue and len(futures) < workers:
+                        set_id = self.merge_queue.pop(0)
+                        self.merge_active.add(set_id)
+                        futures[pool.submit(self._merge_one, set_id)] = set_id
+                    job["active"] = len(futures)
+                    if not futures and not self.merge_queue:
+                        job["state"] = "done"
+                        job["finished_at"] = now_str()
+                        job["current"] = ""
+                        job["active"] = 0
+                        job["message"] = (
+                            f"写真 PDF 合并完成：成功 {job.get('done', 0)}，"
+                            f"失败 {job.get('failed', 0)}"
+                        )
+                        if self.merge_worker is threading.current_thread():
+                            self.merge_worker = None
+                        break
+                done, _ = wait(list(futures), timeout=0.5, return_when=FIRST_COMPLETED)
+                for future in done:
+                    set_id = futures.pop(future)
+                    try:
+                        future.result()
+                        with self.lock:
+                            job["done"] += 1
+                    except Exception as exc:
+                        logger.exception("写真 PDF 合并失败 id=%s", set_id)
+                        with self.lock:
+                            job["failed"] += 1
+                            job["errors"] = (job.get("errors") or [])[-19:] + [f"#{set_id}: {str(exc)[:240]}"]
+                        try:
+                            self.store.update_set(set_id, state="failed", error=str(exc)[:500])
+                        except Exception:
+                            logger.exception("记录写真合并失败状态出错 id=%s", set_id)
+                    finally:
+                        with self.lock:
+                            self.merge_active.discard(set_id)
+                            job["active"] = len(futures)
+        finally:
+            pool.shutdown(wait=False)
+            with self.lock:
+                if self.merge_worker is threading.current_thread():
+                    self.merge_worker = None
+        logger.info(job.get("message") or "写真合并队列结束")
+
+    def _merge_progress(self, done: int, total: int) -> None:
+        with self.lock:
+            self.merge_job["current_done"] = int(done)
+            self.merge_job["current_total"] = int(total)
+
+    def _merge_one(self, set_id: int) -> str:
+        row = self.store.get_set(set_id)
+        if not row:
+            raise XiurenError("套图不存在")
+        images = row.get("images") or []
+        if not images:
+            raise XiurenError("没有图片记录，无法合并")
+        work = self.root / ".work" / str(set_id)
+        ordered: list[Path] = []
+        for item in images:
+            path = Path(str(item.get("path") or ""))
+            if not path.is_file():
+                path = work / f"{int(item['idx']):04d}.img"
+            if not path.is_file():
+                raise XiurenError(f"缺少待合并图片：{path.name}")
+            ordered.append(path)
+        detail = {"title": row.get("title") or row.get("site_id"), "category_label": row.get("category_label") or ""}
+        target = self._pdf_target(row, detail)
+        with self.lock:
+            self.merge_job["current"] = f"合并 PDF：{detail['title']}"
+            self.merge_job["current_done"] = 0
+            self.merge_job["current_total"] = len(ordered)
+        result = make_pdf(
+            ordered, target, title=detail["title"],
+            quality=self.settings.get_int("photo_pdf_quality", 82, group="photo"),
+            dpi=self.settings.get_int("photo_pdf_dpi", 150, group="photo"),
+            progress=self._merge_progress,
+        )
         pages = page_count(target)
         if pages != len(images):
             raise XiurenError(f"PDF 页数校验失败：{pages} != {len(images)}")
@@ -483,7 +615,7 @@ class PhotoManager:
             self.store.replace_images(set_id, [
                 {"idx": int(item["idx"]), "url": item["url"]} for item in images
             ])
-            for idx, item in enumerate(images, 1):
+            for item in images:
                 path = keep_dir / f"{int(item['idx']):04d}.img"
                 if path.is_file():
                     self.store.set_image_done(set_id, int(item["idx"]), str(path), path.stat().st_size, "")
@@ -494,7 +626,7 @@ class PhotoManager:
             set_id, state="done", pdf_path=str(target), pdf_size=int(result["size"]),
             page_count=pages, downloaded_images=len(images), error="", collected_at=now_str(),
         )
-        logger.info("写真采集完成 id=%s title=%s pages=%d pdf=%s size=%d",
+        logger.info("写真合并完成 id=%s title=%s pages=%d pdf=%s size=%d",
                     set_id, detail["title"], pages, target, result["size"])
         return str(target)
 
@@ -530,8 +662,8 @@ class PhotoManager:
                 image.load()
                 image = image.convert("RGB")
                 width = max(300, self.settings.get_int("photo_cover_width", 600, group="photo"))
-                image.thumbnail((width, 900), Image.LANCZOS)
-                image.save(target, "JPEG", quality=84, optimize=True)
+                image.thumbnail((width, 900), Image.Resampling.BICUBIC)
+                image.save(target, "JPEG", quality=84, optimize=False)
                 self.store.update_set(set_id, cover_path=str(target))
                 return
             except Exception as exc:
@@ -541,6 +673,13 @@ class PhotoManager:
     def stop_collect(self) -> None:
         with self.lock:
             self.queue.clear()
+            # 未开始合并的套图退回“部分合成”，避免状态永远停在 merging。
+            for set_id in self.merge_queue:
+                try:
+                    self.store.update_set(set_id, state="partial", error="已停止，等待重新合并")
+                except Exception:
+                    logger.exception("停止写真队列时更新状态失败 id=%s", set_id)
+            self.merge_queue.clear()
             job = self.collect_job
             if job.get("state") == "running" and int(job.get("active") or 0) > 0:
                 job["stopping"] = True
@@ -564,6 +703,8 @@ class PhotoManager:
                 return self.scan_job.get("message") or "写真扫描中"
             if self.collect_job["state"] == "running":
                 return self.collect_job.get("message") or "写真采集中"
+            if self.merge_job["state"] == "running":
+                return self.merge_job.get("message") or "写真 PDF 合并中"
             if self.tag_job["state"] == "running":
                 return self.tag_job.get("message") or "写真标签同步中"
         return ""
