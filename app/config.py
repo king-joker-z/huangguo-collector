@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "1.15.8"
+VERSION = "1.15.9"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -226,6 +226,7 @@ DEFAULT_SETTINGS = {
     # ---- 写真采集：套图下载后合并 PDF，成功后删除工作目录里的原图 ----
     "photo_subdir": "写真",
     "photo_workers": "4",          # 每本套图同时下载几张图
+    "photo_set_concurrency": "3",  # 同时采集几本套图（总并发=本值×photo_workers）
     "photo_max_pages": "0",        # 每个分类单次扫描页数上限，0=全部
     "photo_keep_images": "0",      # 1=生成 PDF 后保留原图（排障用）
     "photo_pdf_quality": "82",     # PDF 内 JPEG 质量

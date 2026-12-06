@@ -500,7 +500,7 @@
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
       else {
         const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
-        $('#health-text').textContent = `v${state.health.version || '1.15.8'} · ${tail}`;
+        $('#health-text').textContent = `v${state.health.version || '1.15.9'} · ${tail}`;
       }
     }
   }
@@ -3458,13 +3458,17 @@
           <section class="panel set-card" id="set-photo-collect">
             <div class="set-card-head">
               <div class="set-idx">2</div>
-              <div><h2>采集</h2><p>一本套图内部并发生效，套图之间仍然串行，避免站点限流。</p></div>
+              <div><h2>采集</h2><p>每本内部可并行下载图片，多本套图也可同时采集；总并发 = 同时套图数 × 每本图片并发。</p></div>
             </div>
             <div class="set-card-body">
               <div class="set-grid">
                 <div class="field"><label>每本图片并发</label>
                   <input type="number" min="1" max="8" step="1" data-setting="photo_workers" value="${h(s.photo_workers || '4')}">
                   <div class="help">建议 4；站点抖动时降到 2。</div>
+                </div>
+                <div class="field"><label>同时采集套图数</label>
+                  <input type="number" min="1" max="6" step="1" data-setting="photo_set_concurrency" value="${h(s.photo_set_concurrency || '3')}">
+                  <div class="help">建议 2-3；总下载线程 = 本值 × 每本图片并发。站点限流或磁盘吃紧时降到 1。</div>
                 </div>
                 <div class="field"><label>扫描默认页数</label>
                   <input type="number" min="0" max="999" step="1" data-setting="photo_max_pages" value="${h(s.photo_max_pages || '0')}">
@@ -3521,7 +3525,7 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.8')}" readonly></div>
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.9')}" readonly></div>
                 <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
                 <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
               </div>

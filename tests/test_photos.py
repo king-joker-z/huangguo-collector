@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -68,6 +69,31 @@ class FakeXiuren:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
         return len(content), "image/jpeg"
+
+
+class SlowFakeXiuren(FakeXiuren):
+    """记录同时进入详情页的套图数量，用于验证多本并行。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.active = 0
+        self.max_active = 0
+        self._counter_lock = threading.Lock()
+
+    def fetch_detail(self, url: str):
+        with self._counter_lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            time.sleep(0.15)
+            detail = super().fetch_detail(url)
+            suffix = url.rstrip("/").rsplit("/", 1)[-1]
+            detail["title"] = f"测试套图 {suffix}"
+            detail["site_id"] = f"set/{suffix}"
+            return detail
+        finally:
+            with self._counter_lock:
+                self.active -= 1
 
 
 def wait_until(predicate, timeout=10.0):
@@ -184,6 +210,38 @@ class PhotoManagerTests(unittest.TestCase):
             expanded = manager._scan_excluded(["jigou"], expand_groups=True)
             self.assertIn("jigou-xingyan", expanded)
             self.assertIn("jigou-other", expanded)
+            db.conn.close()
+
+    def test_collect_multiple_sets_concurrently(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = Database(root / "photo.db")
+            settings = Settings(db)
+            settings.update({
+                "download_root": str(root / "lib"),
+                "photo_workers": "1",
+                "photo_set_concurrency": "3",
+            })
+            settings.reload()
+            fake = SlowFakeXiuren()
+            manager = PhotoManager(db, settings, scraper=fake)
+            manager.cover_dir = root / "covers"
+            manager.cover_dir.mkdir(parents=True, exist_ok=True)
+            ids = []
+            for i in range(3):
+                set_id, _ = manager.store.upsert_set({
+                    "site_id": f"set/{i}", "title": f"测试套图 {i}",
+                    "url": f"https://example.test/set/{i}",
+                    "cover_url": "https://example.test/cover.jpg",
+                    "published_at": "2026-12-01", "tags": [], "total_images": 3,
+                }, "jigou-xingyan", "星颜社")
+                ids.append(set_id)
+            started, _ = manager.start_collect(ids=ids)
+            self.assertTrue(started)
+            self.assertTrue(wait_until(lambda: manager.status()["collect"]["state"] == "done", timeout=30))
+            self.assertGreaterEqual(fake.max_active, 2)
+            for set_id in ids:
+                self.assertEqual(manager.store.get_set(set_id)["state"], "done")
             db.conn.close()
 
     def test_scan_exclude_merges_global_and_task_values(self):

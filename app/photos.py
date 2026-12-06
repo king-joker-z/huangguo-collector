@@ -8,7 +8,7 @@ import re
 import shutil
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +56,7 @@ class PhotoManager:
             "name": name, "state": "idle", "message": "", "total": 0, "done": 0,
             "failed": 0, "current": "", "page": 0, "pages": 0, "new": 0,
             "found": 0, "started_at": "", "finished_at": "", "errors": [],
-            "logs": [],
+            "active": 0, "stopping": False, "logs": [],
         }
 
     # ------------------------------------------------------------------ paths
@@ -340,9 +340,12 @@ class PhotoManager:
             if self.collect_job.get("state") != "running":
                 self.collect_job = self._job("采集写真套图")
                 self.collect_job.update(state="running", started_at=now_str())
+            else:
+                self.collect_job["stopping"] = False
             self.collect_job["total"] = max(
                 int(self.collect_job.get("total") or 0),
-                int(self.collect_job.get("done", 0)) + int(self.collect_job.get("failed", 0)) + len(self.queue),
+                int(self.collect_job.get("done", 0)) + int(self.collect_job.get("failed", 0))
+                + int(self.collect_job.get("active") or 0) + len(self.queue),
             )
             self.collect_job["current"] = self.collect_job.get("current") or "准备下载"
             if not self.worker or not self.worker.is_alive():
@@ -352,37 +355,57 @@ class PhotoManager:
 
     def _collect_worker(self) -> None:
         job = self.collect_job
-        while True:
+        set_workers = max(1, min(self.settings.get_int("photo_set_concurrency", 3, group="photo"), 6))
+        futures = {}
+        pool = ThreadPoolExecutor(max_workers=set_workers, thread_name_prefix="photo-set")
+        try:
+            while True:
+                with self.lock:
+                    while self.queue and len(futures) < set_workers and not job.get("stopping"):
+                        set_id = self.queue.pop(0)
+                        futures[pool.submit(self._collect_one, set_id)] = set_id
+                    job["active"] = len(futures)
+                    if futures:
+                        job["current"] = f"{len(futures)} 本并行"
+                    if not futures and not self.queue:
+                        job["state"] = "done"
+                        job["finished_at"] = now_str()
+                        job["current"] = ""
+                        job["active"] = 0
+                        total = job.get("done", 0) + job.get("failed", 0)
+                        if job.get("stopping"):
+                            job["message"] = f"写真队列已停止：成功 {job.get('done', 0)}，失败 {job.get('failed', 0)}"
+                        else:
+                            job["message"] = f"写真队列完成：成功 {job.get('done', 0)}，失败 {job.get('failed', 0)}，共 {total}"
+                        if self.worker is threading.current_thread():
+                            self.worker = None
+                        break
+                done, _ = wait(list(futures), timeout=0.5, return_when=FIRST_COMPLETED)
+                for future in done:
+                    set_id = futures.pop(future)
+                    try:
+                        future.result()
+                        with self.lock:
+                            job["done"] += 1
+                    except Exception as exc:
+                        logger.exception("写真采集失败 id=%s", set_id)
+                        with self.lock:
+                            job["failed"] += 1
+                            job["errors"] = (job.get("errors") or [])[-19:] + [f"#{set_id}: {str(exc)[:240]}"]
+                        try:
+                            self.store.update_set(set_id, state="failed", error=str(exc)[:500])
+                        except Exception:
+                            logger.exception("记录写真失败状态出错 id=%s", set_id)
+                    with self.lock:
+                        job["active"] = len(futures)
+                        if futures:
+                            job["current"] = f"{len(futures)} 本并行"
+        finally:
+            pool.shutdown(wait=False)
             with self.lock:
-                if not self.queue:
-                    job["state"] = "done"
-                    job["finished_at"] = now_str()
-                    job["current"] = ""
-                    job["done"] = job.get("done", 0)
-                    if self.worker is threading.current_thread():
-                        self.worker = None
-                    break
-                set_id = self.queue.pop(0)
-                job["current"] = f"套图 #{set_id}"
-                job["current_done"] = 0
-                job["current_total"] = 0
-            try:
-                self._collect_one(set_id)
-                with self.lock:
-                    job["done"] += 1
-            except Exception as exc:
-                logger.exception("写真采集失败 id=%s", set_id)
-                with self.lock:
-                    job["failed"] += 1
-                    job["errors"] = (job.get("errors") or [])[-19:] + [f"#{set_id}: {str(exc)[:240]}"]
-                try:
-                    self.store.update_set(set_id, state="failed", error=str(exc)[:500])
-                except Exception:
-                    logger.exception("记录写真失败状态出错 id=%s", set_id)
-        with self.lock:
-            total = job.get("done", 0) + job.get("failed", 0)
-            job["message"] = f"写真队列完成：成功 {job.get('done', 0)}，失败 {job.get('failed', 0)}，共 {total}"
-        logger.info(job["message"])
+                if self.worker is threading.current_thread():
+                    self.worker = None
+        logger.info(job.get("message") or "写真采集队列结束")
 
     def _collect_one(self, set_id: int) -> str:
         row = self.store.get_set(set_id)
@@ -517,9 +540,15 @@ class PhotoManager:
     def stop_collect(self) -> None:
         with self.lock:
             self.queue.clear()
-            self.collect_job["state"] = "done"
-            self.collect_job["finished_at"] = now_str()
-            self.collect_job["message"] = "已停止写真队列（当前这一本会完成）"
+            job = self.collect_job
+            if job.get("state") == "running" and int(job.get("active") or 0) > 0:
+                job["stopping"] = True
+                job["message"] = f"已停止入队，{job.get('active', 0)} 本正在收尾"
+            else:
+                job["state"] = "done"
+                job["finished_at"] = now_str()
+                job["stopping"] = True
+                job["message"] = "已停止写真队列"
 
     # ------------------------------------------------------------------ errors
     def collect_status(self) -> dict:
