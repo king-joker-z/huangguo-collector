@@ -33,6 +33,20 @@ class ConcurrencySettingsTests(unittest.TestCase):
         manager = DownloadManager(self.db, self.settings, None)
         self.assertEqual(manager.configured_workers, 16)
 
+    def test_legacy_site_concurrency_one_is_migrated(self):
+        self.db.set_setting("site_concurrency_migrated", "0")
+        self.db.set_setting("site_concurrency", "1")
+        self.db.set_setting("duanju/site_concurrency", "1")
+        settings = Settings(self.db)
+        self.assertEqual(settings.get_max_int("site_concurrency", 0), 0)
+        self.assertEqual(self.db.get_settings().get("site_concurrency"), "0")
+        self.assertEqual(self.db.get_settings().get("duanju/site_concurrency"), "0")
+
+        # 迁移只做一次；之后用户主动设回 1 不再被覆盖。
+        settings.update({"site_concurrency": "1"}, group="duanju")
+        settings.reload()
+        self.assertEqual(settings.get_max_int("site_concurrency", 0), 1)
+
 
 class GenericHlsTests(unittest.TestCase):
     def setUp(self):

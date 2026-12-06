@@ -1,6 +1,7 @@
 """可持久化的运行时设置（支持按分区隔离）。"""
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from pathlib import Path
@@ -8,6 +9,8 @@ from pathlib import Path
 from .config import DEFAULT_SETTINGS
 from .db import Database
 from .groupctx import get_group
+
+logger = logging.getLogger(__name__)
 
 
 class Settings:
@@ -25,6 +28,29 @@ class Settings:
         env_root = os.environ.get("HUANGGUO_DOWNLOAD_ROOT")
         if env_root:
             self._data["download_root"] = env_root
+        self._migrate_legacy_site_concurrency()
+
+    def _migrate_legacy_site_concurrency(self) -> None:
+        """旧版默认把同站并发设成 1；升级后一次性解除，避免设 10 只跑 1。"""
+        with self.lock:
+            if str(self._data.get("site_concurrency_migrated") or "").strip() == "1":
+                return
+            changed = []
+            for storage_key, text in list(self._data.items()):
+                if storage_key != "site_concurrency" and not storage_key.endswith("/site_concurrency"):
+                    continue
+                try:
+                    if int(float(str(text).strip())) != 1:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                self._data[storage_key] = "0"
+                self.db.set_setting(storage_key, "0")
+                changed.append(storage_key)
+            self._data["site_concurrency_migrated"] = "1"
+            self.db.set_setting("site_concurrency_migrated", "1")
+            if changed:
+                logger.warning("旧版同站并发=1 已自动解除：%s", ", ".join(changed))
 
     def reload(self) -> None:
         with self.lock:

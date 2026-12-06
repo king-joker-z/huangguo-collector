@@ -14,6 +14,8 @@
     tasks: ['duanju', 'film', 'photo'],
     subscriptions: ['duanju', 'film'],
     photos: ['photo'],
+    'photo-undone': ['photo'],
+    'photo-done': ['photo'],
     settings: ['duanju', 'film', 'photo'],
     health: ['duanju', 'film'],
     downloads: ['duanju', 'film'],
@@ -119,6 +121,7 @@
       tag: '',
       q: '',
       state: 'all',
+      scope: 'all',
       sort: 'published',
       selected: new Set(),
       job: null,
@@ -293,6 +296,12 @@
     if (parts[0] === 'hub' || parts[0] === 'home') return { name: 'hub' };
     if (parts[0] === 'module' && parts[1]) return { name: 'module', module: parts[1] };
     if (parts[0] === 'drama' && parts[1]) return { name: 'drama', id: Number(parts[1]) };
+    if (parts[0] === 'photo-undone') return { name: 'photos', photo_scope: 'undone' };
+    if (parts[0] === 'photo-done') return { name: 'photos', photo_scope: 'done' };
+    if (parts[0] === 'photos') {
+      const scope = parts[1] === 'undone' || parts[1] === 'done' ? parts[1] : 'all';
+      return { name: 'photos', photo_scope: scope };
+    }
     if (['library', 'updates', 'downloads', 'subtitles', 'tags', 'settings', 'subscriptions', 'schedules', 'duplicates', 'scans', 'creators', 'tasks', 'health', 'photos'].includes(parts[0])) return { name: parts[0] };
     return { name: 'hub' };
   }
@@ -318,7 +327,10 @@
     else if (r.name === 'duplicates') document.title = '重复剧 · 黄果媒体库';
     else if (r.name === 'scans') document.title = '扫描历史 · 黄果媒体库';
     else if (r.name === 'schedules') document.title = '定时任务 · 黄果媒体库';
-    else if (r.name === 'photos') document.title = '写真采集 · 黄果媒体库';
+    else if (r.name === 'photos') {
+      const scope = r.photo_scope || 'all';
+      document.title = `${scope === 'undone' ? '未下载合成' : scope === 'done' ? '已下载合成' : '写真采集'} · 黄果媒体库`;
+    }
     else document.title = '黄果媒体库 · Huangguo Library';
   }
 
@@ -433,8 +445,10 @@
     if ($('#bnav-tasks')) $('#bnav-tasks').textContent = busyTasks || '';
     if ($('#bnav-photo-tasks')) $('#bnav-photo-tasks').textContent = photoStats.downloading || '';
     $('#nav-subs').textContent = s.subscriptions || 0;
-    if ($('#nav-photos')) $('#nav-photos').textContent = photoStats.pending || '';
-    if ($('#bnav-photo-pending')) $('#bnav-photo-pending').textContent = photoStats.pending || '';
+    if ($('#nav-photos')) $('#nav-photos').textContent = photoStats.total || '';
+    if ($('#nav-photo-undone')) $('#nav-photo-undone').textContent = photoStats.undone || '';
+    if ($('#nav-photo-done')) $('#nav-photo-done').textContent = photoStats.done || '';
+    if ($('#bnav-photo-pending')) $('#bnav-photo-pending').textContent = photoStats.undone || '';
     const subCounts = (s.subtitles && s.subtitles.counts) || {};
     const subBusy = (subCounts.queued || 0) + (subCounts.running || 0);
     if ($('#nav-subs-n')) $('#nav-subs-n').textContent = subBusy || '';
@@ -442,10 +456,18 @@
     const creatorsCount = $('#nav-creators-count');
     if (creatorsCount) creatorsCount.textContent = (state.creators || []).length || '';
     $$('.snav').forEach((link) => {
-      const active = link.dataset.nav === state.route.name
+      let active = link.dataset.nav === state.route.name
         || (link.dataset.nav === 'library' && state.route.name === 'module');
+      if (state.route.name === 'photos') {
+        const scope = state.route.photo_scope || 'all';
+        if (link.dataset.nav === 'photos') active = scope === 'all';
+        if (link.dataset.nav === 'photo-undone') active = scope === 'undone';
+        if (link.dataset.nav === 'photo-done') active = scope === 'done';
+      }
       link.classList.toggle('on', active);
     });
+
+    $('#tag-list')?.classList.toggle('hidden', photoMode);
     const bottom = $('#bottom-nav');
     const bottomPhoto = $('#bottom-nav-photo');
     if (bottom) bottom.classList.toggle('hidden', photoMode);
@@ -478,7 +500,7 @@
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
       else {
         const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
-        $('#health-text').textContent = `v${state.health.version || '1.15.5'} · ${tail}`;
+        $('#health-text').textContent = `v${state.health.version || '1.15.6'} · ${tail}`;
       }
     }
   }
@@ -2525,8 +2547,6 @@
   // --------------------------------------------------------------------- photos
   const PHOTO_STATES = [
     { key: 'all', label: '全部' },
-    { key: 'undone', label: '未下载合成' },
-    { key: 'done', label: '已下载合成' },
     { key: 'failed', label: '失败' },
     { key: 'favorite', label: '收藏' },
   ];
@@ -2535,17 +2555,18 @@
 
   function photoSynthSwitchHTML(stats = {}) {
     const p = state.photo;
+    const scope = p.scope || 'all';
     const done = Number(stats.done || 0);
     const undone = Number(stats.undone != null ? stats.undone : Math.max(0, Number(stats.total || 0) - done));
     return `<div class="photo-synth-switch">
-      <button class="photo-synth ok ${p.state === 'done' ? 'on' : ''}" data-action="photo-state" data-state="done">
+      <a class="photo-synth ok ${scope === 'done' ? 'on' : ''}" href="#/photos/done">
         <span class="photo-synth-icon">✓</span>
         <span class="photo-synth-body"><b>${done}</b><em>已下载合成</em><small>PDF 已生成，可直接打开</small></span>
-      </button>
-      <button class="photo-synth miss ${p.state === 'undone' ? 'on' : ''}" data-action="photo-state" data-state="undone">
+      </a>
+      <a class="photo-synth miss ${scope === 'undone' ? 'on' : ''}" href="#/photos/undone">
         <span class="photo-synth-icon">○</span>
         <span class="photo-synth-body"><b>${undone}</b><em>未下载合成</em><small>待采集 / 合成中 / 失败 / 部分合成</small></span>
-      </button>
+      </a>
     </div>`;
   }
 
@@ -2585,8 +2606,10 @@
 
   function photoCatsHTML() {
     const p = state.photo;
+    const stats = p.stats || {};
+    const scopeTotal = p.scope === 'undone' ? (stats.undone || 0) : p.scope === 'done' ? (stats.done || 0) : (stats.total || 0);
     const roots = (p.tree || []);
-    const all = `<button class="photo-cat ${!p.category ? 'on' : ''}" data-action="photo-cat" data-cat="">全部<span>${(p.stats || {}).total || 0}</span></button>`;
+    const all = `<button class="photo-cat ${!p.category ? 'on' : ''}" data-action="photo-cat" data-cat="">全部<span>${scopeTotal}</span></button>`;
     const rootHTML = roots.map((root) => {
       const key = String(root.key || '');
       const selected = p.category === key || p.category.startsWith(key + '-') && root.kind === 'group';
@@ -2608,7 +2631,7 @@
 
   function photoFiltersHTML() {
     const p = state.photo;
-    const chips = PHOTO_STATES.map((item) => {
+    const chips = (p.scope && p.scope !== 'all') ? '' : PHOTO_STATES.map((item) => {
       const count = item.key === 'favorite' ? '' : (p.stats || {})[item.key] || (item.key === 'pending' ? (p.stats || {}).pending : '');
       return `<button class="photo-chip ${p.state === item.key ? 'on' : ''}" data-action="photo-state" data-state="${item.key}">${item.label}${count ? `<i>${count}</i>` : ''}</button>`;
     }).join('');
@@ -2759,9 +2782,16 @@
     try {
       if (!p.tree.length) await loadPhotoCategories();
       if (token !== renderToken) return;
+      const scope = p.scope || 'all';
+      const title = scope === 'undone' ? '未下载合成' : scope === 'done' ? '已下载合成' : '写真采集';
+      const subtitle = scope === 'undone'
+        ? '待采集、合成中、失败与部分合成的写真套图；这里只看还没出 PDF 的。'
+        : scope === 'done'
+          ? 'PDF 已生成、可直接打开的写真套图；按分类或发布时间继续筛。'
+          : '秀人网 xiurenai.com · 按分类抓套图，合并 PDF 后自动删除原图';
       $('#view').innerHTML = `
         <div class="page-head photo-head">
-          <div><h1>写真采集</h1><p>秀人网 xiurenai.com · 按分类抓套图，合并 PDF 后自动删除原图</p></div>
+          <div><h1>${title}</h1><p>${subtitle}</p></div>
           <div class="right">
             <button class="btn sm" data-action="photo-nav-refresh">刷新分类</button>
             <button class="btn sm" data-action="photo-scan-open">扫描套图</button>
@@ -3432,7 +3462,7 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.5')}" readonly></div>
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.6')}" readonly></div>
                 <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
                 <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
               </div>
@@ -6190,6 +6220,9 @@
       await renderSchedulesView();
     } else if (r.name === 'photos') {
       setGroup('photo');
+      const scope = r.photo_scope || 'all';
+      state.photo.scope = scope;
+      state.photo.state = scope;
       await loadStats();
       await renderPhotosView();
     } else if (r.name === 'scans') {

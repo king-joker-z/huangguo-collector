@@ -1712,6 +1712,7 @@ body.modal-open { overflow: hidden; }
   display: flex; align-items: center; gap: 12px; padding: 12px 14px;
   border: 1px solid var(--line); border-radius: 12px; background: var(--panel);
   color: var(--muted); text-align: left; transition: .16s; font: inherit; cursor: pointer;
+  text-decoration: none;
 }
 .photo-synth:hover { border-color: var(--line2); background: var(--panel2); }
 .photo-synth.on { border-color: rgba(255,92,122,.4); background: rgba(255,92,122,.06); box-shadow: inset 0 0 0 1px rgba(255,92,122,.08); }

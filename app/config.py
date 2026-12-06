@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "1.15.5"
+VERSION = "1.15.6"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -177,6 +177,7 @@ DEFAULT_SETTINGS = {
     "concurrency": "2",           # 同时下载集数
     "min_free_gb": "3",           # 下载盘剩余低于该值时停止入队
     "site_concurrency": "0",      # 同站额外上限；0=不额外限制，实际由总并发控制
+    "site_concurrency_migrated": "0",  # 旧版默认同站=1 的一次性迁移标记
     "max_speed_mbps": "0",        # 单任务限速（Mbps），0 表示不限
     "scan_workers": "6",          # 扫描详情并发
     "incremental_pages": "1",     # 定时任务增量扫描的页数（已全量过的模块）
