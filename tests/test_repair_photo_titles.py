@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from app.repair_photo_titles import _safe_name, repair_text, run
 
@@ -162,6 +163,67 @@ class RunRepairTest(unittest.TestCase):
         row = conn.execute("SELECT tags_json,category_label FROM photo_sets").fetchone()
         self.assertEqual(row[0], '["丝袜"]')
         self.assertEqual(row[1], "美腿")
+
+
+class FetchRepairTest(unittest.TestCase):
+    """离线还原不了时回源重抓：只对像乱码的行做，且受 fetch_limit 约束。"""
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(":memory:")
+        conn.execute(
+            "CREATE TABLE photo_sets (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "title TEXT NOT NULL, pdf_path TEXT DEFAULT '', state TEXT DEFAULT 'new', "
+            "tags_json TEXT DEFAULT '[]', category_label TEXT DEFAULT '', "
+            "url TEXT DEFAULT '', updated_at TEXT NOT NULL)"
+        )
+        return conn
+
+    def _garbled(self) -> str:
+        # 带替换字符的乱码：任何单字节编码都编不回去，离线一定失败，只能回源。
+        return "[YouMi] ЖШЯЙ \ufffd\ufffd\ufffd 2023.05.26 Vol.943"
+
+    def test_fetch_only_for_garbled_rows(self) -> None:
+        conn = self._conn()
+        broken = self._garbled()
+        conn.execute(
+            "INSERT INTO photo_sets (title,url,updated_at) VALUES (?,?,?)",
+            (broken, "https://example.invalid/1", "2026-01-01 00:00:00"),
+        )
+        conn.execute(
+            "INSERT INTO photo_sets (title,url,updated_at) VALUES (?,?,?)",
+            (ORIGINAL, "https://example.invalid/2", "2026-01-01 00:00:00"),
+        )
+        with mock.patch("app.repair_photo_titles._fetch_title", return_value=ORIGINAL) as patched:
+            stats = run(conn, apply=True, fetch=True)
+        self.assertEqual(patched.call_count, 1)
+        self.assertEqual(stats["fetch_used"], 1)
+        rows = conn.execute("SELECT title FROM photo_sets ORDER BY id").fetchall()
+        self.assertEqual([r[0] for r in rows], [ORIGINAL, ORIGINAL])
+
+    def test_fetch_limit_blocks_extra_requests(self) -> None:
+        conn = self._conn()
+        for _ in range(2):
+            conn.execute(
+                "INSERT INTO photo_sets (title,url,updated_at) VALUES (?,?,?)",
+                (self._garbled(), "https://example.invalid/x", "2026-01-01 00:00:00"),
+            )
+        with mock.patch("app.repair_photo_titles._fetch_title", return_value=ORIGINAL) as patched:
+            stats = run(conn, apply=True, fetch=True, fetch_limit=1)
+        self.assertEqual(patched.call_count, 1)
+        self.assertEqual(stats["fetch_used"], 1)
+        self.assertEqual(stats["fetch_skipped"], 1)
+
+    def test_fetch_disabled_keeps_title(self) -> None:
+        conn = self._conn()
+        broken = self._garbled()
+        conn.execute(
+            "INSERT INTO photo_sets (title,url,updated_at) VALUES (?,?,?)",
+            (broken, "https://example.invalid/1", "2026-01-01 00:00:00"),
+        )
+        with mock.patch("app.repair_photo_titles._fetch_title") as patched:
+            stats = run(conn, apply=True, fetch=False)
+        self.assertEqual(patched.call_count, 0)
+        self.assertEqual(stats["needs_fetch"], 1)
 
 
 if __name__ == "__main__":

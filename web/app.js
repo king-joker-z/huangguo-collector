@@ -3199,7 +3199,7 @@
   }
 
   async function photoRepairTitles() {
-    // 先 dry-run 看清楚有多少条：乱码能离线还原的才会计入 repaired。
+    // 先 dry-run 看清楚有多少条：repaired = 离线能还原的；needs_fetch = 只能回源的。
     let preview;
     try {
       preview = await api('/photos/title-repair');
@@ -3210,15 +3210,28 @@
     }
     const sample = (preview.samples || []).find((s) => s.old && s.new && s.old !== s.new);
     const hint = sample ? `\n例如：${sample.old}\n→ ${sample.new}` : '';
-    if (!preview.repaired) {
-      toast(`发现 ${preview.suspect} 条疑似乱码，但离线无法还原，可用容器命令行加 --fetch 回源`, 'warn');
+    if (!preview.repaired && !preview.needs_fetch) {
+      toast(`发现 ${preview.suspect} 条疑似乱码，但都缺详情页地址，只能手改`, 'warn');
       return;
     }
-    if (!confirm(`发现 ${preview.suspect} 条疑似乱码，可修复 ${preview.repaired} 条`
-      + `（其中 ${preview.renamed} 个 PDF 会跟着改名）。${hint}\n\n继续？`)) return;
+    const parts = [];
+    if (preview.repaired) parts.push(`可离线还原 ${preview.repaired} 条`);
+    if (preview.needs_fetch) parts.push(`${preview.needs_fetch} 条需要回源重抓`);
+    const fetchAll = preview.needs_fetch > 0;
+    if (!confirm(`发现 ${preview.suspect} 条疑似乱码：${parts.join('，')}。`
+      + (preview.renamed ? `其中 ${preview.renamed} 个 PDF 会跟着改名。` : '')
+      + (fetchAll ? '\n\n回源要一条条打开详情页，会慢一些（每条 1～2 秒）。' : '')
+      + hint + '\n\n继续？')) return;
     try {
-      const res = await api('/photos/title-repair', { method: 'POST', body: {}, timeout: 180000 });
+      const res = await api('/photos/title-repair', {
+        method: 'POST',
+        body: { fetch: fetchAll, fetch_limit: 100 },
+        timeout: 300000,
+      });
       toast(res.message || `已修复 ${res.repaired} 条`, 'ok');
+      if (res.fetch_skipped) {
+        toast(`还有 ${res.fetch_skipped} 条没回源，再点一次继续`, 'warn');
+      }
       await refreshPhotoStatus();
       if (state.route.name === 'photos') await renderPhotosView();
     } catch (err) { toast(err.message, 'err'); }

@@ -99,6 +99,21 @@ def _score(text: str) -> tuple[int, int]:
     return len(CJK_RE.findall(text)), len(SUSPECT_RE.findall(text))
 
 
+# 「三个以上连续的非 ASCII 字符」——日文假名、韩文、中文都不算，这类
+# 连串只会在单字节误解码里出现（`жШЯйҐЬз§Њ`、`ä¸æ–‡`）。
+RUN_RE = re.compile(
+    r"[^\x00-\x7f\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]{3,}"
+)
+
+
+def looks_garbled(value: str) -> bool:
+    """这条标题像不像误解码产物：没有汉字，但有成串的非 ASCII 怪字符。"""
+    text = str(value or "")
+    if len(CJK_RE.findall(text)) >= 2:
+        return False
+    return bool(RUN_RE.search(text)) or bool(SUSPECT_RE.search(text))
+
+
 def _ascii_skeleton(text: str) -> str:
     """抽出所有 ASCII 字符。单字节编码不会改动 0x00-0x7F，还原后必须一致。"""
     return "".join(ch for ch in text if ch < "\x80")
@@ -266,6 +281,7 @@ def run(
     include_tags: bool = False,
     include_categories: bool = False,
     fetch: bool = False,
+    fetch_limit: int = 100,
     sample_limit: int = 8,
 ) -> dict:
     """扫描（并可选修复）乱码。CLI 与 /api 共用这一份实现。"""
@@ -288,6 +304,9 @@ def run(
         "tags_fixed": 0,
         "categories_fixed": 0,
         "fetch_used": 0,
+        "fetch_skipped": 0,
+        "needs_fetch": 0,
+        "lossy": 0,
         "errors": 0,
         "applied": bool(apply),
         "samples": [],
@@ -301,17 +320,32 @@ def run(
             continue
         stats["scanned"] += 1
         title = _clean(row["title"])
+        garbled = looks_garbled(title)
         fixed = repair_text(title)
-        if fixed is None and fetch and row["url"]:
-            try:
-                fetched = _fetch_title(str(row["url"]))
-                if fetched and len(CJK_RE.findall(fetched)) >= 2 and not SUSPECT_RE.search(fetched):
-                    fixed = (fetched, "fetch")
-                    stats["fetch_used"] += 1
-            except Exception:
-                pass
-        if fixed is None and SUSPECT_RE.search(title) and len(CJK_RE.findall(title)) < 2:
+
+        # 回源只对「确实像乱码」的行做：正常中文标题、纯西文标题都不该白跑一趟；
+        # 另外，离线只解出一半（lossy，尾巴被截断）时也优先回源拿全的。
+        lossy = bool(fixed) and "(lossy)" in fixed[1]
+        if (fetch and garbled and row["url"]
+                and (fixed is None or lossy)):
+            if stats["fetch_used"] < max(0, int(fetch_limit)):
+                try:
+                    fetched = _fetch_title(str(row["url"]))
+                    if (fetched and len(CJK_RE.findall(fetched)) >= 2
+                            and not SUSPECT_RE.search(fetched)):
+                        fixed = (fetched, "fetch")
+                        stats["fetch_used"] += 1
+                except Exception:
+                    pass
+            else:
+                stats["fetch_skipped"] += 1
+
+        if fixed is None and garbled:
             stats["unresolved"] += 1
+        if garbled and fixed is not None and "(lossy)" in str(fixed[1]):
+            stats["lossy"] += 1
+        if garbled and row["url"] and (fixed is None or "(lossy)" in str(fixed[1])):
+            stats["needs_fetch"] += 1
 
         # 标签 / 分类是独立的问题：标题没坏也要能单独修。
         tags_json = row["tags_json"]
@@ -410,6 +444,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--include-tags", action="store_true", help="同时修复 tags_json")
     parser.add_argument("--include-categories", action="store_true", help="同时修复 category_label")
     parser.add_argument("--fetch", action="store_true", help="离线解码失败时回源抓标题")
+    parser.add_argument("--fetch-limit", type=int, default=100,
+                        help="每次最多回源抓多少条（默认 100，防止一口气把站点打烦）")
     parser.add_argument("--show-titles", action="store_true", help="打印标题前后内容")
     args = parser.parse_args(argv)
 
@@ -436,13 +472,15 @@ def main(argv: list[str] | None = None) -> int:
         include_tags=args.include_tags,
         include_categories=args.include_categories,
         fetch=args.fetch,
+        fetch_limit=args.fetch_limit,
     )
     conn.close()
 
     print(
         "扫描={scanned} 可疑={suspect} 可修复={repaired} 未识别={unresolved} "
         "活动任务跳过={skipped_active} 改名={renamed} PDF缺失={missing_pdf} "
-        "标签={tags_fixed} 分类={categories_fixed} 回源={fetch_used} 错误={errors}".format(**stats)
+        "标签={tags_fixed} 分类={categories_fixed} 回源={fetch_used} "
+        "回源跳过={fetch_skipped} 需回源={needs_fetch} 近似={lossy} 错误={errors}".format(**stats)
     )
     if stats["samples"]:
         print("样本：")

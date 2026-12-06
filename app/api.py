@@ -1631,7 +1631,9 @@ def photo_list(
 
 def _photo_title_repair(*, apply: bool, limit: int = 0, ids: set[int] | None = None,
                         include_tags: bool = False,
-                        include_categories: bool = False) -> dict:
+                        include_categories: bool = False,
+                        fetch: bool = False,
+                        fetch_limit: int = 100) -> dict:
     """写真标题乱码修复。单独开一条连接：写库时机和主连接无关，避免长事务互锁。"""
     from .repair_photo_titles import run as run_repair
 
@@ -1641,6 +1643,7 @@ def _photo_title_repair(*, apply: bool, limit: int = 0, ids: set[int] | None = N
         return run_repair(
             conn, apply=apply, limit=limit, ids=ids,
             include_tags=include_tags, include_categories=include_categories,
+            fetch=fetch, fetch_limit=fetch_limit,
         )
     finally:
         conn.close()
@@ -1664,16 +1667,24 @@ def photo_title_repair_apply(payload: dict | None = Body(None)):
         ids={int(i) for i in (payload.get("ids") or [])},
         include_tags=bool(payload.get("tags")),
         include_categories=bool(payload.get("categories")),
+        fetch=bool(payload.get("fetch")),
+        fetch_limit=int(payload.get("fetch_limit") or 100),
     )
     if stats["errors"]:
         return ok(**stats, message=(
             f"修复 {stats['repaired']} 条，其中 {stats['errors']} 条写库失败，"
             "请查看容器日志"
         ))
-    return ok(**stats, message=(
-        f"已修复 {stats['repaired']} 条标题、{stats['renamed']} 个 PDF 文件名"
-        if stats["repaired"] else "没有可修复的乱码"
-    ))
+    if not stats["repaired"]:
+        return ok(**stats, message="没有可修复的乱码")
+    parts = [f"已修复 {stats['repaired']} 条标题"]
+    if stats["renamed"]:
+        parts.append(f"{stats['renamed']} 个 PDF 已改名")
+    if stats["fetch_used"]:
+        parts.append(f"其中 {stats['fetch_used']} 条是回源重抓的")
+    if stats["fetch_skipped"]:
+        parts.append(f"还有 {stats['fetch_skipped']} 条排队等回源，再点一次可继续")
+    return ok(**stats, message="，".join(parts))
 
 
 @router.post("/photos/{set_id}/favorite")
