@@ -955,6 +955,7 @@ body.modal-open { overflow: hidden; }
 }
 .toast.ok { border-color: rgba(61, 220, 151, .45); }
 .toast.err { border-color: rgba(255, 92, 122, .5); }
+.toast.warn { border-color: rgba(255, 196, 0, .5); }
 @keyframes toastIn { from { opacity: 0; transform: translateY(8px); } }
 
 /* --------------------------------------------------------------- skeleton */

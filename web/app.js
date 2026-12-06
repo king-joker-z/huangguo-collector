@@ -2862,6 +2862,7 @@
       <button class="btn sm pri" data-action="photo-collect-selected">采集选中 <b id="photo-selected-count">${p.selected.size}</b></button>
       <button class="btn sm" data-action="${bulkAction}">${bulkLabel}</button>
       <button class="btn sm ghost" data-action="photo-tag-sync">同步标签</button>
+      <button class="btn sm ghost" data-action="photo-title-repair">修复乱码标题</button>
       <button class="btn sm ghost" data-action="photo-stop">停止队列</button>
     </div>`;
   }
@@ -3194,6 +3195,32 @@
       });
       toast(res.message || '已开始同步标签', 'ok');
       await refreshPhotoStatus();
+    } catch (err) { toast(err.message, 'err'); }
+  }
+
+  async function photoRepairTitles() {
+    // 先 dry-run 看清楚有多少条：乱码能离线还原的才会计入 repaired。
+    let preview;
+    try {
+      preview = await api('/photos/title-repair');
+    } catch (err) { toast(err.message, 'err'); return; }
+    if (!preview.suspect) {
+      toast('没有发现乱码标题', 'ok');
+      return;
+    }
+    const sample = (preview.samples || []).find((s) => s.old && s.new && s.old !== s.new);
+    const hint = sample ? `\n例如：${sample.old}\n→ ${sample.new}` : '';
+    if (!preview.repaired) {
+      toast(`发现 ${preview.suspect} 条疑似乱码，但离线无法还原，可用容器命令行加 --fetch 回源`, 'warn');
+      return;
+    }
+    if (!confirm(`发现 ${preview.suspect} 条疑似乱码，可修复 ${preview.repaired} 条`
+      + `（其中 ${preview.renamed} 个 PDF 会跟着改名）。${hint}\n\n继续？`)) return;
+    try {
+      const res = await api('/photos/title-repair', { method: 'POST', body: {}, timeout: 180000 });
+      toast(res.message || `已修复 ${res.repaired} 条`, 'ok');
+      await refreshPhotoStatus();
+      if (state.route.name === 'photos') await renderPhotosView();
     } catch (err) { toast(err.message, 'err'); }
   }
 
@@ -5057,6 +5084,7 @@
       case 'photo-collect-filter': await photoCollectFilter(); break;
       case 'photo-collect-undone': await photoCollectFilter('undone'); break;
       case 'photo-tag-sync': await photoSyncTags(); break;
+      case 'photo-title-repair': await photoRepairTitles(); break;
       case 'photo-stop':
         try {
           await api('/photos/collect/stop', { method: 'POST' });

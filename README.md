@@ -41,6 +41,29 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 1.15.22 写真标题乱码：不再猜编码，并给历史数据一条修复通道
+
+现象：写真列表里有些标题长这样 `[YouMi]e∞ЅиььиНЯ 2023.05.26 Vol.943 eC@e¶HeĈM`，合并出来的 PDF 文件名叫的也是这串。
+
+根因是编码：站点返回的 `Content-Type` 不带 charset，requests 按 RFC 兜底成 ISO-8859-1；旧代码没有信这个声明，而是把整页交给 `response.apparent_encoding`（chardet）去猜。中文占比不高的详情页会被猜成 `mac_cyrillic` 一类的单字节编码，UTF-8 字节被逐字节解释，标题就成了西里尔乱码。pages 里 ASCII 部分（`[YouMi]`、`2023.05.26`、`Vol.943`）毫发无损，正是单字节误解码的特征。
+
+修法（`app/adapters/xiuren.py`）：不再用 `apparent_encoding`。按「响应声明的编码 → UTF-8 → GB18030 → UTF-8 + replace」的顺序解，声明是 ISO-8859-1/ASCII 时视为没声明。新的采集不会再产生乱码。
+
+历史数据有两条路，都在 1.15.22 里：
+
+1. **写真页 → 工具栏「修复乱码标题」**：先预览（只读），确认后修复。能离线还原的会连 PDF 文件名一起改；`downloading/queued/merging` 的只改标题，不碰文件，避免和合并任务抢路径。
+2. **容器命令行**（还原不了时回源重抓）：
+   ```
+   python -m app.repair_photo_titles --dry-run          # 只看数量
+   python -m app.repair_photo_titles --apply            # 真修
+   python -m app.repair_photo_titles --apply --fetch    # 离线失败的回源抓标题
+   python -m app.repair_photo_titles --apply --include-tags --include-categories
+   ```
+
+离线还原的原理：UTF-8 字节被单字节编码解码是无损的，所以按那个编码编码回字节、再按 UTF-8 解码就能还原；难点是「当初用的是哪个编码」。这里遍历 25 种单字节编码逐个试，并且有两条硬约束：还原后的 ASCII 骨架必须和原文一致（`[YouMi]`、`Vol.943` 不能被改动），以及**优先选 UTF-8 严格解通的那一个**——因为 UTF-8 字节按 GB18030 解也能得到一串看着像中文的结果（`涓濊缇庤…`），而且字数比真身还多，按「汉字最多」挑会挑错。
+
+顺带修掉一个我上一版引入的问题：1.15.20 给写真列表加「整页只列一次封面目录」时写了 `covers.cover_names(...)`，但 `app/api.py` 里的 `covers` 在 `from .runtime import covers` 之后已被封面补全管理器覆盖，模块级的 `cover_names` 根本调不到——`/api/photos` 会 500。现在改成 `from .covers import cover_names as cover_file_names`，并在冒烟测试里加了这一条。
+
 ## 1.15.21 博主订阅（频道类）只入库一两条的修复
 
 用户报「欧美影视 → 博主订阅」里 `channels` 类型的订阅内容不全，`model` 类型正常。拿一个真实频道页（1.13 MB）复现：整页只解析出 **2 条**卡片，实际主列表有 **36 条**。

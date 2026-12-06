@@ -106,8 +106,23 @@ class XiurenPhotoScraper:
             raise XiurenError(f"请求失败：{exc}") from exc
         if response.status_code >= 400:
             raise XiurenError(f"HTTP {response.status_code}: {url}")
-        response.encoding = response.apparent_encoding or "utf-8"
-        return response.text
+        # 站点返回的 Content-Type 不带 charset，requests 会按 RFC 兜底成
+        # ISO-8859-1；以前这里再交给 apparent_encoding（chardet）猜，中文占比
+        # 不高的页面会被猜成 mac_cyrillic，标题直接变成一坨西里尔乱码。
+        # 现在只认声明里的编码，声明缺失或不可信时按 UTF-8 / GB18030 顺序试。
+        raw = response.content
+        declared = (response.encoding or "").strip().lower()
+        if declared and declared not in ("iso-8859-1", "ascii"):
+            try:
+                return raw.decode(declared)
+            except (LookupError, UnicodeDecodeError):
+                pass
+        for fallback in ("utf-8-sig", "gb18030"):
+            try:
+                return raw.decode(fallback)
+            except UnicodeDecodeError:
+                continue
+        return raw.decode("utf-8", errors="replace")
 
     def get_bytes(self, url: str, timeout: int = 30) -> tuple[bytes, str]:
         try:

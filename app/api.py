@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -15,6 +16,7 @@ from .actors import ensure_avatars
 from .assets import asset_health
 from .config import (
     COVERS_DIR,
+    DB_PATH,
     GROUP_ORDER,
     LOG_DIR,
     MODULE_GROUPS,
@@ -24,7 +26,7 @@ from .config import (
     module_media_type,
     modules_in_group,
 )
-from .covers import diagnose_cover, recollect_drama
+from .covers import cover_names as cover_file_names, diagnose_cover, recollect_drama
 from .creators import CreatorManager, skip_short_video
 from .db import now_str
 from .groupctx import reset_group, set_group
@@ -1621,10 +1623,57 @@ def photo_list(
         favorite=bool(favorite), sort=sort, page=page, per_page=per_page,
         exclude_categories=list(photos.hidden_categories()),
     )
-    cover_names = covers.cover_names(COVERS_DIR / "photos")
+    cover_names = cover_file_names(COVERS_DIR / "photos")
     data["items"] = [_photo_item(item, cover_names) for item in data["items"]]
     data["stats"] = photos.photo_stats(ttl=10)
     return ok(**data)
+
+
+def _photo_title_repair(*, apply: bool, limit: int = 0, ids: set[int] | None = None,
+                        include_tags: bool = False,
+                        include_categories: bool = False) -> dict:
+    """写真标题乱码修复。单独开一条连接：写库时机和主连接无关，避免长事务互锁。"""
+    from .repair_photo_titles import run as run_repair
+
+    conn = sqlite3.connect(str(DB_PATH), timeout=30)
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        return run_repair(
+            conn, apply=apply, limit=limit, ids=ids,
+            include_tags=include_tags, include_categories=include_categories,
+        )
+    finally:
+        conn.close()
+
+
+@router.get("/photos/title-repair")
+def photo_title_repair_preview(limit: int = Query(0)):
+    """预览乱码标题（dry-run）：只读，不改库、不改文件名。
+
+    注意必须注册在 /photos/{set_id} 之前，否则会被当成 set_id。
+    """
+    return ok(**_photo_title_repair(apply=False, limit=limit))
+
+
+@router.post("/photos/title-repair")
+def photo_title_repair_apply(payload: dict | None = Body(None)):
+    payload = payload or {}
+    stats = _photo_title_repair(
+        apply=True,
+        limit=int(payload.get("limit") or 0),
+        ids={int(i) for i in (payload.get("ids") or [])},
+        include_tags=bool(payload.get("tags")),
+        include_categories=bool(payload.get("categories")),
+    )
+    if stats["errors"]:
+        return ok(**stats, message=(
+            f"修复 {stats['repaired']} 条，其中 {stats['errors']} 条写库失败，"
+            "请查看容器日志"
+        ))
+    return ok(**stats, message=(
+        f"已修复 {stats['repaired']} 条标题、{stats['renamed']} 个 PDF 文件名"
+        if stats["repaired"] else "没有可修复的乱码"
+    ))
 
 
 @router.post("/photos/{set_id}/favorite")
