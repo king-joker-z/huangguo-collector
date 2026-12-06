@@ -1840,7 +1840,8 @@ body.modal-open { overflow: hidden; }
 .photo-scan-cats .check-card { min-width: 0; }
 .photo-scan-cats .check-card.group { border-color: rgba(255, 92, 122, .22); background: rgba(255, 92, 122, .035); }
 .photo-scan-cats .check-card.group .name { font-weight: 600; }
-.photo-scan-cats .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.photo-scan-cats .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.photo-scan-cats .desc { flex: 0 0 auto; margin-left: 8px; white-space: nowrap; }
 
 @media (max-width: 900px) {
   .photo-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }

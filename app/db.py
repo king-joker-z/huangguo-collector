@@ -178,6 +178,7 @@ CREATE TABLE IF NOT EXISTS schedules (
     time TEXT NOT NULL,
     weekdays TEXT DEFAULT '0,1,2,3,4,5,6',
     modules_json TEXT DEFAULT '["original","duanju","manju","yeguo"]',
+    photo_exclude_json TEXT DEFAULT '[]',
     details INTEGER DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -376,6 +377,9 @@ class Database:
             task_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(tasks)")}
             if "priority" not in task_columns:
                 self.conn.execute("ALTER TABLE tasks ADD COLUMN priority INTEGER DEFAULT 0")
+            schedule_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(schedules)")}
+            if "photo_exclude_json" not in schedule_columns:
+                self.conn.execute("ALTER TABLE schedules ADD COLUMN photo_exclude_json TEXT DEFAULT '[]'")
             # 欧美影视每部影片只有 1 集：缺时长时用分集时长回填，
             # 让「自动下载最短时长」对历史影片也生效（幂等）。
             self.conn.execute(
@@ -1317,6 +1321,10 @@ class Database:
             except Exception:
                 item["modules"] = []
             try:
+                item["photo_exclude"] = json.loads(item.pop("photo_exclude_json", "[]") or "[]")
+            except Exception:
+                item["photo_exclude"] = []
+            try:
                 item["weekdays"] = [int(x) for x in str(item.get("weekdays") or "").split(",") if x != ""]
             except Exception:
                 item["weekdays"] = []
@@ -1333,16 +1341,17 @@ class Database:
         return None
 
     def create_schedule(self, name: str, time_text: str, weekdays: list[int], modules: list[str],
-                        details: bool, enabled: bool, next_run_at: str) -> int:
+                        details: bool, enabled: bool, next_run_at: str,
+                        photo_exclude: list[str] | None = None) -> int:
         ts = now_str()
         cur = self.execute(
-            """INSERT INTO schedules(name,enabled,time,weekdays,modules_json,details,
+            """INSERT INTO schedules(name,enabled,time,weekdays,modules_json,photo_exclude_json,details,
                created_at,updated_at,next_run_at,last_status)
-               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 name, 1 if enabled else 0, time_text,
                 ",".join(str(int(d)) for d in weekdays),
-                json_dumps(modules), 1 if details else 0,
+                json_dumps(modules), json_dumps(photo_exclude or []), 1 if details else 0,
                 ts, ts, next_run_at, "等待执行",
             ),
         )
@@ -1357,6 +1366,9 @@ class Database:
         for key, value in fields.items():
             if key == "modules":
                 parts.append("modules_json=?")
+                params.append(json_dumps(value))
+            elif key == "photo_exclude":
+                parts.append("photo_exclude_json=?")
                 params.append(json_dumps(value))
             elif key == "weekdays":
                 parts.append("weekdays=?")

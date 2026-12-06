@@ -186,6 +186,17 @@ class PhotoManagerTests(unittest.TestCase):
             self.assertIn("jigou-other", expanded)
             db.conn.close()
 
+    def test_scan_exclude_merges_global_and_task_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "photo.db")
+            settings = Settings(db)
+            settings.update({"photo_scan_exclude": "jigou-other"}, group="photo")
+            manager = PhotoManager(db, settings, scraper=FakeXiuren())
+            keys = manager._scan_excluded(["girls"])
+            self.assertIn("jigou-other", keys)
+            self.assertIn("girls", keys)
+            db.conn.close()
+
     def test_collect_ids_can_exclude_categories(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Database(Path(tmp) / "photo.db")

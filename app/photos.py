@@ -129,15 +129,19 @@ class PhotoManager:
 
     def _scan_excluded(self, exclude: list[str] | None = None,
                        expand_groups: bool = False) -> set[str]:
-        """全量扫描要跳过的分类；显式传 categories 时不受这里影响。"""
+        """全量扫描要跳过的分类：全局排除 + 当前任务额外排除。"""
         if exclude is None:
-            raw = self.settings.get("photo_scan_exclude", "", group="photo") or ""
-            if isinstance(raw, (list, tuple, set)):
-                values = raw
-            else:
-                values = str(raw).replace("\n", ",").replace("，", ",").split(",")
-            exclude = list(values)
-        keys = {str(item).strip() for item in exclude if str(item).strip()}
+            values: list = []
+        elif isinstance(exclude, (list, tuple, set)):
+            values = list(exclude)
+        else:
+            values = [exclude]
+        raw = self.settings.get("photo_scan_exclude", "", group="photo") or ""
+        if isinstance(raw, (list, tuple, set)):
+            values.extend(raw)
+        else:
+            values.extend(str(raw).replace("\n", ",").replace("，", ",").split(","))
+        keys = {str(item).strip() for item in values if str(item).strip()}
         if expand_groups and keys:
             cats = self.store.categories()
             for item in cats:

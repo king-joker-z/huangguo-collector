@@ -195,6 +195,7 @@ class Scheduler:
                 started, message = self.photos.start_scan(
                     categories=[], pages=0, details=False,
                     auto_collect=True, incremental=True,
+                    exclude=schedule.get("photo_exclude") or None,
                 )
                 success_message = "写真定时任务已启动（只扫最新页，自动入队采集）"
             else:
@@ -229,6 +230,7 @@ class Scheduler:
             started, message = self.photos.start_scan(
                 categories=[], pages=0, details=False,
                 auto_collect=True, incremental=True,
+                exclude=schedule.get("photo_exclude") or None,
             )
             success_message = "手动执行写真定时任务"
         else:

@@ -1338,11 +1338,21 @@ def _schedule_payload(payload: dict) -> dict:
         fail("至少选择一个模块")
     if "xr" in modules and len(modules) > 1:
         fail("写真采集需要单独建定时任务，不能和短剧/欧美模块混排")
+    photo_exclude = None
+    if modules == ["xr"] and "photo_exclude" in payload:
+        raw = payload.get("photo_exclude") or []
+        if isinstance(raw, str):
+            raw = raw.replace("\n", ",").replace("，", ",").split(",")
+        if isinstance(raw, (list, tuple, set)):
+            photo_exclude = sorted({
+                str(item).strip() for item in raw if str(item).strip()
+            })[:500]
     return {
         "name": name,
         "time": f"{hour:02d}:{minute:02d}",
         "weekdays": sorted(set(weekdays)),
         "modules": modules,
+        "photo_exclude": photo_exclude,
         "details": bool(payload.get("details", True)),
         "enabled": bool(payload.get("enabled", True)),
     }
@@ -1366,6 +1376,7 @@ def create_schedule(payload: dict = Body(...)):
     schedule_id = db.create_schedule(
         data["name"], data["time"], data["weekdays"], data["modules"],
         data["details"], data["enabled"], format_datetime(target),
+        photo_exclude=data["photo_exclude"] or [],
     )
     scheduler.refresh(schedule_id)
     return ok(schedule=db.get_schedule(schedule_id), message="定时任务已创建")
@@ -1386,6 +1397,7 @@ def update_schedule(schedule_id: int, payload: dict = Body(...)):
         details=data["details"],
         enabled=data["enabled"],
         next_run_at=format_datetime(target),
+        **({"photo_exclude": data["photo_exclude"]} if data["photo_exclude"] is not None else {}),
     )
     return ok(schedule=db.get_schedule(schedule_id), message="定时任务已更新")
 

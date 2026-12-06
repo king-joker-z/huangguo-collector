@@ -500,7 +500,7 @@
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
       else {
         const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
-        $('#health-text').textContent = `v${state.health.version || '1.15.7'} · ${tail}`;
+        $('#health-text').textContent = `v${state.health.version || '1.15.8'} · ${tail}`;
       }
     }
   }
@@ -2469,6 +2469,8 @@
   function scheduleCard(schedule, runningId) {
     const days = new Set(schedule.weekdays || []);
     const modules = (schedule.modules || []).map(moduleLabel).join(' / ') || '全部模块';
+    const excludeCount = (schedule.photo_exclude || []).length;
+    const moduleText = `${modules}${excludeCount ? ` · 排除 ${excludeCount} 个分类` : ''}`;
     const running = Number(runningId) === Number(schedule.id);
     return `<div class="sched-card ${schedule.enabled ? '' : 'off'}">
       <div class="sched-top">
@@ -2480,7 +2482,7 @@
         <span class="badge ${running ? 'amber' : schedule.enabled ? 'green' : ''}">${running ? '执行中' : schedule.enabled ? '启用' : '暂停'}</span>
       </div>
       <div class="sched-meta">
-        <span>模块：<b>${h(modules)}</b></span>
+        <span>模块：<b>${h(moduleText)}</b></span>
         <span>下次：<b>${h(shortTime(schedule.next_run_at) || '—')}</b></span>
       </div>
       <div class="sched-meta">
@@ -2496,14 +2498,31 @@
     </div>`;
   }
 
-  function openScheduleModal(schedule = null) {
+  async function openScheduleModal(schedule = null) {
     const editing = !!schedule;
     const current = schedule || {
       name: '每日全量扫库', time: '03:00', weekdays: [0, 1, 2, 3, 4, 5, 6],
       modules: modulesOfGroup(state.group).map((m) => m.key), details: 1, enabled: 1,
+      photo_exclude: [],
     };
     const days = new Set((current.weekdays || []).map(Number));
     const modules = new Set(current.modules || []);
+    const photoExclude = new Set(current.photo_exclude || []);
+    let photoCats = [];
+    if (state.group === 'photo') {
+      try {
+        const res = await api('/photos/categories');
+        photoCats = (res.items || []).filter((item) => item.kind !== 'external');
+      } catch (_) {}
+    }
+    const catDepth = (item) => item.kind === 'group' ? 0 : item.kind === 'channel' ? 1 : 2;
+    const photoExcludeHTML = state.group === 'photo' ? `
+        <div class="field"><label>排除子模块 / 子分类</label>
+          <div class="photo-scan-cats" style="max-height:240px">
+            ${photoCats.length ? photoCats.map((item) => `<label class="check-card ${item.kind === 'group' ? 'group' : ''}"><input type="checkbox" class="sched-photo-exclude" value="${h(item.key)}" ${photoExclude.has(String(item.key)) ? 'checked' : ''}><span class="name" style="padding-left:${catDepth(item) * 12}px">${h(item.label)}</span><span class="desc">${item.kind === 'group' ? '整组' : h(item.key)}</span></label>`).join('') : '<div class="help">还没有分类数据，先到写真页点「刷新分类」。</div>'}
+          </div>
+          <div class="help" style="margin-top:8px">只影响当前定时任务：勾选后扫描时跳过这些分类，勾选一级分组会跳过整组。写真设置里的全局排除仍然生效。已选 <b id="sched-photo-exclude-count">${photoExclude.size}</b> 个。</div>
+        </div>` : '';
     const modal = openModal(`
       ${modalHead(editing ? '编辑定时任务' : '新建定时任务')}
       <div class="mbody">
@@ -2514,14 +2533,19 @@
         </div></div>
         <div class="field"><label>采集模块</label><div class="scan-options">
           ${modulesOfGroup(state.group).map((m) => `<label class="check-card"><input type="checkbox" class="sched-module" value="${m.key}" ${modules.has(m.key) ? 'checked' : ''}><span class="name">${m.label}</span></label>`).join('')}
-        </div></div>
+        </div>${state.group === 'photo' ? '<div class="help">写真分区只有「写真套图」一个模块，排除范围在下面按子分类选择。</div>' : ''}</div>
+        ${photoExcludeHTML}
         <label class="checkbox-line" style="margin-bottom:8px"><input type="checkbox" id="sched-details" ${current.details ? 'checked' : ''}> ${state.group === 'photo' ? '同步详情与标签（写真采集必需，用于按标签筛选）' : '同步详情与分集（自动下载必需）'}</label>
         <label class="checkbox-line"><input type="checkbox" id="sched-enabled" ${current.enabled ? 'checked' : ''}> 创建后立即启用</label>
-        <div class="scan-note" style="margin-top:12px">${state.group === 'photo' ? '写真定时任务只扫最新 1 页，扫描完成后自动入队新套图（最多 50 本），生成 PDF 后删除原图。可在写真设置 → 采集 →「每日全量扫描排除分类」里跳过不想下载的分类。写真任务需要单独创建，不能和短剧/欧美模块混排。' : '定时任务执行的是全量扫库（最新 + 热播 + 精选 / 演员订阅），会按订阅设置自动下载新集。'}</div>
+        <div class="scan-note" style="margin-top:12px">${state.group === 'photo' ? '写真定时任务只扫最新 1 页，扫描完成后自动入队新套图（最多 50 本），生成 PDF 后删除原图。这个任务勾选的排除分类只对本任务生效；写真设置里的全局排除仍会叠加。写真任务需要单独创建，不能和短剧/欧美模块混排。' : '定时任务执行的是全量扫库（最新 + 热播 + 精选 / 演员订阅），会按订阅设置自动下载新集。'}</div>
       </div>
       <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="sched-save">保存</button></div>
     `, { wide: true });
     $$('#sched-days .gb', modal.mask).forEach((btn) => btn.addEventListener('click', () => btn.classList.toggle('on')));
+    $$('.sched-photo-exclude', modal.mask).forEach((box) => box.addEventListener('change', () => {
+      const count = modal.q('#sched-photo-exclude-count');
+      if (count) count.textContent = $$('.sched-photo-exclude', modal.mask).filter((item) => item.checked).length;
+    }));
     modal.q('#sched-save').addEventListener('click', async () => {
       const name = modal.q('#sched-name').value.trim() || '全量扫库';
       const time = modal.q('#sched-time').value || '03:00';
@@ -2534,6 +2558,9 @@
         details: modal.q('#sched-details').checked,
         enabled: modal.q('#sched-enabled').checked,
       };
+      if (state.group === 'photo') {
+        payload.photo_exclude = $$('.sched-photo-exclude', modal.mask).filter((i) => i.checked).map((i) => i.value);
+      }
       try {
         if (editing) await api(`/schedules/${schedule.id}`, { method: 'PUT', body: payload });
         else await api('/schedules', { method: 'POST', body: payload });
@@ -3494,7 +3521,7 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.7')}" readonly></div>
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.8')}" readonly></div>
                 <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
                 <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
               </div>
@@ -5718,6 +5745,7 @@
           await api(`/schedules/${id}`, { method: 'PUT', body: {
             name: schedule.name, time: schedule.time, weekdays: schedule.weekdays,
             modules: schedule.modules, details: !!schedule.details, enabled: !schedule.enabled,
+            photo_exclude: schedule.photo_exclude || [],
           } });
           renderSchedulesView();
           toast(schedule.enabled ? '已暂停' : '已启用', 'ok');
