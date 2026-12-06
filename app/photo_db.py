@@ -278,6 +278,8 @@ class PhotoStore:
         if state and state != "all":
             if state == "pending":
                 where.append("s.state IN ('new','partial','failed')")
+            elif state == "undone":
+                where.append("s.state != 'done'")
             else:
                 where.append("s.state=?")
                 params.append(state)
@@ -424,6 +426,7 @@ class PhotoStore:
             (source,),
         )
         data = {key: int(row[key] or 0) for key in ("total", "done", "pending", "failed", "downloading", "images", "pdf_bytes")}
+        data["undone"] = max(0, data["total"] - data["done"])
         data["categories"] = int(self.db.query_one(
             "SELECT COUNT(*) AS n FROM photo_categories WHERE source=? AND enabled=1", (source,)
         )["n"])

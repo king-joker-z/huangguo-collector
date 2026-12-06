@@ -1524,7 +1524,12 @@ def photo_tags():
 def photo_collect(payload: dict = Body(default={})):
     ids = payload.get("ids") or []
     if not ids:
-        limit = int(payload.get("limit") or settings.get_int("photo_batch_limit", 30, group="photo") or 30)
+        # 显式传 0 表示“当前筛选全部”，不能再被 or 吞成默认 30。
+        raw_limit = payload.get("limit")
+        if raw_limit is None:
+            limit = settings.get_int("photo_batch_limit", 30, group="photo") or 30
+        else:
+            limit = max(0, int(raw_limit or 0))
         started, message = photos.start_collect(
             filters=payload.get("filters") or {"state": "pending"}, limit=limit,
         )

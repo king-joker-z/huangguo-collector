@@ -341,8 +341,8 @@
     const photo = s.photos || state.photo.stats || {};
     if (state.group === 'photo') {
       if ($('#hs-total-box')) $('#hs-total-box').innerHTML = `共 <b id="hs-total">${photo.total || 0}</b> 套`;
-      if ($('#hs-done-box')) $('#hs-done-box').innerHTML = `已生成 <b id="hs-done">${photo.done || 0}</b> 份`;
-      if ($('#hs-updates-box')) $('#hs-updates-box').innerHTML = `待采集 <b id="hs-updates">${photo.pending || 0}</b>`;
+      if ($('#hs-done-box')) $('#hs-done-box').innerHTML = `已下载合成 <b id="hs-done">${photo.done || 0}</b> 份`;
+      if ($('#hs-updates-box')) $('#hs-updates-box').innerHTML = `未下载合成 <b id="hs-updates">${photo.undone || Math.max(0, (photo.total || 0) - (photo.done || 0))}</b>`;
       if ($('#hs-subs-box')) $('#hs-subs-box').innerHTML = `PDF <b id="hs-subs">${fmtBytes(photo.pdf_bytes || 0)}</b>`;
     } else {
       if ($('#hs-total-box')) $('#hs-total-box').innerHTML = `共 <b id="hs-total">${s.total || 0}</b> 部`;
@@ -462,7 +462,7 @@
     if ($('#storage-label')) $('#storage-label').textContent = photoMode ? '写真 PDF' : '媒体库占用';
     $('#storage-used').textContent = fmtBytes(used);
     $('#storage-free').textContent = free ? `磁盘剩余 ${fmtBytes(free)}` : '磁盘剩余 --';
-    $('#storage-eps').textContent = photoMode ? `${photoStats.done || 0} 套已生成` : `${s.episodes_done || 0} 集`;
+    $('#storage-eps').textContent = photoMode ? `${photoStats.done || 0} 套已合成` : `${s.episodes_done || 0} 集`;
     const total = used + free;
     $('#storage-fill').style.width = total > 0 ? `${Math.min(100, (used / total) * 100).toFixed(2)}%` : '0%';
     if ($('#module-total')) $('#module-total').textContent = modulesOfGroup(state.group).length;
@@ -478,7 +478,7 @@
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
       else {
         const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
-        $('#health-text').textContent = `v${state.health.version || '1.15.3'} · ${tail}`;
+        $('#health-text').textContent = `v${state.health.version || '1.15.4'} · ${tail}`;
       }
     }
   }
@@ -2525,23 +2525,39 @@
   // --------------------------------------------------------------------- photos
   const PHOTO_STATES = [
     { key: 'all', label: '全部' },
-    { key: 'pending', label: '待采集' },
-    { key: 'done', label: '已生成' },
+    { key: 'undone', label: '未下载合成' },
+    { key: 'done', label: '已下载合成' },
     { key: 'failed', label: '失败' },
     { key: 'favorite', label: '收藏' },
   ];
-  const PHOTO_STATE_LABEL = { new: '待采集', downloading: '下载中', done: '已生成', failed: '失败', partial: '部分完成' };
+  const PHOTO_STATE_LABEL = { new: '未合成', downloading: '合成中', done: '已合成', failed: '合成失败', partial: '部分合成' };
   let photoTimer = null;
+
+  function photoSynthSwitchHTML(stats = {}) {
+    const p = state.photo;
+    const done = Number(stats.done || 0);
+    const undone = Number(stats.undone != null ? stats.undone : Math.max(0, Number(stats.total || 0) - done));
+    return `<div class="photo-synth-switch">
+      <button class="photo-synth ok ${p.state === 'done' ? 'on' : ''}" data-action="photo-state" data-state="done">
+        <span class="photo-synth-icon">✓</span>
+        <span class="photo-synth-body"><b>${done}</b><em>已下载合成</em><small>PDF 已生成，可直接打开</small></span>
+      </button>
+      <button class="photo-synth miss ${p.state === 'undone' ? 'on' : ''}" data-action="photo-state" data-state="undone">
+        <span class="photo-synth-icon">○</span>
+        <span class="photo-synth-body"><b>${undone}</b><em>未下载合成</em><small>待采集 / 合成中 / 失败 / 部分合成</small></span>
+      </button>
+    </div>`;
+  }
 
   function photoStatsHTML(stats = {}) {
     return `<div class="photo-kpis">
       <div><b>${stats.total || 0}</b><span>套图</span></div>
-      <div class="ok"><b>${stats.done || 0}</b><span>已生成 PDF</span></div>
-      <div class="warn"><b>${stats.pending || 0}</b><span>待采集</span></div>
+      <div class="ok"><b>${stats.done || 0}</b><span>已下载合成</span></div>
+      <div class="warn"><b>${stats.undone || 0}</b><span>未下载合成</span></div>
       <div class="bad"><b>${stats.failed || 0}</b><span>失败</span></div>
       <div><b>${stats.images || 0}</b><span>图片</span></div>
       <div><b>${fmtBytes(stats.pdf_bytes || 0)}</b><span>PDF 体积</span></div>
-    </div>`;
+    </div>${photoSynthSwitchHTML(stats)}`;
   }
 
   function photoJobHTML(label, job, tone = '') {
@@ -2618,7 +2634,7 @@
       <span class="photo-total" id="photo-toolbar-count">共 ${p.total || 0} 套</span>
       <span class="spacer"></span>
       <button class="btn sm pri" data-action="photo-collect-selected">采集选中 <b id="photo-selected-count">${p.selected.size}</b></button>
-      <button class="btn sm" data-action="photo-collect-filter">按当前筛选采集</button>
+      <button class="btn sm" data-action="photo-collect-filter">采集当前筛选全部</button>
       <button class="btn sm ghost" data-action="photo-tag-sync">同步标签</button>
       <button class="btn sm ghost" data-action="photo-stop">停止队列</button>
     </div>`;
@@ -2628,19 +2644,28 @@
     const p = state.photo;
     const selected = p.selected.has(Number(item.id));
     const stateKey = String(item.state || 'new');
-    const cls = stateKey === 'done' ? 'ok' : stateKey === 'failed' ? 'bad' : stateKey === 'downloading' ? 'busy' : '';
+    const synthesized = stateKey === 'done' && !!item.pdf_url;
+    const stateText = synthesized ? '已下载合成' : stateKey === 'downloading' ? '合成中' : stateKey === 'failed' ? '合成失败' : '未下载合成';
+    const cls = synthesized ? 'ok' : stateKey === 'failed' ? 'bad' : stateKey === 'downloading' ? 'busy' : '';
     const tags = (item.tags || []).slice(0, 3).map((tag) => `<span>${h(tag)}</span>`).join('');
     const cover = item.cover || '';
     const fallback = item.cover_url && item.cover_url !== cover ? item.cover_url : '';
     const onerr = fallback ? `if(this.dataset.fb){this.src=this.dataset.fb;this.removeAttribute('data-fb')}else{this.style.display='none'}` : `this.style.display='none'`;
-    const pdf = item.pdf_url ? `<a class="photo-pdf" href="${h(item.pdf_url)}" target="_blank" rel="noopener" title="打开 PDF">PDF</a>` : '';
+    const pdf = item.pdf_url ? `<a class="photo-pdf" href="${h(item.pdf_url)}" target="_blank" rel="noopener" title="打开 PDF">PDF ✓</a>` : '';
     const progress = stateKey === 'downloading' && item.total_images
       ? `<span class="photo-progress">${item.downloaded_images || 0}/${item.total_images}</span>` : '';
+    const pdfMeta = synthesized
+      ? [item.page_count ? `${item.page_count} 页` : '', item.pdf_size ? fmtBytes(item.pdf_size) : ''].filter(Boolean).join(' · ')
+      : '';
+    const synthLine = `<div class="photo-synth-line ${synthesized ? 'ok' : 'miss'}">
+      <span>${synthesized ? '✓ 已下载合成' : '○ 未下载合成'}</span>
+      <em>${synthesized ? (pdfMeta || 'PDF 可打开') : (stateKey === 'downloading' ? '正在合成' : (item.error ? h(item.error).slice(0, 26) : '等待采集'))}</em>
+    </div>`;
     return `<article class="photo-card ${selected ? 'selected' : ''}" data-photo-id="${item.id}">
       <label class="photo-check"><input type="checkbox" data-photo-check="${item.id}" ${selected ? 'checked' : ''}></label>
       <div class="photo-cover">
         ${cover ? `<img src="${h(cover)}" data-fb="${h(fallback)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="${onerr}">` : '<div class="photo-ph">◫</div>'}
-        <span class="photo-state ${cls}">${h(PHOTO_STATE_LABEL[stateKey] || stateKey)}</span>
+        <span class="photo-state ${cls}">${h(stateText)}</span>
         ${progress}
         ${pdf}
       </div>
@@ -2648,8 +2673,9 @@
         <div class="photo-title" title="${h(item.title || '')}">${h(item.title || '未命名')}</div>
         <div class="photo-meta"><span>${h(item.category_label || item.category_key || '未分类')}</span><span>${h(item.published_at || '')}</span></div>
         <div class="photo-tags">${tags || '<span class="dim">未同步标签</span>'}<em>${item.total_images ? `${item.total_images} 图` : '待同步'}</em></div>
+        ${synthLine}
         <div class="photo-actions">
-          <button class="btn sm ${stateKey === 'done' ? '' : 'pri'}" data-action="photo-collect" data-id="${item.id}" ${stateKey === 'downloading' ? 'disabled' : ''}>${stateKey === 'done' ? '重新生成' : '采集 PDF'}</button>
+          <button class="btn sm ${synthesized ? '' : 'pri'}" data-action="photo-collect" data-id="${item.id}" ${stateKey === 'downloading' ? 'disabled' : ''}>${synthesized ? '重新生成' : '采集 PDF'}</button>
           <button class="photo-fav ${item.favorite ? 'on' : ''}" data-action="photo-fav" data-id="${item.id}" title="${item.favorite ? '取消收藏' : '收藏'}">${item.favorite ? '★' : '☆'}</button>
         </div>
       </div>
@@ -2872,11 +2898,13 @@
 
   async function photoCollectFilter() {
     const p = state.photo;
-    if (!confirm('将按当前分类 / 标签 / 状态筛选，采集上限由写真设置里的「按筛选采集上限」决定。继续？')) return;
+    if (!p.total) { toast('当前筛选没有套图', 'err'); return; }
+    if (!confirm(`当前筛选共 ${p.total} 本，将全部加入采集队列（不再只取前 30 本）。继续？`)) return;
     try {
       const res = await api('/photos/collect', {
         method: 'POST',
-        body: { filters: { category: p.category, tag: p.tag, q: p.q, state: p.state === 'favorite' ? 'all' : p.state, favorite: p.state === 'favorite' } },
+        // 0 = 当前筛选全部；分页由后端继续翻页取完。
+        body: { filters: { category: p.category, tag: p.tag, q: p.q, state: p.state === 'favorite' ? 'all' : p.state, favorite: p.state === 'favorite' }, limit: 0 },
       });
       toast(res.message || '已加入采集队列', 'ok');
       await refreshPhotoStatus();
@@ -3347,9 +3375,9 @@
                   <input type="number" min="0" max="999" step="1" data-setting="photo_max_pages" value="${h(s.photo_max_pages || '0')}">
                   <div class="help">0 = 全部分页；定时任务始终只扫最新 1 页。</div>
                 </div>
-                <div class="field"><label>按筛选采集上限</label>
-                  <input type="number" min="1" max="200" step="1" data-setting="photo_batch_limit" value="${h(s.photo_batch_limit || '30')}">
-                  <div class="help">「按当前筛选采集」一次最多入队多少本。</div>
+                <div class="field"><label>批量采集兜底上限</label>
+                  <input type="number" min="1" max="1000" step="1" data-setting="photo_batch_limit" value="${h(s.photo_batch_limit || '30')}">
+                  <div class="help">仅接口/旧入口未传上限时使用；页面上的「采集当前筛选全部」不受此限制。</div>
                 </div>
                 <div class="field"><label>扫描后自动入队上限</label>
                   <input type="number" min="0" max="500" step="1" data-setting="photo_auto_collect_limit" value="${h(s.photo_auto_collect_limit || '50')}">
@@ -3392,7 +3420,7 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.3')}" readonly></div>
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.4')}" readonly></div>
                 <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
                 <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
               </div>

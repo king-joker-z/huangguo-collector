@@ -129,7 +129,11 @@ class PhotoManagerTests(unittest.TestCase):
             self.assertEqual(data["pages"], 2)
             favorite = manager.store.list_sets(state="all", favorite=True)
             self.assertEqual(favorite["total"], 1)
+            self.assertEqual(manager.store.list_sets(state="undone")["total"], 2)
+            self.assertEqual(manager.store.stats()["undone"], 2)
             ids = manager.store.collect_ids(filters={"state": "pending"}, limit=10)
+            self.assertEqual(len(ids), 2)
+            ids = manager.store.collect_ids(filters={"state": "undone"}, limit=0)
             self.assertEqual(len(ids), 2)
             db.conn.close()
 
