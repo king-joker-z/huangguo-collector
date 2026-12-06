@@ -78,6 +78,7 @@ class PhotoManager:
                 "tag": copy.deepcopy(self.tag_job),
                 "queue": len(self.queue),
                 "root": str(self.root),
+                "stats": self.store.stats(ttl=10),
             }
 
     def busy(self) -> bool:

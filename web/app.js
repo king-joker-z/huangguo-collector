@@ -500,7 +500,7 @@
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
       else {
         const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
-        $('#health-text').textContent = `v${state.health.version || '1.15.9'} · ${tail}`;
+        $('#health-text').textContent = `v${state.health.version || '1.15.10'} · ${tail}`;
       }
     }
   }
@@ -584,12 +584,17 @@
     } catch (_) {}
   }
 
+  let statsPromise = null;
   async function loadStats() {
-    try { state.stats = await api(gurl('/stats')); } catch (_) {}
-    updateHeader();
-    if ($('#status-list') && !$('#status-list').children.length) renderSidebar();
-    else renderTagList();
-    updateSidebarCounts();
+    if (statsPromise) return statsPromise;
+    statsPromise = (async () => {
+      try { state.stats = await api(gurl('/stats?groups=0')); } catch (_) {}
+      updateHeader();
+      if ($('#status-list') && !$('#status-list').children.length) renderSidebar();
+      else renderTagList();
+      updateSidebarCounts();
+    })().finally(() => { statsPromise = null; });
+    return statsPromise;
   }
 
   async function loadTags() {
@@ -609,7 +614,7 @@
 
   async function refreshActivity() {
     try {
-      const data = await api(gurl('/activity'));
+      const data = await api(gurl('/activity?include_stats=0'));
       const knownPhotos = (state.stats && state.stats.photos) || (state.photo && state.photo.stats);
       state.activity = data;
       state.stats = data.stats || state.stats;
@@ -765,7 +770,15 @@
   // --------------------------------------------------------------------- hub
   async function renderHubView() {
     let stats = state.stats || {};
-    try { stats = await api('/stats'); state.stats = stats; } catch (_) {}
+    // 分区总览的全量统计很重：先用已有数据把页面画出来，后台再补一次。
+    if (!Object.keys(stats.by_group || {}).length && !state.hubStatsLoading) {
+      state.hubStatsLoading = true;
+      api('/stats').then((full) => {
+        state.stats = full;
+        state.hubStatsLoading = false;
+        if (state.route.name === 'hub') renderHubView();
+      }).catch(() => { state.hubStatsLoading = false; });
+    }
     const byGroup = stats.by_group || {};
     const byModule = stats.by_module || {};
     const cards = GROUPS.map((g) => {
@@ -3525,7 +3538,7 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.9')}" readonly></div>
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.10')}" readonly></div>
                 <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
                 <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
               </div>
@@ -6259,7 +6272,7 @@
         if (mod) setGroup(mod.group);
         state.module = r.module;
       }
-      await loadStats();
+      loadStats();
       await loadLibrary();
     } else if (r.name === 'drama') {
       await loadDetail(r.id);
@@ -6288,7 +6301,7 @@
       const scope = r.photo_scope || 'all';
       state.photo.scope = scope;
       state.photo.state = scope;
-      await loadStats();
+      loadStats();
       await renderPhotosView();
     } else if (r.name === 'scans') {
       await renderScansView();
@@ -6312,7 +6325,8 @@
       if (mod) setGroup(mod.group);
       state.module = state.route.module;
     }
-    await Promise.all([loadStats(), loadTags(), loadHealth()]);
+    await Promise.all([loadTags(), loadHealth()]);
+    loadStats();
     updateNotifications();
     renderSidebar();
     await render();

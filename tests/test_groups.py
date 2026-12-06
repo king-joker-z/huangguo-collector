@@ -120,6 +120,9 @@ class ModuleGroupTests(unittest.TestCase):
             self.assertEqual(film["status"]["none"], 1)
             self.assertEqual(film["by_module"], {"film_x": 1})
             self.assertEqual(film["by_group"]["duanju"], 1)
+            quick = self.db.stats(ttl=0, group="film", include_groups=False)
+            self.assertEqual(quick["by_group"], {})
+            self.assertEqual(quick["total"], 1)
             self.assertEqual([item["title"] for item in self.db.updates(10, group="film")], ["Film A"])
             self.assertEqual(
                 [item["title"] for item in self.db.list_dramas(group="film")["items"]], ["Film A"]

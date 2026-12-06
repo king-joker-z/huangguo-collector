@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from typing import Any, Iterable
 
 from .db import Database, json_dumps, now_str
@@ -89,6 +91,9 @@ def _tags(value: Any) -> list[str]:
 class PhotoStore:
     def __init__(self, db: Database) -> None:
         self.db = db
+        self._stats_lock = threading.Lock()
+        self._stats_build_lock = threading.Lock()
+        self._stats_cache: tuple[float, dict] = (0.0, {})
         with db.lock:
             db.conn.executescript(PHOTO_SCHEMA)
             db.conn.commit()
@@ -131,9 +136,13 @@ class PhotoStore:
     def categories(self, include_disabled: bool = False) -> list[dict]:
         where = "" if include_disabled else "WHERE c.enabled=1"
         rows = self.db.query(
-            f"""SELECT c.*,
-                       (SELECT COUNT(*) FROM photo_sets s WHERE s.category_key=c.key) AS sets_count
-                FROM photo_categories c {where}
+            f"""SELECT c.*, COALESCE(s.n, 0) AS sets_count
+                FROM photo_categories c
+                LEFT JOIN (
+                    SELECT category_key, COUNT(*) AS n
+                    FROM photo_sets GROUP BY category_key
+                ) s ON s.category_key=c.key
+                {where}
                 ORDER BY c.sort, c.label"""
         )
         out = [dict(row) for row in rows]
@@ -423,7 +432,25 @@ class PhotoStore:
         )
         return [{"name": str(row["name"]), "count": int(row["count"])} for row in rows]
 
-    def stats(self, source: str = "xiuren") -> dict:
+    def stats(self, source: str = "xiuren", ttl: float = 0.0) -> dict:
+        if ttl > 0:
+            with self._stats_lock:
+                cached_at, cached = self._stats_cache
+                if cached and time.monotonic() - cached_at < ttl:
+                    return dict(cached)
+        with self._stats_build_lock:
+            now = time.monotonic()
+            if ttl > 0:
+                with self._stats_lock:
+                    cached_at, cached = self._stats_cache
+                    if cached and now - cached_at < ttl:
+                        return dict(cached)
+            data = self._stats_uncached(source)
+            with self._stats_lock:
+                self._stats_cache = (now, dict(data))
+            return data
+
+    def _stats_uncached(self, source: str) -> dict:
         row = self.db.query_one(
             """SELECT COUNT(*) AS total,
                       SUM(CASE WHEN state='done' THEN 1 ELSE 0 END) AS done,

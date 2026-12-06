@@ -196,26 +196,28 @@ def site_check(source: str = "huangguo", group: str = ""):
 
 
 @router.get("/stats")
-def stats(group: str = ""):
-    data = db.stats(ttl=0, group=group)
+def stats(group: str = "", groups: int = 1):
+    data = db.stats(ttl=10, group=group, include_groups=bool(groups))
     data["scan"] = scan.status()
     data["tasks"] = downloads.summary(group=group)
     data["subtitles"] = subtitles.status()
-    data["photos"] = photos.store.stats()
+    data["photos"] = photos.store.stats(ttl=10)
     return ok(**data)
 
 
 @router.get("/activity")
-def activity(group: str = ""):
-    return ok(
+def activity(group: str = "", include_stats: int = 1):
+    payload = dict(
         scan=scan.status(),
         tasks=downloads.active(group=group),
         summary=downloads.summary(group=group),
         covers=covers.status(),
         translate=title_translate.status(),
-        stats=db.stats(group=group),
         group=group,
     )
+    if include_stats:
+        payload["stats"] = db.stats(ttl=10, group=group, include_groups=False)
+    return ok(**payload)
 
 
 @router.get("/task-center")
@@ -227,7 +229,7 @@ def task_center(group: str = ""):
     jobs_rows = jobs.list(limit=30)
     active_jobs = [j for j in jobs_rows if j.get("state") in ("queued", "running")]
     photo_jobs = photos.status()
-    photo_stats = photos.store.stats()
+    photo_stats = photos.store.stats(ttl=10)
     return ok(
         group=group,
         summary={
@@ -1469,7 +1471,7 @@ def photo_categories():
         items=items,
         tree=_photo_tree(items),
         tags=photos.store.tags(),
-        stats=photos.store.stats(),
+        stats=photos.store.stats(ttl=10),
         source="xiuren",
         site="https://www.xiurenai.com/",
     )
@@ -1477,11 +1479,13 @@ def photo_categories():
 
 @router.get("/photos/status")
 def photo_status():
+    status = photos.status()
+    stats = status.get("stats") or photos.store.stats(ttl=10)
     return ok(
-        jobs=photos.status(),
-        stats=photos.store.stats(),
+        jobs=status,
+        stats=stats,
         tags=photos.store.tags(),
-        categories=len(photos.store.categories()),
+        categories=int(stats.get("categories") or 0),
         root=str(photos.root),
     )
 
@@ -1574,7 +1578,7 @@ def photo_list(
         favorite=bool(favorite), sort=sort, page=page, per_page=per_page,
     )
     data["items"] = [_photo_item(item) for item in data["items"]]
-    data["stats"] = photos.store.stats()
+    data["stats"] = photos.store.stats(ttl=10)
     return ok(**data)
 
 

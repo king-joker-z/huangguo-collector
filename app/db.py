@@ -1872,9 +1872,23 @@ class Database:
             item["tags"] = tag_map.get(item["id"], [])
         return items
 
-    def stats(self, ttl: float = 2.0, group: str = "") -> dict:
+    def stats(self, ttl: float = 2.0, group: str = "", include_groups: bool = True) -> dict:
+        # 写真分区只有 photo_* 表，没有剧集；不要为了零行去扫 6 万条 dramas。
+        if group == "photo":
+            return {
+                "total": 0, "group": "photo", "by_module": {}, "by_group": {},
+                "by_source": {}, "duplicates": 0, "cross_listed": 0,
+                "status": {"all": 0, "downloading": 0, "done": 0, "partial": 0,
+                           "none": 0, "update": 0, "favorite": 0, "subscribed": 0},
+                "done": 0, "partial": 0, "updates": 0, "episodes_done": 0,
+                "episodes_total": 0, "total_ep_sum": 0, "storage_bytes": 0,
+                "active_tasks": 0, "subscriptions": 0, "subscription_updates": 0,
+                "last_scraped_at": "", "years": [], "site_tags": [],
+            }
         table = self._scope_table(group)
         cache_key = group or "*"
+        if not include_groups:
+            cache_key += "|nogroups"
         now_mono = time.monotonic()
         if ttl > 0:
             with self._stats_lock:
@@ -1900,14 +1914,15 @@ class Database:
         for module_key, meta in MODULES.items():
             group_modules_map.setdefault(str(meta.get("group") or "duanju"), []).append(module_key)
         group_totals: dict[str, int] = {}
-        for group_key, group_modules in group_modules_map.items():
-            placeholders = ",".join("?" for _ in group_modules)
-            row = self.query_one(
-                "SELECT COUNT(DISTINCT d.id) AS n FROM visible_dramas d, "
-                f"json_each(d.modules_json) jm WHERE jm.value IN ({placeholders})",
-                group_modules,
-            )
-            group_totals[group_key] = int(row["n"]) if row else 0
+        if include_groups:
+            for group_key, group_modules in group_modules_map.items():
+                placeholders = ",".join("?" for _ in group_modules)
+                row = self.query_one(
+                    "SELECT COUNT(DISTINCT d.id) AS n FROM visible_dramas d, "
+                    f"json_each(d.modules_json) jm WHERE jm.value IN ({placeholders})",
+                    group_modules,
+                )
+                group_totals[group_key] = int(row["n"]) if row else 0
         status_row = self.query_one(
             f"""SELECT
                  COALESCE(SUM(CASE WHEN active_tasks>0 THEN 1 ELSE 0 END),0) AS downloading,
