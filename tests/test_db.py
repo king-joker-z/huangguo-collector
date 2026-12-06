@@ -29,6 +29,39 @@ class DatabaseStatsTests(unittest.TestCase):
         second = self.db.stats(ttl=10)
         self.assertEqual(second["status"]["all"], 0)
 
+    def test_drama_modules_mirror_follows_raw_writes(self):
+        """分区镜像表由触发器维护：任何写入路径都不会漏掉，否则分区会静默丢剧。"""
+        db = self.db
+        db.execute(
+            "INSERT INTO dramas(site_id,module,modules_json,source,title_key,title,url,"
+            "created_at,updated_at) VALUES('s1','duanju','[\"duanju\",\"manju\"]','x','k','t','u','n','n')"
+        )
+        drama_id = int(db.query_one("SELECT id FROM dramas WHERE site_id='s1'")["id"])
+        self.assertEqual(
+            {r["module"] for r in db.query(
+                "SELECT module FROM drama_modules WHERE drama_id=?", (drama_id,))},
+            {"duanju", "manju"},
+        )
+        db.execute("UPDATE dramas SET modules_json='[\"oumei\"]' WHERE id=?", (drama_id,))
+        self.assertEqual(
+            [r["module"] for r in db.query(
+                "SELECT module FROM drama_modules WHERE drama_id=?", (drama_id,))],
+            ["oumei"],
+        )
+        # modules_json 为空时退回 module 列
+        db.execute("UPDATE dramas SET modules_json='', module='xiezhen' WHERE id=?", (drama_id,))
+        self.assertEqual(
+            [r["module"] for r in db.query(
+                "SELECT module FROM drama_modules WHERE drama_id=?", (drama_id,))],
+            ["xiezhen"],
+        )
+
+    def test_subtitle_job_has_state_id_index_without_duplicate_pair_index(self):
+        names = {row["name"] for row in self.db.query("PRAGMA index_list('subtitle_jobs')")}
+        self.assertIn("idx_subtitle_jobs_state_id", names)
+        # (drama_id, ep) 已由 UNIQUE 自带索引承担，不应再有重复的手工索引
+        self.assertNotIn("idx_subtitle_jobs_drama_ep", names)
+
     def test_indexes_for_hot_paths(self):
         names = {
             row["name"] for row in self.db.query("PRAGMA index_list('episodes')")

@@ -603,6 +603,62 @@ class ManagerTests(unittest.TestCase):
         self.manager.enqueue_episode(self.drama_id, 1, str(self.video))
         self.assertEqual(len(self.manager.pending_episodes()), 0)
 
+    def test_bulk_enqueue_scans_each_folder_once(self):
+        """批量入队不能按集数扫描目录：几千集时每集两次 stat 会把接口拖到超时。"""
+        for n in range(2, 41):
+            video = self.video.parent / f"Show.S01E{n:02d}.mp4"
+            video.write_bytes(b"fake")
+            self.db.execute(
+                "INSERT INTO episodes(drama_id,ep,state,file_path,duration) VALUES(?,?, 'done',?,120)",
+                (self.drama_id, n, str(video)),
+            )
+        calls = []
+        real_scandir = subtitles.os.scandir
+
+        def counting_scandir(path):
+            calls.append(str(path))
+            return real_scandir(path)
+
+        with mock.patch.object(subtitles.os, "scandir", counting_scandir):
+            rows = self.manager.pending_episodes()
+            self.assertEqual(len(rows), 40)
+            self.assertEqual(len(calls), 1, "同一个目录只应列举一次")
+            queued, _ = self.manager.enqueue()
+        self.assertEqual(queued, 40)
+        self.assertEqual(self.db.subtitle_counts()["queued"], 40)
+        # 再点一次：全部已在队列，不应重复入队
+        again, _ = self.manager.enqueue()
+        self.assertEqual(again, 0)
+        self.assertEqual(self.db.subtitle_counts()["queued"], 40)
+
+    def test_pending_count_sql_matches_exact_when_consistent(self):
+        """纯 SQL 计数（轮询用）与逐集检查的口径在数据一致时应完全相等。"""
+        for n in range(2, 11):
+            video = self.video.parent / f"Show.S01E{n:02d}.mp4"
+            video.write_bytes(b"fake")
+            self.db.execute(
+                "INSERT INTO episodes(drama_id,ep,state,file_path,duration) VALUES(?,?, 'done',?,120)",
+                (self.drama_id, n, str(video)),
+            )
+        self.assertEqual(self.db.subtitle_pending_count(), len(self.manager.pending_episodes()))
+        self.manager.enqueue()
+        self.assertEqual(self.db.subtitle_pending_count(), 0)
+        self.assertEqual(len(self.manager.pending_episodes()), 0)
+
+    def test_bulk_enqueue_does_not_requeue_running_job(self):
+        """批量入队走 ON CONFLICT：正在跑的任务不能被重置回 queued，否则同一集会被反复重做。"""
+        job_id = self.db.enqueue_subtitle_job(self.drama_id, 1, str(self.video))
+        self.assertTrue(job_id)
+        row = self.db.query_one("SELECT id FROM subtitle_jobs WHERE drama_id=? AND ep=1",
+                               (self.drama_id,))
+        self.db.update_subtitle_job(int(row["id"]), state="running")
+        queued = self.db.enqueue_subtitle_jobs([(self.drama_id, 1, str(self.video))])
+        self.assertEqual(queued, 0)
+        self.assertEqual(
+            self.db.query_one("SELECT state FROM subtitle_jobs WHERE id=?", (int(row["id"]),))["state"],
+            "running",
+        )
+
     def test_retry_moves_failed_back_to_queue(self):
         self.manager.enqueue_episode(self.drama_id, 1, str(self.video))
         job_id = int(self.db.next_queued_subtitle_job()["id"])
