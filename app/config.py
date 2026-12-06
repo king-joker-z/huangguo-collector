@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "1.15.11"
+VERSION = "1.15.12"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -236,6 +236,7 @@ DEFAULT_SETTINGS = {
     "photo_batch_limit": "30",     # 未勾选具体套图时，单次批量采集上限
     "photo_auto_collect_limit": "50",  # 扫描后自动入队的上限，避免一次排几千本
     "photo_scan_exclude": "",       # 定时/全量扫描排除的分类 key，逗号分隔
+    "photo_hide_categories": "",     # 写真分类树/列表不展示的分类 key，逗号分隔；不影响文件
 }
 
 

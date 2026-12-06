@@ -131,6 +131,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     UNIQUE(drama_id, ep)
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state);
+CREATE INDEX IF NOT EXISTS idx_tasks_state_drama ON tasks(state, drama_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_drama_state ON tasks(drama_id, state);
 CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks(updated_at DESC);
 
@@ -341,6 +342,7 @@ def ordered_modules(modules: Any) -> list[str]:
 class Database:
     def __init__(self, path=DB_PATH) -> None:
         self.lock = threading.RLock()
+        self._scope_views: set[str] = set()
         self._stats_lock = threading.Lock()
         self._stats_cache: dict[str, tuple[float, dict]] = {}
         self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=60)
@@ -1828,13 +1830,17 @@ class Database:
         """按分区建立临时视图，统计与列表查询共用同一套隔离口径。
 
         视图名按分区固定（scoped_<group>），内容由 MODULES 配置决定；
-        重复创建是幂等的，避免每次查询都重建。
+        进程内只建一次，避免每次任务列表/统计都 DROP+CREATE 临时视图。
         """
         if not group:
             return "visible_dramas"
         name = "scoped_" + (re.sub(r"\W+", "_", group).strip("_") or "group")
+        if name in self._scope_views:
+            return name
         modules = modules_in_group(group)
         with self.lock:
+            if name in self._scope_views:
+                return name
             self.conn.execute(f"DROP VIEW IF EXISTS {name}")
             if not modules:
                 self.conn.execute(
@@ -1848,6 +1854,7 @@ class Database:
                     f"WHERE jm.value IN ({values}))"
                 )
             self.conn.commit()
+            self._scope_views.add(name)
         return name
 
     def scope_table(self, group: str) -> str:

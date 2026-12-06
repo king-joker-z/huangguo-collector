@@ -35,7 +35,7 @@ class PhotoManager:
         self.db = db
         self.settings = settings
         self.store = PhotoStore(db)
-        self.store.recover_interrupted()
+        self.store.recover_pending()
         self.scraper = scraper or XiurenPhotoScraper(settings)
         self.lock = threading.RLock()
         self.queue: list[int] = []
@@ -53,6 +53,32 @@ class PhotoManager:
         self.tag_job = self._job("同步写真标签")
         self.cover_dir = COVERS_DIR / "photos"
         self.cover_dir.mkdir(parents=True, exist_ok=True)
+        self._restore_pending()
+
+    def _restore_pending(self) -> None:
+        """把上次进程留下的下载/合并队列恢复出来，避免重启后要用户重新添加。"""
+        queued = self.store.list_ids_by_state("queued")
+        merging = self.store.list_ids_by_state("merging")
+        if queued:
+            self.queue = queued
+            self.collect_job = self._job("采集写真套图")
+            self.collect_job.update(
+                state="running", total=len(queued), started_at=now_str(),
+                current=f"已恢复下载队列：{len(queued)} 本",
+            )
+            self.worker = threading.Thread(target=self._collect_worker, name="photo-collect", daemon=True)
+            self.worker.start()
+            logger.info("恢复写真下载队列 %d 本", len(queued))
+        if merging:
+            self.merge_queue = merging
+            self.merge_job = self._job("合并写真 PDF")
+            self.merge_job.update(
+                state="running", total=len(merging), started_at=now_str(),
+                current=f"已恢复合并队列：{len(merging)} 本",
+            )
+            self.merge_worker = threading.Thread(target=self._merge_worker, name="photo-merge", daemon=True)
+            self.merge_worker.start()
+            logger.info("恢复写真合并队列 %d 本", len(merging))
 
     @staticmethod
     def _job(name: str) -> dict:
@@ -88,7 +114,7 @@ class PhotoManager:
                 "queue": len(self.queue),
                 "merge_queue": len(self.merge_queue),
                 "root": str(self.root),
-                "stats": self.store.stats(ttl=10),
+                "stats": self.photo_stats(ttl=10),
             }
 
     def busy(self) -> bool:
@@ -139,6 +165,24 @@ class PhotoManager:
         )
         thread.start()
         return True, "已开始扫描写真分类"
+
+    def hidden_categories(self) -> set[str]:
+        """写真页和设置里不展示的分类；隐藏一级分组会连同子分类一起隐藏。"""
+        raw = self.settings.get("photo_hide_categories", "", group="photo") or ""
+        values = raw if isinstance(raw, (list, tuple, set)) else str(raw).replace("\n", ",").replace("，", ",").split(",")
+        keys = {str(item).strip() for item in values if str(item).strip()}
+        if keys:
+            cats = self.store.category_relations()
+            for item in cats:
+                if str(item.get("key")) in keys and item.get("kind") == "group":
+                    keys.update(
+                        str(child.get("key")) for child in cats
+                        if str(child.get("parent_key") or "") == str(item.get("key"))
+                    )
+        return keys
+
+    def photo_stats(self, ttl: float = 10.0) -> dict:
+        return self.store.stats(ttl=ttl, exclude_categories=self.hidden_categories())
 
     def _scan_excluded(self, exclude: list[str] | None = None,
                        expand_groups: bool = False) -> set[str]:
@@ -349,6 +393,7 @@ class PhotoManager:
                     continue
                 if set_id not in self.queue:
                     self.queue.append(int(set_id))
+                    self.store.update_set(set_id, state="queued", error="")
                     added += 1
             if not added:
                 return False, "这些套图已经在下载或合并队列中"
@@ -672,6 +717,11 @@ class PhotoManager:
 
     def stop_collect(self) -> None:
         with self.lock:
+            for set_id in self.queue:
+                try:
+                    self.store.update_set(set_id, state="partial", error="已停止，等待重新采集")
+                except Exception:
+                    logger.exception("停止写真队列时更新下载状态失败 id=%s", set_id)
             self.queue.clear()
             # 未开始合并的套图退回“部分合成”，避免状态永远停在 merging。
             for set_id in self.merge_queue:

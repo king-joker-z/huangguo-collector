@@ -93,9 +93,9 @@ class PhotoStore:
         self.db = db
         self._stats_lock = threading.Lock()
         self._stats_build_lock = threading.Lock()
-        self._stats_cache: tuple[float, dict] = (0.0, {})
+        self._stats_cache: tuple[float, dict, tuple[str, ...]] = (0.0, {}, ())
         self._tags_lock = threading.Lock()
-        self._tags_cache: tuple[float, list[dict]] = (0.0, [])
+        self._tags_cache: tuple[float, list[dict], tuple[str, ...]] = (0.0, [], ())
         with db.lock:
             db.conn.executescript(PHOTO_SCHEMA)
             db.conn.commit()
@@ -158,6 +158,13 @@ class PhotoStore:
             if not item.get("parent_key"):
                 item["sets_count"] = max(int(item.get("sets_count") or 0), children.get(str(item["key"]), 0))
         return out
+
+    def category_relations(self) -> list[dict]:
+        """只取分类层级，不带套图计数；用于隐藏分组展开等高频路径。"""
+        rows = self.db.query(
+            "SELECT key,parent_key,kind FROM photo_categories WHERE enabled=1 ORDER BY sort,label"
+        )
+        return [dict(row) for row in rows]
 
     def category(self, key: str) -> dict | None:
         row = self.db.query_one("SELECT * FROM photo_categories WHERE key=?", (key,))
@@ -295,7 +302,7 @@ class PhotoStore:
             params.extend([like, like, like])
         if state and state != "all":
             if state == "pending":
-                where.append("s.state IN ('new','partial','failed')")
+                where.append("s.state IN ('new','queued','partial','failed')")
             elif state == "undone":
                 where.append("s.state != 'done'")
             elif state == "downloading":
@@ -404,6 +411,22 @@ class PhotoStore:
         )
         return int(cur.rowcount or 0)
 
+    def recover_pending(self) -> int:
+        """进程重启后把中断的下载放回排队；合并中的保留给合并队列恢复。"""
+        cur = self.db.execute(
+            "UPDATE photo_sets SET state='queued',error='',updated_at=? WHERE state='downloading'",
+            (now_str(),),
+        )
+        return int(cur.rowcount or 0)
+
+    def list_ids_by_state(self, state: str, limit: int = 0) -> list[int]:
+        sql = "SELECT id FROM photo_sets WHERE state=? ORDER BY updated_at,id"
+        params: list[Any] = [state]
+        if limit:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        return [int(row["id"]) for row in self.db.query(sql, params)]
+
     def update_set(self, set_id: int, **fields: Any) -> None:
         allowed = {
             "category_key", "category_label", "title", "url", "cover_url", "cover_path",
@@ -428,63 +451,84 @@ class PhotoStore:
         if "tags" in fields:
             self.invalidate_tags()
 
-    def tags(self, source: str = "xiuren", limit: int = 300, ttl: float = 0.0) -> list[dict]:
+    def tags(self, source: str = "xiuren", limit: int = 300, ttl: float = 0.0,
+             exclude_categories: list[str] | set[str] | None = None) -> list[dict]:
+        exclude = tuple(sorted({str(item) for item in (exclude_categories or []) if str(item)}))
         if ttl > 0:
             with self._tags_lock:
-                cached_at, cached = self._tags_cache
-                if cached_at and time.monotonic() - cached_at < ttl:
+                cached_at, cached, cached_key = self._tags_cache
+                if cached_at and cached_key == exclude and time.monotonic() - cached_at < ttl:
                     return [dict(item) for item in cached]
+        where = ["s.source=?", "jt.value<>''"]
+        params: list[Any] = [source]
+        if exclude:
+            where.append(f"s.category_key NOT IN ({','.join('?' for _ in exclude)})")
+            params.extend(exclude)
+        params.append(int(limit))
         rows = self.db.query(
-            """SELECT jt.value AS name, COUNT(*) AS count
+            f"""SELECT jt.value AS name, COUNT(*) AS count
                FROM photo_sets s, json_each(CASE WHEN s.tags_json='' THEN '[]' ELSE s.tags_json END) jt
-               WHERE s.source=? AND jt.value<>''
+               WHERE {' AND '.join(where)}
                GROUP BY jt.value ORDER BY count DESC, name LIMIT ?""",
-            (source, int(limit)),
+            params,
         )
         data = [{"name": str(row["name"]), "count": int(row["count"])} for row in rows]
         with self._tags_lock:
-            self._tags_cache = (time.monotonic(), [dict(item) for item in data])
+            self._tags_cache = (time.monotonic(), [dict(item) for item in data], exclude)
         return data
 
     def invalidate_tags(self) -> None:
         with self._tags_lock:
-            self._tags_cache = (0.0, [])
+            self._tags_cache = (0.0, [], ())
 
-    def stats(self, source: str = "xiuren", ttl: float = 0.0) -> dict:
+    def stats(self, source: str = "xiuren", ttl: float = 0.0,
+              exclude_categories: list[str] | set[str] | None = None) -> dict:
+        exclude = tuple(sorted({str(item) for item in (exclude_categories or []) if str(item)}))
         if ttl > 0:
             with self._stats_lock:
-                cached_at, cached = self._stats_cache
-                if cached and time.monotonic() - cached_at < ttl:
+                cached_at, cached, cached_key = self._stats_cache
+                if cached_at and cached_key == exclude and time.monotonic() - cached_at < ttl:
                     return dict(cached)
         with self._stats_build_lock:
             now = time.monotonic()
             if ttl > 0:
                 with self._stats_lock:
-                    cached_at, cached = self._stats_cache
-                    if cached and now - cached_at < ttl:
+                    cached_at, cached, cached_key = self._stats_cache
+                    if cached_at and cached_key == exclude and now - cached_at < ttl:
                         return dict(cached)
-            data = self._stats_uncached(source)
+            data = self._stats_uncached(source, exclude)
             with self._stats_lock:
-                self._stats_cache = (now, dict(data))
+                self._stats_cache = (now, dict(data), exclude)
             return data
 
-    def _stats_uncached(self, source: str) -> dict:
+    def _stats_uncached(self, source: str, exclude: tuple[str, ...] = ()) -> dict:
+        where = ["source=?"]
+        params: list[Any] = [source]
+        if exclude:
+            where.append(f"category_key NOT IN ({','.join('?' for _ in exclude)})")
+            params.extend(exclude)
         row = self.db.query_one(
-            """SELECT COUNT(*) AS total,
+            f"""SELECT COUNT(*) AS total,
                       SUM(CASE WHEN state='done' THEN 1 ELSE 0 END) AS done,
-                      SUM(CASE WHEN state IN ('new','partial','failed') THEN 1 ELSE 0 END) AS pending,
+                      SUM(CASE WHEN state IN ('new','queued','partial','failed') THEN 1 ELSE 0 END) AS pending,
                       SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END) AS failed,
+                      SUM(CASE WHEN state='queued' THEN 1 ELSE 0 END) AS queued,
                       SUM(CASE WHEN state='downloading' THEN 1 ELSE 0 END) AS downloading,
                       SUM(CASE WHEN state='merging' THEN 1 ELSE 0 END) AS merging,
                       COALESCE(SUM(total_images),0) AS images,
                       COALESCE(SUM(pdf_size),0) AS pdf_bytes
-               FROM photo_sets WHERE source=?""",
-            (source,),
+               FROM photo_sets WHERE {' AND '.join(where)}""",
+            params,
         )
-        data = {key: int(row[key] or 0) for key in ("total", "done", "pending", "failed", "downloading", "merging", "images", "pdf_bytes")}
+        data = {key: int(row[key] or 0) for key in ("total", "done", "pending", "failed", "queued", "downloading", "merging", "images", "pdf_bytes")}
         data["downloading"] += data.get("merging", 0)
         data["undone"] = max(0, data["total"] - data["done"])
+        cat_where = ["source=?", "enabled=1"]
+        cat_params: list[Any] = [source]
+        if exclude:
+            cat_where.append(f"key NOT IN ({','.join('?' for _ in exclude)})")
+            cat_params.extend(exclude)
         data["categories"] = int(self.db.query_one(
-            "SELECT COUNT(*) AS n FROM photo_categories WHERE source=? AND enabled=1", (source,)
+            f"SELECT COUNT(*) AS n FROM photo_categories WHERE {' AND '.join(cat_where)}", cat_params
         )["n"])
         return data

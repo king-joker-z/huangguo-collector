@@ -500,7 +500,7 @@
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
       else {
         const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
-        $('#health-text').textContent = `v${state.health.version || '1.15.11'} · ${tail}`;
+        $('#health-text').textContent = `v${state.health.version || '1.15.12'} · ${tail}`;
       }
     }
   }
@@ -1440,7 +1440,7 @@
     return state.queue;
   }
 
-  function queueParams(tab) {
+  function queueParams(tab, compact = false) {
     const q = queueState();
     const params = new URLSearchParams({
       limit: String(q.pageSize),
@@ -1448,9 +1448,18 @@
       q: q.q,
       sort: q.sort,
     });
+    if (compact) params.set('compact', '1');
     if (state.group) params.set('group', state.group);
     if (tab !== 'done') params.set('state', QUEUE_TAB_STATE[tab] || 'all');
     return params.toString();
+  }
+
+  function queueTabTotal(tab) {
+    const c = queueState().counts || {};
+    if (tab === 'failed') return Number(c.failed) || 0;
+    if (tab === 'all') return Number(c.all) || 0;
+    if (tab === 'done') return queueDoneTotal();
+    return (Number(c.downloading) || 0) + (Number(c.queued) || 0) + (Number(c.paused) || 0);
   }
 
   // ------------------------------------------------------------ 资产体检
@@ -1875,8 +1884,9 @@
     const q = queueState();
     const token = ++queueToken;
     try {
-      const res = await api(`/${q.tab === 'done' ? 'history' : 'tasks'}?${queueParams(q.tab)}`);
+      const res = await api(`/${q.tab === 'done' ? 'history' : 'tasks'}?${queueParams(q.tab, !initial)}`);
       if (token !== queueToken) return;
+      if (res.total == null) res.total = queueTabTotal(q.tab);
       applyQueueData(res);
       if (initial || !$('#queue-list')) renderQueueShell();
       else { renderQueueList(); updateQueueTiles(); }
@@ -1894,12 +1904,12 @@
     const q = queueState();
     const isDone = q.tab === 'done';
     q.items = (isDone ? res.items : res.tasks) || [];
-    q.total = Number(res.total) || 0;
+    if (res.total != null) q.total = Number(res.total) || 0;
     if (isDone) {
       state.history = q.items;
     } else {
-      q.counts = res.counts || {};
-      q.summary = res.summary || q.summary || {};
+      if (res.counts) q.counts = res.counts || {};
+      if (res.summary) q.summary = res.summary || {};
       state.tasks = q.items;
     }
     q.rendered = queueSignature(q.items);
@@ -2590,7 +2600,7 @@
     { key: 'failed', label: '失败' },
     { key: 'favorite', label: '收藏' },
   ];
-  const PHOTO_STATE_LABEL = { new: '未合成', downloading: '下载中', merging: '合并中', done: '已合成', failed: '合成失败', partial: '部分合成' };
+  const PHOTO_STATE_LABEL = { new: '未合成', queued: '排队中', downloading: '下载中', merging: '合并中', done: '已合成', failed: '合成失败', partial: '部分合成' };
   let photoTimer = null;
 
   function photoSynthSwitchHTML(stats = {}) {
@@ -2712,8 +2722,9 @@
     const selected = p.selected.has(Number(item.id));
     const stateKey = String(item.state || 'new');
     const synthesized = stateKey === 'done' && !!item.pdf_url;
-    const busyState = stateKey === 'downloading' || stateKey === 'merging';
+    const busyState = stateKey === 'queued' || stateKey === 'downloading' || stateKey === 'merging';
     const stateText = synthesized ? '已下载合成'
+      : stateKey === 'queued' ? '排队中'
       : stateKey === 'downloading' ? '下载中'
       : stateKey === 'merging' ? '合并中'
       : stateKey === 'failed' ? '合成失败' : '未下载合成';
@@ -2730,7 +2741,7 @@
       : '';
     const synthLine = `<div class="photo-synth-line ${synthesized ? 'ok' : 'miss'}">
       <span>${synthesized ? '✓ 已下载合成' : '○ 未下载合成'}</span>
-      <em>${synthesized ? (pdfMeta || 'PDF 可打开') : (stateKey === 'downloading' ? '正在下载图片' : stateKey === 'merging' ? '图片已下完，正在合并 PDF' : (item.error ? h(item.error).slice(0, 26) : '等待采集'))}</em>
+      <em>${synthesized ? (pdfMeta || 'PDF 可打开') : (stateKey === 'queued' ? '已加入队列，等待下载' : stateKey === 'downloading' ? '正在下载图片' : stateKey === 'merging' ? '图片已下完，正在合并 PDF' : (item.error ? h(item.error).slice(0, 26) : '等待采集'))}</em>
     </div>`;
     return `<article class="photo-card ${selected ? 'selected' : ''}" data-photo-id="${item.id}">
       <label class="photo-check"><input type="checkbox" data-photo-check="${item.id}" ${selected ? 'checked' : ''}></label>
@@ -3429,10 +3440,11 @@
     const rootHelp = `${rootBase || '全局下载目录'}${subClean ? '/' + subClean : ''}/分类/标题.pdf`;
     let photoCats = [];
     try {
-      const catRes = await api('/photos/categories');
+      const catRes = await api('/photos/categories?include_hidden=1');
       photoCats = (catRes.items || []).filter((item) => item.kind !== 'external');
     } catch (_) {}
     const excluded = new Set(String(s.photo_scan_exclude || '').split(',').map((item) => item.trim()).filter(Boolean));
+    const hiddenCats = new Set(String(s.photo_hide_categories || '').split(',').map((item) => item.trim()).filter(Boolean));
     $('#view').innerHTML = `
       <div class="page-head set-head">
         <div class="ph-main">
@@ -3519,6 +3531,12 @@
                   </div>
                   <div class="help">勾选后，写真定时任务和全量扫描会跳过这些分类；勾选一级分组会排除其下所有子分类。手动扫描弹窗里明确勾选的分类不受影响。已保存 <b id="photo-exclude-saved">${excluded.size}</b> 个，当前勾选 <b id="photo-exclude-count">${excluded.size}</b> 个，修改后点右上角保存生效。</div>
                 </div>
+                <div class="field span2"><label>不展示分类</label>
+                  <div class="photo-scan-cats" style="max-height:240px">
+                    ${photoCats.length ? photoCats.map((item) => `<label class="check-card ${item.kind === 'group' ? 'group' : ''}"><input type="checkbox" data-photo-hide value="${h(item.key)}" ${hiddenCats.has(String(item.key)) ? 'checked' : ''}><span class="name">${h(item.label)}</span><span class="desc">${item.kind === 'group' ? '整组隐藏' : '不展示'}</span></label>`).join('') : '<div class="help">还没有分类数据，先到写真页点「刷新分类」。</div>'}
+                  </div>
+                  <div class="help">只影响写真页的分类树、套图列表、标签和统计，不会删除已下载文件，也不会停止定时采集。勾选一级分组会连同子分类一起隐藏。已保存 <b id="photo-hide-saved">${hiddenCats.size}</b> 个，当前勾选 <b id="photo-hide-count">${hiddenCats.size}</b> 个。</div>
+                </div>
                 <div class="field"><label>保留原图</label>
                   <select data-setting="photo_keep_images">
                     <option value="0" ${String(s.photo_keep_images || '0') === '0' ? 'selected' : ''}>关闭（生成 PDF 后删除）</option>
@@ -3560,7 +3578,7 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.11')}" readonly></div>
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.12')}" readonly></div>
                 <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
                 <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
               </div>
@@ -3885,6 +3903,11 @@
       if ($('#set-savebar')) markSettingsDirty(true);
       const count = $('#photo-exclude-count');
       if (count) count.textContent = String($$('[data-photo-exclude]:checked').length);
+    }
+    if (event.target.matches('[data-photo-hide]')) {
+      if ($('#set-savebar')) markSettingsDirty(true);
+      const count = $('#photo-hide-count');
+      if (count) count.textContent = String($$('[data-photo-hide]:checked').length);
     }
     if (event.target.id === 'saved-view-select') {
       const index = Number(event.target.value);
@@ -5886,7 +5909,11 @@
         if (q.tab === tab) break;
         q.tab = tab;
         q.page = 1;
-        await loadQueuePage(true);
+        // 先切选中态和列表骨架，再等接口；不整页重绘，避免切「进行中/失败」时闪一下。
+        updateQueueTiles();
+        const list = $('#queue-list');
+        if (list) list.innerHTML = '<div class="empty-line">加载中…</div>';
+        await loadQueuePage(false);
         break;
       }
       case 'q-page': {
@@ -6015,12 +6042,20 @@
         if (excludeBoxes.length) {
           payload.photo_scan_exclude = excludeBoxes.filter((box) => box.checked).map((box) => box.value).join(',');
         }
+        const hideBoxes = $$('[data-photo-hide]');
+        if (hideBoxes.length) {
+          payload.photo_hide_categories = hideBoxes.filter((box) => box.checked).map((box) => box.value).join(',');
+        }
         try {
           await api(gurl('/settings'), { method: 'PUT', body: payload });
           const restart = 'concurrency' in payload || 'site_concurrency' in payload;
           if (excludeBoxes.length) {
             const saved = $('#photo-exclude-saved');
             if (saved) saved.textContent = String(excludeBoxes.filter((box) => box.checked).length);
+          }
+          if (hideBoxes.length) {
+            const saved = $('#photo-hide-saved');
+            if (saved) saved.textContent = String(hideBoxes.filter((box) => box.checked).length);
           }
           toast(restart ? '设置已保存，下载并发重启后生效' : '设置已保存', 'ok');
           markSettingsDirty(false);

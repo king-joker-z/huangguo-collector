@@ -30,6 +30,14 @@ def _pdf_text(value: str) -> bytes:
         return f"<FEFF{hexed}>".encode("ascii")
 
 
+def _page_geometry(width: int, height: int) -> tuple[float, float]:
+    landscape = width > height
+    max_w = (A4_PORTRAIT[1] if landscape else A4_PORTRAIT[0]) - MARGIN * 2
+    max_h = (A4_PORTRAIT[0] if landscape else A4_PORTRAIT[1]) - MARGIN * 2
+    scale = min(max_w / width, max_h / height, 1.0)
+    return max(1.0, width * scale), max(1.0, height * scale)
+
+
 def _page_jpeg(image: Image.Image, quality: int, dpi: float = DPI) -> tuple[bytes, float, float, int, int]:
     # 只有带 EXIF 旋转标记时才复制像素；普通 JPEG 直接复用。
     if image.getexif().get(274, 1) not in (0, 1):
@@ -41,12 +49,7 @@ def _page_jpeg(image: Image.Image, quality: int, dpi: float = DPI) -> tuple[byte
     width, height = image.size
     if width <= 0 or height <= 0:
         raise ValueError("图片尺寸为 0")
-    landscape = width > height
-    max_w = (A4_PORTRAIT[1] if landscape else A4_PORTRAIT[0]) - MARGIN * 2
-    max_h = (A4_PORTRAIT[0] if landscape else A4_PORTRAIT[1]) - MARGIN * 2
-    scale = min(max_w / width, max_h / height, 1.0)
-    page_w = max(1.0, width * scale)
-    page_h = max(1.0, height * scale)
+    page_w, page_h = _page_geometry(width, height)
     # PDF 内按 dpi 取样，但不放大原图。
     px_w = max(1, min(width, int(page_w / 72.0 * dpi)))
     px_h = max(1, min(height, int(page_h / 72.0 * dpi)))
@@ -68,10 +71,29 @@ def make_pdf(image_paths: list[str | Path], out_path: str | Path, title: str = "
     parts: list[tuple[bytes, float, float, int, int]] = []
     try:
         total = len(paths)
+        quality = max(40, min(int(quality or 82), 95))
+        target_dpi = max(72, min(int(dpi or 150), 240))
         for index, path in enumerate(paths, 1):
             with Image.open(path) as image:
+                width, height = image.size
+                orientation = image.getexif().get(274, 1)
+                # 原始 JPEG 已经接近目标分辨率时直接嵌入，不再解码/缩放/重编码。
+                raw = path.stat().st_size
+                if (
+                    image.format == "JPEG" and image.mode == "RGB"
+                    and orientation in (0, 1)
+                    and quality >= 78 and target_dpi >= 150
+                    and width * height <= 4_200_000 and raw <= 1_500_000
+                ):
+                    data = path.read_bytes()
+                    if data.startswith(b"\xff\xd8"):
+                        page_w, page_h = _page_geometry(width, height)
+                        parts.append((data, page_w, page_h, width, height))
+                        if progress:
+                            progress(index, total)
+                        continue
                 image.load()
-                parts.append(_page_jpeg(image, quality, dpi=max(72, min(int(dpi or 150), 240))))
+                parts.append(_page_jpeg(image, quality, target_dpi))
             if progress:
                 progress(index, total)
     except Exception as exc:

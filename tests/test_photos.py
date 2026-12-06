@@ -168,6 +168,36 @@ class PhotoManagerTests(unittest.TestCase):
             self.assertEqual(len(ids), 2)
             db.conn.close()
 
+    def test_hidden_categories_filter_tree_list_tags_and_stats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "photo.db")
+            settings = Settings(db)
+            manager = PhotoManager(db, settings, scraper=FakeXiuren())
+            manager.store.replace_categories([
+                {"key": "grp", "label": "组", "kind": "group", "sort": 1},
+                {"key": "grp-a", "label": "A", "parent_key": "grp", "kind": "leaf", "sort": 2},
+                {"key": "grp-b", "label": "B", "parent_key": "grp", "kind": "leaf", "sort": 3},
+                {"key": "other", "label": "其他", "kind": "leaf", "sort": 4},
+            ])
+            for index, key in enumerate(["grp-a", "grp-b", "other"]):
+                manager.store.upsert_set({
+                    "site_id": f"set/{key}", "title": key, "url": f"https://example.test/{key}",
+                    "tags": ["标签"] if key == "grp-a" else ["别的"],
+                }, key, key)
+            settings.update({"photo_hide_categories": "grp"}, group="photo")
+            hidden = manager.hidden_categories()
+            self.assertEqual(hidden, {"grp", "grp-a", "grp-b"})
+            visible = [item for item in manager.store.categories() if item["key"] not in hidden]
+            self.assertEqual([item["key"] for item in visible], ["other"])
+            data = manager.store.list_sets(exclude_categories=hidden)
+            self.assertEqual(data["total"], 1)
+            self.assertEqual(data["items"][0]["category_key"], "other")
+            self.assertEqual([item["name"] for item in manager.store.tags(exclude_categories=hidden)], ["别的"])
+            stats = manager.photo_stats()
+            self.assertEqual(stats["total"], 1)
+            self.assertEqual(stats["categories"], 1)
+            db.conn.close()
+
     def test_full_scan_respects_excluded_categories(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -246,6 +276,37 @@ class PhotoManagerTests(unittest.TestCase):
             self.assertGreaterEqual(fake.max_active, 2)
             for set_id in ids:
                 self.assertEqual(manager.store.get_set(set_id)["state"], "done")
+            db.conn.close()
+
+    def test_queued_downloads_survive_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = Database(root / "photo.db")
+            settings = Settings(db)
+            settings.update({"download_root": str(root / "lib"), "photo_set_concurrency": "1"})
+            settings.reload()
+            fake = FakeXiuren()
+            manager = PhotoManager(db, settings, scraper=fake)
+            manager.cover_dir = root / "covers"
+            manager.cover_dir.mkdir(parents=True, exist_ok=True)
+            ids = []
+            for i in range(2):
+                set_id, _ = manager.store.upsert_set({
+                    "site_id": f"set/{i}", "title": f"测试套图 {i}",
+                    "url": f"https://example.test/set/{i}",
+                    "cover_url": "https://example.test/cover.jpg",
+                    "published_at": "2026-12-01", "tags": [], "total_images": 3,
+                }, "jigou-xingyan", "星颜社")
+                manager.store.update_set(set_id, state="queued")
+                ids.append(set_id)
+
+            restarted = PhotoManager(db, settings, scraper=fake)
+            restarted.cover_dir = root / "covers"
+            self.assertEqual(restarted.status()["collect"]["state"], "running")
+            self.assertTrue(wait_until(lambda: restarted.status()["merge"]["state"] == "done", timeout=20))
+            for set_id in ids:
+                self.assertEqual(restarted.store.get_set(set_id)["state"], "done")
+            time.sleep(0.2)
             db.conn.close()
 
     def test_scan_exclude_merges_global_and_task_values(self):

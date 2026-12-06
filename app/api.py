@@ -201,7 +201,7 @@ def stats(group: str = "", groups: int = 1):
     data["scan"] = scan.status()
     data["tasks"] = downloads.summary(group=group)
     data["subtitles"] = subtitles.status()
-    data["photos"] = photos.store.stats(ttl=10)
+    data["photos"] = photos.photo_stats(ttl=10)
     return ok(**data)
 
 
@@ -229,7 +229,7 @@ def task_center(group: str = ""):
     jobs_rows = jobs.list(limit=30)
     active_jobs = [j for j in jobs_rows if j.get("state") in ("queued", "running")]
     photo_jobs = photos.status()
-    photo_stats = photos.store.stats(ttl=10)
+    photo_stats = photos.photo_stats(ttl=10)
     return ok(
         group=group,
         summary={
@@ -1178,12 +1178,16 @@ def update_settings(payload: dict = Body(...), group: str = ""):
 # ---------------------------------------------------------------------- tasks
 @router.get("/tasks")
 def tasks(state: str = "all", limit: int = 300, group: str = "", offset: int = 0,
-          q: str = "", sort: str = "auto"):
+          q: str = "", sort: str = "auto", compact: int = 0):
     states = None if state == "all" else [s for s in state.split(",") if s]
     limit = max(1, min(int(limit or 50), 1000))
     offset = max(0, int(offset or 0))
+    items = db.list_tasks(states, limit, group=group, offset=offset, q=q, sort=sort)
+    if compact:
+        # 内部切 tab 时只取列表；总数由前端用已有 counts 推算，避免每次全表计数。
+        return ok(tasks=items, total=None, counts=None, summary=None, limit=limit, offset=offset, group=group)
     return ok(
-        tasks=db.list_tasks(states, limit, group=group, offset=offset, q=q, sort=sort),
+        tasks=items,
         total=db.count_tasks(states, group=group, q=q),
         counts=db.task_state_counts(group=group),
         summary=downloads.summary(group=group),
@@ -1464,17 +1468,19 @@ def _photo_tree(items: list[dict]) -> list[dict]:
 
 
 @router.get("/photos/categories")
-def photo_categories():
+def photo_categories(include_hidden: int = Query(0)):
     try:
         photos.ensure_nav()
     except Exception:
         pass
-    items = photos.store.categories()
+    hidden = set() if include_hidden else photos.hidden_categories()
+    items = [item for item in photos.store.categories() if str(item.get("key")) not in hidden]
     return ok(
         items=items,
         tree=_photo_tree(items),
-        tags=photos.store.tags(ttl=60),
-        stats=photos.store.stats(ttl=10),
+        tags=photos.store.tags(ttl=60, exclude_categories=hidden),
+        stats=photos.photo_stats(ttl=10),
+        hidden=sorted(hidden),
         source="xiuren",
         site="https://www.xiurenai.com/",
     )
@@ -1483,12 +1489,14 @@ def photo_categories():
 @router.get("/photos/status")
 def photo_status():
     status = photos.status()
-    stats = status.get("stats") or photos.store.stats(ttl=10)
+    hidden = photos.hidden_categories()
+    stats = status.get("stats") or photos.photo_stats(ttl=10)
     return ok(
         jobs=status,
         stats=stats,
-        tags=photos.store.tags(ttl=60),
+        tags=photos.store.tags(ttl=60, exclude_categories=hidden),
         categories=int(stats.get("categories") or 0),
+        hidden=sorted(hidden),
         root=str(photos.root),
     )
 
@@ -1536,7 +1544,7 @@ def photo_tags_sync(payload: dict = Body(default={})):
 
 @router.get("/photos/tags")
 def photo_tags():
-    return ok(items=photos.store.tags(ttl=10))
+    return ok(items=photos.store.tags(ttl=10, exclude_categories=photos.hidden_categories()))
 
 
 @router.post("/photos/collect")
@@ -1579,9 +1587,10 @@ def photo_list(
     data = photos.store.list_sets(
         category=category, tag=tag, q=q, state=state,
         favorite=bool(favorite), sort=sort, page=page, per_page=per_page,
+        exclude_categories=list(photos.hidden_categories()),
     )
     data["items"] = [_photo_item(item) for item in data["items"]]
-    data["stats"] = photos.store.stats(ttl=10)
+    data["stats"] = photos.photo_stats(ttl=10)
     return ok(**data)
 
 
