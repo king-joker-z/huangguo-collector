@@ -478,7 +478,7 @@
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
       else {
         const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
-        $('#health-text').textContent = `v${state.health.version || '1.15.4'} · ${tail}`;
+        $('#health-text').textContent = `v${state.health.version || '1.15.5'} · ${tail}`;
       }
     }
   }
@@ -2495,7 +2495,7 @@
         </div></div>
         <label class="checkbox-line" style="margin-bottom:8px"><input type="checkbox" id="sched-details" ${current.details ? 'checked' : ''}> ${state.group === 'photo' ? '同步详情与标签（写真采集必需，用于按标签筛选）' : '同步详情与分集（自动下载必需）'}</label>
         <label class="checkbox-line"><input type="checkbox" id="sched-enabled" ${current.enabled ? 'checked' : ''}> 创建后立即启用</label>
-        <div class="scan-note" style="margin-top:12px">${state.group === 'photo' ? '写真定时任务只扫最新 1 页，扫描完成后自动入队新套图（最多 50 本），生成 PDF 后删除原图。写真任务需要单独创建，不能和短剧/欧美模块混排。' : '定时任务执行的是全量扫库（最新 + 热播 + 精选 / 演员订阅），会按订阅设置自动下载新集。'}</div>
+        <div class="scan-note" style="margin-top:12px">${state.group === 'photo' ? '写真定时任务只扫最新 1 页，扫描完成后自动入队新套图（最多 50 本），生成 PDF 后删除原图。可在写真设置 → 采集 →「每日全量扫描排除分类」里跳过不想下载的分类。写真任务需要单独创建，不能和短剧/欧美模块混排。' : '定时任务执行的是全量扫库（最新 + 热播 + 精选 / 演员订阅），会按订阅设置自动下载新集。'}</div>
       </div>
       <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="sched-save">保存</button></div>
     `, { wide: true });
@@ -3311,6 +3311,12 @@
     const rootBase = rootVal.replace(/[\\/]+$/, '');
     const subClean = subdirVal.replace(/^[\\/]+|[\\/]+$/g, '');
     const rootHelp = `${rootBase || '全局下载目录'}${subClean ? '/' + subClean : ''}/分类/标题.pdf`;
+    let photoCats = [];
+    try {
+      const catRes = await api('/photos/categories');
+      photoCats = (catRes.items || []).filter((item) => item.kind !== 'external');
+    } catch (_) {}
+    const excluded = new Set(String(s.photo_scan_exclude || '').split(',').map((item) => item.trim()).filter(Boolean));
     $('#view').innerHTML = `
       <div class="page-head set-head">
         <div class="ph-main">
@@ -3383,6 +3389,12 @@
                   <input type="number" min="0" max="500" step="1" data-setting="photo_auto_collect_limit" value="${h(s.photo_auto_collect_limit || '50')}">
                   <div class="help">0 = 不自动入队。</div>
                 </div>
+                <div class="field span2"><label>每日全量扫描排除分类</label>
+                  <div class="photo-scan-cats" style="max-height:240px">
+                    ${photoCats.length ? photoCats.map((item) => `<label class="check-card ${item.kind === 'group' ? 'group' : ''}"><input type="checkbox" data-photo-exclude value="${h(item.key)}" ${excluded.has(String(item.key)) ? 'checked' : ''}><span class="name">${h(item.label)}</span><span class="desc">${item.kind === 'group' ? '整组' : h(item.key)}</span></label>`).join('') : '<div class="help">还没有分类数据，先到写真页点「刷新分类」。</div>'}
+                  </div>
+                  <div class="help">勾选后，写真定时任务和全量扫描会跳过这些分类；勾选一级分组会排除其下所有子分类。手动扫描弹窗里明确勾选的分类不受影响。已保存 <b id="photo-exclude-saved">${excluded.size}</b> 个，当前勾选 <b id="photo-exclude-count">${excluded.size}</b> 个，修改后点右上角保存生效。</div>
+                </div>
                 <div class="field"><label>保留原图</label>
                   <select data-setting="photo_keep_images">
                     <option value="0" ${String(s.photo_keep_images || '0') === '0' ? 'selected' : ''}>关闭（生成 PDF 后删除）</option>
@@ -3420,7 +3432,7 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.4')}" readonly></div>
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.5')}" readonly></div>
                 <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
                 <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
               </div>
@@ -3741,6 +3753,11 @@
   });
   document.addEventListener('change', (event) => {
     if (event.target.matches('[data-setting]') && $('#set-savebar')) markSettingsDirty(true);
+    if (event.target.matches('[data-photo-exclude]')) {
+      if ($('#set-savebar')) markSettingsDirty(true);
+      const count = $('#photo-exclude-count');
+      if (count) count.textContent = String($$('[data-photo-exclude]:checked').length);
+    }
     if (event.target.id === 'saved-view-select') {
       const index = Number(event.target.value);
       const row = readSavedViews()[index];
@@ -5864,9 +5881,17 @@
         const payload = {};
         $$('[data-setting]').forEach((input) => { payload[input.dataset.setting] = input.value; });
         $$('[data-switch]').forEach((btn) => { payload[btn.dataset.switch] = btn.classList.contains('on') ? '1' : '0'; });
+        const excludeBoxes = $$('[data-photo-exclude]');
+        if (excludeBoxes.length) {
+          payload.photo_scan_exclude = excludeBoxes.filter((box) => box.checked).map((box) => box.value).join(',');
+        }
         try {
           await api(gurl('/settings'), { method: 'PUT', body: payload });
           const restart = 'concurrency' in payload || 'site_concurrency' in payload;
+          if (excludeBoxes.length) {
+            const saved = $('#photo-exclude-saved');
+            if (saved) saved.textContent = String(excludeBoxes.filter((box) => box.checked).length);
+          }
           toast(restart ? '设置已保存，下载并发重启后生效' : '设置已保存', 'ok');
           markSettingsDirty(false);
           loadStats();

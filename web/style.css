@@ -1837,6 +1837,8 @@ body.modal-open { overflow: hidden; }
 .photo-page.on { border-color: transparent; background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #fff; }
 .photo-scan-cats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; max-height: 300px; overflow: auto; padding-right: 4px; }
 .photo-scan-cats .check-card { min-width: 0; }
+.photo-scan-cats .check-card.group { border-color: rgba(255, 92, 122, .22); background: rgba(255, 92, 122, .035); }
+.photo-scan-cats .check-card.group .name { font-weight: 600; }
 .photo-scan-cats .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 @media (max-width: 900px) {

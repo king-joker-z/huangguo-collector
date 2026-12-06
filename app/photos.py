@@ -111,7 +111,8 @@ class PhotoManager:
     # ------------------------------------------------------------------ scan
     def start_scan(self, categories: list[str] | None = None, pages: int = 0,
                    details: bool = False, auto_collect: bool = False,
-                   incremental: bool = False) -> tuple[bool, str]:
+                   incremental: bool = False,
+                   exclude: list[str] | None = None) -> tuple[bool, str]:
         with self.lock:
             if self.scan_job["state"] == "running":
                 return False, "写真扫描已在进行中"
@@ -119,23 +120,59 @@ class PhotoManager:
             self.scan_job = self._job("扫描写真分类")
             self.scan_job.update(state="running", started_at=now_str())
         thread = threading.Thread(
-            target=self._scan_worker, args=(categories or [], pages, details, auto_collect, incremental),
+            target=self._scan_worker,
+            args=(categories or [], pages, details, auto_collect, incremental, exclude),
             name="photo-scan", daemon=True,
         )
         thread.start()
         return True, "已开始扫描写真分类"
 
+    def _scan_excluded(self, exclude: list[str] | None = None,
+                       expand_groups: bool = False) -> set[str]:
+        """全量扫描要跳过的分类；显式传 categories 时不受这里影响。"""
+        if exclude is None:
+            raw = self.settings.get("photo_scan_exclude", "", group="photo") or ""
+            if isinstance(raw, (list, tuple, set)):
+                values = raw
+            else:
+                values = str(raw).replace("\n", ",").replace("，", ",").split(",")
+            exclude = list(values)
+        keys = {str(item).strip() for item in exclude if str(item).strip()}
+        if expand_groups and keys:
+            cats = self.store.categories()
+            for item in cats:
+                if str(item.get("key")) in keys and item.get("kind") == "group":
+                    keys.update(
+                        str(child.get("key")) for child in cats
+                        if str(child.get("parent_key") or "") == str(item.get("key"))
+                    )
+        return keys
+
     def _scan_worker(self, categories: list[str], pages: int, details: bool,
-                     auto_collect: bool, incremental: bool) -> None:
+                     auto_collect: bool, incremental: bool,
+                     exclude: list[str] | None = None) -> None:
         job = self.scan_job
         new_ids: list[int] = []
         try:
             self.ensure_nav()
             leaves = self.store.leaf_categories(categories)
+            skipped = 0
+            if not categories:
+                excluded = self._scan_excluded(exclude)
+                if excluded:
+                    before = len(leaves)
+                    leaves = [
+                        cat for cat in leaves
+                        if str(cat.get("key")) not in excluded
+                        and str(cat.get("parent_key") or "") not in excluded
+                    ]
+                    skipped = before - len(leaves)
             with self.lock:
                 job["total"] = len(leaves)
             if not leaves:
-                raise XiurenError("没有可扫描的分类")
+                raise XiurenError("排除分类后没有可扫描的分类")
+            if skipped:
+                self._log(job, f"已跳过 {skipped} 个排除分类")
             max_pages = int(pages or self.settings.get_int("photo_max_pages", 0, group="photo") or 0)
             if incremental and not max_pages:
                 max_pages = 1
@@ -181,7 +218,13 @@ class PhotoManager:
             self._log(job, f"扫描完成：{job['found']} 本，新增 {job['new']} 本")
             if auto_collect:
                 limit = max(0, self.settings.get_int("photo_auto_collect_limit", 50, group="photo"))
-                ids = self.store.collect_ids(filters={"state": "new"}, limit=limit)
+                filters = {"state": "new"}
+                if not categories:
+                    excluded = self._scan_excluded(exclude, expand_groups=True)
+                    if excluded:
+                        # 已排除的分类不再自动入队，避免“排除了还在下”。
+                        filters["exclude_categories"] = sorted(excluded)
+                ids = self.store.collect_ids(filters=filters, limit=limit)
                 if ids:
                     started, message = self.start_collect(ids=ids)
                     self._log(job, f"扫描完成，自动入队 {len(ids)} 本：{message}")

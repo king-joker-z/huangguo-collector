@@ -261,6 +261,7 @@ class PhotoStore:
         page: int = 1,
         per_page: int = 36,
         favorite: bool = False,
+        exclude_categories: list[str] | None = None,
     ) -> dict:
         where = ["1=1"]
         params: list[Any] = []
@@ -268,6 +269,12 @@ class PhotoStore:
             # 选中一级分组时包含其下所有子分类
             where.append("(s.category_key=? OR s.category_key IN (SELECT key FROM photo_categories WHERE parent_key=?))")
             params.extend([category, category])
+        exclude = [str(item).strip() for item in (exclude_categories or []) if str(item).strip()]
+        if isinstance(exclude_categories, str):
+            exclude = [item.strip() for item in exclude_categories.split(",") if item.strip()]
+        if exclude:
+            where.append(f"s.category_key NOT IN ({','.join('?' * len(exclude))})")
+            params.extend(exclude)
         if tag:
             where.append("EXISTS (SELECT 1 FROM json_each(CASE WHEN s.tags_json='' THEN '[]' ELSE s.tags_json END) jt WHERE jt.value=?)")
             params.append(tag)
@@ -327,6 +334,7 @@ class PhotoStore:
                     continue
             return clean[: int(limit)] if limit else clean
         filters = filters or {}
+        exclude_categories = filters.get("exclude_categories") or []
         data = self.list_sets(
             category=str(filters.get("category") or ""),
             tag=str(filters.get("tag") or ""),
@@ -336,6 +344,7 @@ class PhotoStore:
             page=1,
             per_page=200,
             favorite=bool(filters.get("favorite")),
+            exclude_categories=exclude_categories,
         )
         out = [int(item["id"]) for item in data["items"]]
         # 超过 200 条时继续翻页，保证“当前筛选全部采集”不是只采第一页。
@@ -346,6 +355,7 @@ class PhotoStore:
                 q=str(filters.get("q") or ""), state=str(filters.get("state") or "pending"),
                 sort=str(filters.get("sort") or "updated"), page=page, per_page=200,
                 favorite=bool(filters.get("favorite")),
+                exclude_categories=exclude_categories,
             )
             if not more["items"]:
                 break

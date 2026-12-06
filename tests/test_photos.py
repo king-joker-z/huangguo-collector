@@ -26,6 +26,8 @@ class FakeXiuren:
         return [
             {"key": "jigou", "parent_key": "", "label": "秀人旗下", "url": "/jigou", "kind": "group", "sort": 0},
             {"key": "jigou-xingyan", "parent_key": "jigou", "label": "星颜社", "url": "/jigou/xingyan", "kind": "channel", "sort": 1},
+            {"key": "jigou-other", "parent_key": "jigou", "label": "其他机构", "url": "/jigou/other", "kind": "channel", "sort": 2},
+            {"key": "girls", "parent_key": "", "label": "网络美女", "url": "/girls", "kind": "channel", "sort": 3},
         ]
 
     def fetch_listing(self, url: str, page: int = 1):
@@ -135,6 +137,65 @@ class PhotoManagerTests(unittest.TestCase):
             self.assertEqual(len(ids), 2)
             ids = manager.store.collect_ids(filters={"state": "undone"}, limit=0)
             self.assertEqual(len(ids), 2)
+            db.conn.close()
+
+    def test_full_scan_respects_excluded_categories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = Database(root / "photo.db")
+            settings = Settings(db)
+            settings.update({"photo_scan_exclude": "jigou-other"}, group="photo")
+            fake = FakeXiuren()
+            manager = PhotoManager(db, settings, scraper=fake)
+            manager.cover_dir = root / "covers"
+            manager.cover_dir.mkdir(parents=True, exist_ok=True)
+
+            started, _ = manager.start_scan(categories=[], pages=1, details=False)
+            self.assertTrue(started)
+            self.assertTrue(wait_until(lambda: manager.status()["scan"]["state"] == "done"))
+            listed = [call[1] for call in fake.calls if call[0] == "list"]
+            self.assertEqual(listed, ["/jigou/xingyan", "/girls"])
+
+            # 手动明确选中的分类优先，不被排除设置挡住。
+            fake.calls.clear()
+            started, _ = manager.start_scan(categories=["jigou-other"], pages=1, details=False)
+            self.assertTrue(started)
+            self.assertTrue(wait_until(lambda: manager.status()["scan"]["state"] == "done"))
+            listed = [call[1] for call in fake.calls if call[0] == "list"]
+            self.assertEqual(listed, ["/jigou/other"])
+            db.conn.close()
+
+    def test_full_scan_can_exclude_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = Database(root / "photo.db")
+            settings = Settings(db)
+            settings.update({"photo_scan_exclude": "jigou"}, group="photo")
+            fake = FakeXiuren()
+            manager = PhotoManager(db, settings, scraper=fake)
+            manager.cover_dir = root / "covers"
+            manager.cover_dir.mkdir(parents=True, exist_ok=True)
+
+            started, _ = manager.start_scan(categories=[], pages=1, details=False)
+            self.assertTrue(started)
+            self.assertTrue(wait_until(lambda: manager.status()["scan"]["state"] == "done"))
+            listed = [call[1] for call in fake.calls if call[0] == "list"]
+            self.assertEqual(listed, ["/girls"])
+            expanded = manager._scan_excluded(["jigou"], expand_groups=True)
+            self.assertIn("jigou-xingyan", expanded)
+            self.assertIn("jigou-other", expanded)
+            db.conn.close()
+
+    def test_collect_ids_can_exclude_categories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "photo.db")
+            manager = PhotoManager(db, Settings(db), scraper=FakeXiuren())
+            first, _ = manager.store.upsert_set({"site_id": "set/a", "title": "保留分类"}, "jigou-xingyan", "星颜社")
+            manager.store.upsert_set({"site_id": "set/b", "title": "排除分类"}, "jigou-other", "其他机构")
+            ids = manager.store.collect_ids(
+                filters={"state": "new", "exclude_categories": ["jigou-other"]}, limit=0
+            )
+            self.assertEqual(ids, [first])
             db.conn.close()
 
     def test_photo_root_is_group_scoped(self):
