@@ -2461,7 +2461,7 @@
   function creatorCard(item) {
     const quality = item.quality || '';
     const avatar = item.avatar
-      ? `<img class="creator-avatar" src="${h(item.avatar)}" alt="" onerror="this.style.display='none'">`
+      ? `<img class="creator-avatar" src="${h(item.avatar)}" alt="${h(item.name || '演员头像')}" loading="lazy" onerror="this.style.display='none'">`
       : `<div class="creator-avatar creator-avatar-empty">${h((item.name || '?').trim().charAt(0).toUpperCase())}</div>`;
     const lastScan = item.last_scan_at
       ? `上次采集 ${shortTime(item.last_scan_at)}${Number(item.last_new_count) ? ` · 新增 ${item.last_new_count} 部` : ''}`
