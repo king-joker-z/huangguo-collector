@@ -72,6 +72,8 @@
     year: 0,
     actor: '',
     actorOptions: [],
+    hubOverview: null,
+    hubLoading: false,
     sort: 'updated',
     page: 1,
     per_page: 36,
@@ -122,6 +124,7 @@
       q: '',
       state: 'all',
       scope: 'all',
+      catsOpen: false,
       sort: 'published',
       selected: new Set(),
       job: null,
@@ -440,10 +443,13 @@
     const activeTasks = ((state.activity && state.activity.summary) || {}).downloading || 0;
     const queuedTasks = ((state.activity && state.activity.summary) || {}).queued || 0;
     const busyTasks = activeTasks + queuedTasks;
-    $('#nav-tasks').textContent = busyTasks;
+    // 写真模式下的「采集队列」显示写真自己的排队数，不能复用短剧任务计数。
+    const photoQueue = Number(photoStats.queued) || 0;
+    const taskBadge = photoMode ? (photoQueue || Number(photoStats.downloading) || 0) : busyTasks;
+    $('#nav-tasks').textContent = taskBadge || '';
     if ($('#nav-downloads')) $('#nav-downloads').textContent = busyTasks || '';
     if ($('#bnav-tasks')) $('#bnav-tasks').textContent = busyTasks || '';
-    if ($('#bnav-photo-tasks')) $('#bnav-photo-tasks').textContent = photoStats.downloading || '';
+    if ($('#bnav-photo-tasks')) $('#bnav-photo-tasks').textContent = (photoQueue || Number(photoStats.downloading) || 0) || '';
     $('#nav-subs').textContent = s.subscriptions || 0;
     if ($('#nav-photos')) $('#nav-photos').textContent = photoStats.total || '';
     if ($('#nav-photo-undone')) $('#nav-photo-undone').textContent = photoStats.undone || '';
@@ -500,7 +506,7 @@
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
       else {
         const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
-        $('#health-text').textContent = `v${state.health.version || '1.15.14'} · ${tail}`;
+        $('#health-text').textContent = `v${state.health.version || '1.15.15'} · ${tail}`;
       }
     }
   }
@@ -513,7 +519,13 @@
       link.style.display = groups.includes(state.group) ? '' : 'none';
     });
     if ($('#btn-filter')) $('#btn-filter').style.display = photoMode ? 'none' : '';
-    if ($('#search-input')) $('#search-input').placeholder = photoMode ? '搜索套图标题 / 标签…' : '搜索标题 / 标签 / 站点 ID…';
+    if ($('#btn-scan')) $('#btn-scan').style.display = photoMode ? 'none' : '';
+    if ($('#search-input')) {
+      const compact = window.matchMedia('(max-width: 620px)').matches;
+      $('#search-input').placeholder = photoMode
+        ? (compact ? '搜索套图…' : '搜索套图标题 / 标签…')
+        : (compact ? '搜索标题…' : '搜索标题 / 标签 / 站点 ID…');
+    }
     if ($('#module-head')) $('#module-head').classList.toggle('hidden', photoMode);
     if ($('#module-list')) $('#module-list').classList.toggle('hidden', photoMode);
     if ($('#nav-primary-label')) $('#nav-primary-label').textContent = photoMode ? '写真' : '导航';
@@ -769,16 +781,20 @@
 
   // --------------------------------------------------------------------- hub
   async function renderHubView() {
-    let stats = state.stats || {};
-    // 分区总览的全量统计很重：先用已有数据把页面画出来，后台再补一次。
-    if (!Object.keys(stats.by_group || {}).length && !state.hubStatsLoading) {
-      state.hubStatsLoading = true;
-      api('/stats').then((full) => {
-        state.stats = full;
-        state.hubStatsLoading = false;
+    if (!state.hubOverview && !state.hubLoading) {
+      state.hubLoading = true;
+      api('/overview').then((full) => {
+        state.hubOverview = full || {};
+        state.hubLoading = false;
         if (state.route.name === 'hub') renderHubView();
-      }).catch(() => { state.hubStatsLoading = false; });
+      }).catch(() => {
+        state.hubLoading = false;
+        state.hubOverview = { by_group: {}, by_module: {}, last_scraped_at: '' };
+        if (state.route.name === 'hub') renderHubView();
+      });
     }
+    const stats = state.hubOverview || {};
+    const loading = !state.hubOverview;
     const byGroup = stats.by_group || {};
     const byModule = stats.by_module || {};
     const cards = GROUPS.map((g) => {
@@ -786,15 +802,15 @@
       const total = byGroup[g.key] || 0;
       const isCurrent = state.group === g.key;
       const modChips = mods.length
-        ? mods.map((m) => `<span class="hub-mod">${h(m.icon || '▶')} ${h(m.label)} <i>${byModule[m.key] || 0}</i></span>`).join('')
+        ? mods.map((m) => `<span class="hub-mod">${h(m.icon || '▶')} ${h(m.label)} <i>${loading ? '—' : (m.key === 'xr' ? (byGroup.photo || 0) : (byModule[m.key] || 0))}</i></span>`).join('')
         : '<span class="hub-mod muted">尚未接入模块</span>';
-      return `<div class="hub-card ${isCurrent ? 'is-current' : ''} ${total ? '' : 'is-empty'}">
+      return `<div class="hub-card ${isCurrent ? 'is-current' : ''} ${!loading && !total ? 'is-empty' : ''}">
         <div class="hub-glyph">${h(g.icon || '▶')}</div>
         <div class="hub-body">
-          <h2>${h(g.label)}<span class="hub-badge">${total} 部</span></h2>
+          <h2>${h(g.label)}<span class="hub-badge">${loading ? '读取中…' : `${total} 部`}</span></h2>
           <p>${h(g.desc || '')}</p>
           <div class="hub-mods">${modChips}</div>
-          <div class="hub-meta">${stats.last_scraped_at ? `最近采集 ${shortTime(stats.last_scraped_at)}` : '尚未采集'}</div>
+          <div class="hub-meta">${loading ? '正在读取分区统计…' : (stats.last_scraped_at ? `最近采集 ${shortTime(stats.last_scraped_at)}` : '尚未采集')}</div>
         </div>
         <div class="hub-acts"><button class="btn ${isCurrent ? '' : 'pri'}" data-action="enter-group" data-group="${h(g.key)}">${isCurrent ? '当前分区' : '进入'}</button></div>
       </div>`;
@@ -814,9 +830,43 @@
   }
 
   // ----------------------------------------------------------------- library
+  const actorOptionsCache = new Map();
+  const actorOptionsPending = new Map();
+
+  function refreshActorSlot() {
+    const slot = $('#actor-slot');
+    if (slot) slot.innerHTML = actorSelectHTML();
+  }
+
+  async function loadActorOptions() {
+    const group = state.group;
+    if (actorOptionsCache.has(group)) {
+      state.actorOptions = actorOptionsCache.get(group);
+      refreshActorSlot();
+      return;
+    }
+    let pending = actorOptionsPending.get(group);
+    if (!pending) {
+      pending = api(gurl('/actor-options'))
+        .then((res) => {
+          const items = (res && res.items) || [];
+          actorOptionsCache.set(group, items);
+          return items;
+        })
+        .catch(() => [])
+        .finally(() => actorOptionsPending.delete(group));
+      actorOptionsPending.set(group, pending);
+    }
+    const items = await pending;
+    if (state.group !== group) return;
+    state.actorOptions = items;
+    refreshActorSlot();
+  }
+
   async function loadLibrary() {
     const token = ++renderToken;
     const view = $('#view');
+    state.actorOptions = actorOptionsCache.get(state.group) || [];
     view.innerHTML = `<div class="toolbar"><div class="skeleton" style="width:90px;height:20px"></div><div class="skeleton" style="width:110px;height:32px"></div><div class="skeleton" style="width:520px;height:32px"></div></div>
       <div class="grid">${Array.from({ length: 12 }).map(() => '<div class="card"><div class="skeleton sk-cover"></div><div style="padding:10px"><div class="skeleton sk-line"></div><div class="skeleton sk-line" style="width:60%"></div></div></div>').join('')}</div>`;
     const params = new URLSearchParams({
@@ -833,17 +883,15 @@
       creator: state.actor,
     });
     try {
-      const [data, actors] = await Promise.all([
-        api(gurl('/dramas?' + params.toString())),
-        api(gurl(`/actor-options?group=${encodeURIComponent(state.group || '')}`)).catch(() => ({ items: [] })),
-      ]);
-      state.actorOptions = actors.items || [];
+      // 演员下拉不阻塞列表：它常有一两千个订阅，慢的时候要好几秒。
+      const data = await api(gurl('/dramas?' + params.toString()));
       if (token !== renderToken) return;
       state.items = data.items || [];
       state.total = data.total || 0;
       state.pages = data.pages || 1;
       state.page = data.page || 1;
       renderLibraryView();
+      loadActorOptions();
     } catch (err) {
       if (token === renderToken) view.innerHTML = emptyHTML('加载失败', err.message, '重试', 'reload');
     }
@@ -968,7 +1016,7 @@
       <select class="select" id="sort-filter">
         ${sorts.map(([key, label]) => `<option value="${key}" ${state.sort === key ? 'selected' : ''}>${label}</option>`).join('')}
       </select>
-      ${actorSelectHTML()}
+      <span id="actor-slot">${actorSelectHTML()}</span>
       <button class="toggle ${state.status === 'none' ? 'on' : ''}" data-action="toggle-unwatched"><span class="sw"></span>只看未下载</button>
       <button class="toggle ${pageAllSelected() ? 'on' : ''}" data-action="select-page"><span class="sw"></span>全选当前</button>
       <button class="btn sm ${state.filteredIds.length && state.filteredIds.every((id) => state.selected.has(id)) ? 'on' : ''}" data-action="select-filtered">${state.filteredIds.length && state.filteredIds.every((id) => state.selected.has(id)) ? '已全选筛选结果' : '全选筛选结果'}</button>
@@ -1720,7 +1768,7 @@
       const jobs = $('#pt-jobs');
       if (jobs) jobs.innerHTML = photoTaskJobRows(status.jobs || {});
       const jm = $('#pt-jobs-meta');
-      if (jm) jm.textContent = `${status.queue || 0} 本排队`;
+      if (jm) jm.textContent = `${Number((status.jobs.collect || {}).queue ?? status.queue) || 0} 本排队`;
       const ptRoot = $('#pt-root');
       if (ptRoot) ptRoot.textContent = `写真根目录：${status.root || '未知'}`;
       const activeBox = $('#pt-active');
@@ -1910,6 +1958,7 @@
     } else {
       if (res.counts) q.counts = res.counts || {};
       if (res.summary) q.summary = res.summary || {};
+      if ('fail_summary' in res) q.failSummary = res.fail_summary || null;
       state.tasks = q.items;
     }
     q.rendered = queueSignature(q.items);
@@ -1970,6 +2019,31 @@
     </button>`;
   }
 
+  function queueFailureSummaryHTML() {
+    const q = queueState();
+    if (q.tab !== 'failed' || !q.items.length) return '';
+    // 后端按错误末行聚合全部失败任务；老接口没有该字段时退回当前页聚合。
+    const summary = q.failSummary;
+    const groups = new Map();
+    if (summary && Array.isArray(summary.errors)) {
+      summary.errors.forEach((item) => groups.set(item.text, Number(item.count) || 0));
+    } else {
+      q.items.forEach((item) => {
+        const line = String(item.error || '').split('\n').map((s) => s.trim()).filter(Boolean).slice(-1)[0] || '未知错误';
+        groups.set(line, (groups.get(line) || 0) + 1);
+      });
+    }
+    const top = [...groups.entries()].sort((a, b) => b[1] - a[1]).slice(0, 2);
+    const total = Number(summary && summary.total) || Number(q.total) || q.items.length;
+    return `<div class="q-fail-summary">
+      <div class="q-fail-main">
+        <b>${total} 个失败任务</b>
+        ${top.map(([text, n], i) => `<span>${i === 0 ? '最多' : '其次'} ${n} 条：${h(String(text).slice(0, 110))}</span>`).join('')}
+      </div>
+      <div class="q-fail-note">同类错误反复出现时，先检查站点播放接口，不建议直接逐条重试。</div>
+    </div>`;
+  }
+
   function updateQueueTiles() {
     const tiles = $('#q-tiles');
     if (tiles) tiles.innerHTML = queueTilesHTML();
@@ -1977,6 +2051,8 @@
     if (bulk) bulk.innerHTML = queueBulkHTML();
     const alert = $('#q-alert');
     if (alert) alert.innerHTML = queueAlertHTML();
+    const summary = $('#q-fail-summary');
+    if (summary) summary.innerHTML = queueFailureSummaryHTML();
     updateQueueToggleLabel();
   }
 
@@ -2010,6 +2086,7 @@
         <div class="q-bulk" id="q-bulk">${queueBulkHTML()}</div>
       </div>
       <div id="q-alert">${queueAlertHTML()}</div>
+      <div id="q-fail-summary">${queueFailureSummaryHTML()}</div>
       <div class="q-list" id="queue-list"></div>
       <div class="pager" id="q-pager"></div>`;
     renderQueueList();
@@ -2062,6 +2139,8 @@
     const anchor = window.scrollY;
     list.innerHTML = html;
     if (anchor) window.scrollTo(0, anchor);
+    const summary = $('#q-fail-summary');
+    if (summary) summary.innerHTML = queueFailureSummaryHTML();
     updateQueuePager();
   }
 
@@ -2600,7 +2679,7 @@
     { key: 'failed', label: '失败' },
     { key: 'favorite', label: '收藏' },
   ];
-  const PHOTO_STATE_LABEL = { new: '未合成', queued: '排队中', downloading: '下载中', merging: '合并中', done: '已合成', failed: '合成失败', partial: '部分合成' };
+  const PHOTO_STATE_LABEL = { new: '待采集', queued: '排队中', downloading: '下载中', merging: '合并中', done: '已合成', failed: '合成失败', partial: '部分合成' };
   let photoTimer = null;
 
   function photoSynthSwitchHTML(stats = {}) {
@@ -2625,7 +2704,7 @@
       <div><b>${stats.total || 0}</b><span>套图</span></div>
       <div class="ok"><b>${stats.done || 0}</b><span>已下载合成</span></div>
       <div class="warn"><b>${stats.undone || 0}</b><span>未下载合成</span></div>
-      <div class="bad"><b>${stats.failed || 0}</b><span>失败</span></div>
+      <div class="${Number(stats.failed) ? 'bad' : ''}"><b>${stats.failed || 0}</b><span>失败</span></div>
       <div><b>${stats.images || 0}</b><span>图片</span></div>
       <div><b>${fmtBytes(stats.pdf_bytes || 0)}</b><span>PDF 体积</span></div>
     </div>${photoSynthSwitchHTML(stats)}`;
@@ -2671,13 +2750,17 @@
     }).join('');
     const root = roots.find((item) => item.key === p.category
       || (item.children || []).some((child) => child.key === p.category));
+    const currentLabel = root ? root.label : '全部分类';
     const children = root && root.children && root.children.length
       ? `<div class="photo-subcats">
           <button class="photo-sub ${p.category === root.key ? 'on' : ''}" data-action="photo-cat" data-cat="${h(root.key)}">全部 ${h(root.label)}</button>
           ${root.children.map((child) => `<button class="photo-sub ${p.category === child.key ? 'on' : ''}" data-action="photo-cat" data-cat="${h(child.key)}">${h(child.label)}<i>${child.sets_count || 0}</i></button>`).join('')}
         </div>`
       : '';
-    return `<div class="photo-cats">${all}${rootHTML}</div>${children}`;
+    return `<div class="photo-cats-wrap ${p.catsOpen ? 'open' : ''}">
+      <button class="photo-cats-toggle" data-action="photo-cats-toggle">分类筛选 <b>${h(currentLabel)}</b><span>▾</span></button>
+      <div class="photo-cats">${all}${rootHTML}</div>${children}
+    </div>`;
   }
 
   function photoFiltersHTML() {
@@ -2723,11 +2806,7 @@
     const stateKey = String(item.state || 'new');
     const synthesized = stateKey === 'done' && !!item.pdf_url;
     const busyState = stateKey === 'queued' || stateKey === 'downloading' || stateKey === 'merging';
-    const stateText = synthesized ? '已下载合成'
-      : stateKey === 'queued' ? '排队中'
-      : stateKey === 'downloading' ? '下载中'
-      : stateKey === 'merging' ? '合并中'
-      : stateKey === 'failed' ? '合成失败' : '未下载合成';
+    const stateText = synthesized ? '已合成' : (PHOTO_STATE_LABEL[stateKey] || '待采集');
     const cls = synthesized ? 'ok' : stateKey === 'failed' ? 'bad' : busyState ? 'busy' : '';
     const tags = (item.tags || []).slice(0, 3).map((tag) => `<span>${h(tag)}</span>`).join('');
     const cover = item.cover || '';
@@ -2739,10 +2818,12 @@
     const pdfMeta = synthesized
       ? [item.page_count ? `${item.page_count} 页` : '', item.pdf_size ? fmtBytes(item.pdf_size) : ''].filter(Boolean).join(' · ')
       : '';
-    const synthLine = `<div class="photo-synth-line ${synthesized ? 'ok' : 'miss'}">
-      <span>${synthesized ? '✓ 已下载合成' : '○ 未下载合成'}</span>
-      <em>${synthesized ? (item.error ? h(item.error).slice(0, 32) : (pdfMeta || 'PDF 可打开')) : (stateKey === 'queued' ? '已加入队列，等待下载' : stateKey === 'downloading' ? '正在下载图片' : stateKey === 'merging' ? '图片已下完，正在合并 PDF' : (item.error ? h(item.error).slice(0, 26) : '等待采集'))}</em>
-    </div>`;
+    const synthText = synthesized
+      ? (item.error ? h(item.error).slice(0, 36) : (pdfMeta || 'PDF 可打开'))
+      : (item.error ? h(item.error).slice(0, 30) : '');
+    const synthLine = synthText
+      ? `<div class="photo-synth-line ${synthesized ? 'ok' : 'miss'}"><em>${synthText}</em></div>`
+      : '';
     return `<article class="photo-card ${selected ? 'selected' : ''}" data-photo-id="${item.id}">
       <label class="photo-check"><input type="checkbox" data-photo-check="${item.id}" ${selected ? 'checked' : ''}></label>
       <div class="photo-cover">
@@ -2867,7 +2948,6 @@
           <div><h1>${title}</h1><p>${subtitle}</p></div>
           <div class="right">
             <button class="btn sm" data-action="photo-nav-refresh">刷新分类</button>
-            <button class="btn sm" data-action="photo-scan-open">扫描套图</button>
             <button class="btn sm pri" data-action="photo-scan-open">＋ 开始采集</button>
             ${p.scan && p.scan.state === 'running' ? '<button class="btn sm ghost" data-action="photo-scan-stop">停止扫描</button>' : ''}
           </div>
@@ -3545,13 +3625,14 @@
                   <div class="help">开启后原图放在 PDF 同目录的「标题_images」。</div>
                 </div>
               </div>
+              <div class="help" id="photo-concurrency-hint">当前总下载并发：--</div>
             </div>
           </section>
 
           <section class="panel set-card" id="set-photo-pdf">
             <div class="set-card-head">
               <div class="set-idx">3</div>
-              <div><h2>PDF</h2><p>逐张按 A4 版心缩放并转 JPEG，页数与图片数不一致会直接判失败。</p></div>
+              <div><h2>PDF</h2><p>逐张按 A4 版心缩放并转 JPEG；缺图会跳过并提示，页数按实际可用图片校验。</p></div>
             </div>
             <div class="set-card-body">
               <div class="set-grid">
@@ -3582,7 +3663,7 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.14')}" readonly></div>
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.15')}" readonly></div>
                 <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
                 <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
               </div>
@@ -3599,6 +3680,19 @@
           <p class="foot-note">写真只保存在本地。请遵守站点条款与当地法律法规，不要公开传播下载内容。</p>
         </div>
       </div>`;
+    updatePhotoConcurrencyHint();
+  }
+
+  function updatePhotoConcurrencyHint() {
+    const el = $('#photo-concurrency-hint');
+    if (!el) return;
+    const workers = Number(($('[data-setting="photo_workers"]') || {}).value) || 0;
+    const sets = Number(($('[data-setting="photo_set_concurrency"]') || {}).value) || 0;
+    const total = workers * sets;
+    el.classList.toggle('warn', total > 12);
+    el.textContent = total
+      ? `当前总下载并发：${total}（每本 ${workers} × 同时 ${sets} 本）${total > 12 ? '，偏高；Z4Pro 建议不超过 12' : ''}`
+      : '当前总下载并发：--';
   }
 
   async function renderSettingsView() {
@@ -3900,9 +3994,11 @@
   document.addEventListener('input', (event) => {
     if (event.target.matches('[data-setting]') && $('#set-savebar')) markSettingsDirty(true);
     if (event.target.matches('[data-setting="download_root"], [data-setting="photo_subdir"]')) updatePhotoPathHelp();
+    if (event.target.matches('[data-setting="photo_workers"], [data-setting="photo_set_concurrency"]')) updatePhotoConcurrencyHint();
   });
   document.addEventListener('change', (event) => {
     if (event.target.matches('[data-setting]') && $('#set-savebar')) markSettingsDirty(true);
+    if (event.target.matches('[data-setting="photo_workers"], [data-setting="photo_set_concurrency"]')) updatePhotoConcurrencyHint();
     if (event.target.matches('[data-photo-exclude]')) {
       if ($('#set-savebar')) markSettingsDirty(true);
       const count = $('#photo-exclude-count');
@@ -4781,6 +4877,12 @@
     switch (action) {
       case 'open-scan': openScanModal(); break;
       case 'open-filter': openFilterModal(); break;
+      case 'photo-cats-toggle': {
+        state.photo.catsOpen = !state.photo.catsOpen;
+        const wrap = document.querySelector('.photo-cats-wrap');
+        if (wrap) wrap.classList.toggle('open', state.photo.catsOpen);
+        break;
+      }
       case 'photo-cat': {
         const p = state.photo;
         p.category = el.dataset.cat || '';

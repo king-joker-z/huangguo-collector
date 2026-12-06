@@ -1159,6 +1159,14 @@ class Database:
         """「按演员筛选」下拉数据：博主订阅在前，再补详情页抓到的演员名。"""
         items: list[dict] = []
         seen: set[str] = set()
+        # 一次聚合出所有订阅的数量，避免对 2800+ 个订阅逐个 COUNT。
+        counts = {
+            (str(row["source"] or ""), str(row["creator_key"] or "")): int(row["n"] or 0)
+            for row in self.query(
+                "SELECT source, creator_key, COUNT(*) AS n FROM dramas "
+                "WHERE is_duplicate=0 GROUP BY source, creator_key"
+            )
+        }
         for sub in self.query(
             "SELECT source,creator_key,name FROM creator_subs ORDER BY id"
         ):
@@ -1168,15 +1176,10 @@ class Database:
             label = str(sub["name"] or key).strip() or key
             if label.lower() in seen:
                 continue
-            row = self.query_one(
-                "SELECT COUNT(*) AS n FROM dramas WHERE source=? AND creator_key=? "
-                "AND is_duplicate=0",
-                (str(sub["source"] or "ph"), key),
-            )
             seen.add(label.lower())
             items.append({
                 "value": f"creator:{key}", "label": label, "kind": "creator",
-                "count": int(row["n"]) if row else 0,
+                "count": counts.get((str(sub["source"] or "ph"), key), 0),
             })
 
         sql = (
@@ -1496,6 +1499,26 @@ class Database:
         counts = {str(r["state"] or ""): int(r["n"] or 0) for r in rows}
         counts["all"] = sum(counts.values())
         return counts
+
+    def failure_summary(self, group: str = "", top: int = 3) -> dict:
+        """失败任务按错误末行聚合，避免同一站点错误铺满整个列表。"""
+        table, clause, params = self._task_filter(["failed"], group, "")
+        rows = self.query(
+            f"""SELECT t.error AS error FROM tasks t
+                JOIN dramas d ON d.id=t.drama_id JOIN {table} s ON s.id=d.id
+                {clause}""",
+            params,
+        )
+        counts: dict[str, int] = {}
+        for row in rows:
+            lines = [part.strip() for part in str(row["error"] or "").splitlines() if part.strip()]
+            text = (lines[-1] if lines else "未知错误")[:200]
+            counts[text] = counts.get(text, 0) + 1
+        errors = [
+            {"text": text, "count": n}
+            for text, n in sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:max(1, int(top))]
+        ]
+        return {"total": len(rows), "errors": errors}
 
     def active_tasks(self, group: str = "") -> list[dict]:
         return self.list_tasks(["queued", "downloading"], limit=500, group=group)
@@ -1878,6 +1901,44 @@ class Database:
         for item in items:
             item["tags"] = tag_map.get(item["id"], [])
         return items
+
+    def overview(self, ttl: float = 30.0) -> dict:
+        """导航页轻量概览：只算分区/模块数量，不做下载状态和分集聚合。"""
+        cache_key = "__overview__"
+        now_mono = time.monotonic()
+        if ttl > 0:
+            with self._stats_lock:
+                cached = self._stats_cache.get(cache_key)
+                if cached and now_mono - cached[0] < ttl:
+                    return copy.deepcopy(cached[1])
+        by_module = {
+            str(r["module"]): int(r["n"])
+            for r in self.query(
+                "SELECT jm.value AS module, COUNT(*) AS n "
+                "FROM visible_dramas d, json_each(d.modules_json) jm GROUP BY jm.value"
+            )
+        }
+        group_modules_map: dict[str, list[str]] = {}
+        for module_key, meta in MODULES.items():
+            group_modules_map.setdefault(str(meta.get("group") or "duanju"), []).append(module_key)
+        by_group: dict[str, int] = {}
+        for group_key, group_modules in group_modules_map.items():
+            placeholders = ",".join("?" for _ in group_modules)
+            row = self.query_one(
+                "SELECT COUNT(DISTINCT d.id) AS n FROM visible_dramas d, "
+                f"json_each(d.modules_json) jm WHERE jm.value IN ({placeholders})",
+                group_modules,
+            )
+            by_group[group_key] = int(row["n"]) if row else 0
+        last_row = self.query_one("SELECT MAX(last_scraped_at) AS t FROM visible_dramas")
+        result = {
+            "by_group": by_group,
+            "by_module": by_module,
+            "last_scraped_at": (last_row["t"] if last_row and last_row["t"] else ""),
+        }
+        with self._stats_lock:
+            self._stats_cache[cache_key] = (now_mono, copy.deepcopy(result))
+        return result
 
     def stats(self, ttl: float = 2.0, group: str = "", include_groups: bool = True) -> dict:
         # 写真分区只有 photo_* 表，没有剧集；不要为了零行去扫 6 万条 dramas。

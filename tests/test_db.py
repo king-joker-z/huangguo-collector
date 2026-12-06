@@ -440,5 +440,62 @@ class DatabaseStatsTests(unittest.TestCase):
         self.assertIsNone(self.db.get_task(task_id))
 
 
+    def test_overview_counts_modules_and_group(self):
+        card = {
+            "site_id": "10003",
+            "module": "duanju",
+            "title": "概览测试",
+            "url": "https://example/video/10003/",
+            "cover_url": "",
+            "score": 0,
+            "total_ep": 1,
+            "views": "",
+            "tags": [],
+            "badges": [],
+        }
+        self.db.upsert_card(card)
+        overview = self.db.overview(ttl=0)
+        self.assertEqual(overview["by_module"].get("duanju"), 1)
+        self.assertEqual(overview["by_group"].get("duanju"), 1)
+
+    def test_failure_summary_groups_by_last_error_line(self):
+        card = {
+            "site_id": "10004",
+            "module": "duanju",
+            "title": "失败聚合测试",
+            "url": "https://example/video/10004/",
+            "cover_url": "",
+            "score": 0,
+            "total_ep": 2,
+            "views": "",
+            "tags": [],
+            "badges": [],
+        }
+        drama_id, _, _ = self.db.upsert_card(card)
+        detail = {
+            "title": "失败聚合测试",
+            "description": "x",
+            "cover_url": "",
+            "score": 0,
+            "total_ep": 2,
+            "tags": [],
+            "episodes": [
+                {"ep": 1, "title": "第1集", "duration": 60},
+                {"ep": 2, "title": "第2集", "duration": 60},
+            ],
+        }
+        self.db.apply_detail("10004", detail)
+        for ep in (1, 2):
+            task_id = self.db.upsert_task(drama_id, ep, "hevc")
+            self.db.update_task(
+                task_id, state="failed",
+                error="HTTP 404: gone\n播放接口失败：视频不存在或不可播放",
+            )
+        summary = self.db.failure_summary()
+        self.assertEqual(summary["total"], 2)
+        self.assertEqual(summary["errors"][0]["count"], 2)
+        self.assertEqual(summary["errors"][0]["text"], "播放接口失败：视频不存在或不可播放")
+
+
 if __name__ == "__main__":
     unittest.main()

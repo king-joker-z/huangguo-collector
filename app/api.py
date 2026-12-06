@@ -197,11 +197,23 @@ def site_check(source: str = "huangguo", group: str = ""):
 
 @router.get("/stats")
 def stats(group: str = "", groups: int = 1):
-    data = db.stats(ttl=10, group=group, include_groups=bool(groups))
+    data = db.stats(ttl=30, group=group, include_groups=bool(groups))
     data["scan"] = scan.status()
     data["tasks"] = downloads.summary(group=group)
     data["subtitles"] = subtitles.status()
-    data["photos"] = photos.photo_stats(ttl=10)
+    # 短剧/影视页不需要写真统计；只有写真分区和导航概览才读 photo_sets。
+    data["photos"] = photos.photo_stats(ttl=30) if group in ("", "photo") else {}
+    return ok(**data)
+
+
+@router.get("/overview")
+def overview():
+    """导航页轻量概览：分区数量、模块数量、写真总数，不扫分集和任务表。"""
+    data = db.overview(ttl=30)
+    photo_stats = photos.photo_stats(ttl=30)
+    data.setdefault("by_group", {})["photo"] = int(photo_stats.get("total") or 0)
+    data.setdefault("by_module", {})["xr"] = int(photo_stats.get("total") or 0)
+    data["photos"] = photo_stats
     return ok(**data)
 
 
@@ -1183,14 +1195,17 @@ def tasks(state: str = "all", limit: int = 300, group: str = "", offset: int = 0
     limit = max(1, min(int(limit or 50), 1000))
     offset = max(0, int(offset or 0))
     items = db.list_tasks(states, limit, group=group, offset=offset, q=q, sort=sort)
+    fail_summary = db.failure_summary(group) if states and "failed" in states else None
     if compact:
         # 内部切 tab 时只取列表；总数由前端用已有 counts 推算，避免每次全表计数。
-        return ok(tasks=items, total=None, counts=None, summary=None, limit=limit, offset=offset, group=group)
+        return ok(tasks=items, total=None, counts=None, summary=None, fail_summary=fail_summary,
+                  limit=limit, offset=offset, group=group)
     return ok(
         tasks=items,
         total=db.count_tasks(states, group=group, q=q),
         counts=db.task_state_counts(group=group),
         summary=downloads.summary(group=group),
+        fail_summary=fail_summary,
         limit=limit,
         offset=offset,
         group=group,
