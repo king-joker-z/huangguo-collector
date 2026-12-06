@@ -521,23 +521,36 @@ class PhotoManager:
                 except Exception as exc:
                     failures.append(str(exc)[:240])
         if failures:
-            raise XiurenError(f"{len(failures)}/{len(images)} 张图片下载失败：{failures[0]}")
+            if len(failures) >= len(images):
+                raise XiurenError(f"{len(failures)}/{len(images)} 张图片下载失败：{failures[0]}")
+            # 站点偶尔会挂掉个别图片（404）；只要还有可用图，就跳过坏图继续合成，
+            # 否则一本 60 页的套图会因为第 16 张 404 整本失败。
+            logger.warning(
+                "写真部分图片缺失，继续合并 id=%s missing=%d/%d first=%s",
+                set_id, len(failures), len(images), failures[0],
+            )
         ordered = [work / f"{int(item['idx']):04d}.img" for item in images]
-        for path in ordered:
-            if not path.is_file():
-                raise XiurenError(f"缺少待合并图片：{path.name}")
+        ordered = [path for path in ordered if path.is_file()]
+        if len(ordered) < max(1, len(images) // 2):
+            raise XiurenError(f"可用图片不足：{len(ordered)}/{len(images)} 张")
+        if not ordered:
+            raise XiurenError("没有可用图片，无法合并")
+        missing = len(images) - len(ordered)
+        warning = f"缺少 {missing} 张图片，PDF 已跳过坏图" if missing else ""
         self._save_cover(set_id, detail, work)
         # 图片下载完就释放下载槽，PDF 合并进入独立队列；下一本可以立刻开始下载。
         with self.lock:
             self.store.update_set(
                 set_id, state="merging", total_images=len(images),
-                downloaded_images=len(images), error="",
+                downloaded_images=len(ordered), error=warning,
             )
             self._enqueue_merge_locked(set_id)
             if self.collect_job.get("current") == f"套图 #{set_id}":
                 self.collect_job["current"] = f"已下载，等待合并：{detail['title']}"
-        logger.info("写真下载完成，转入合并 id=%s title=%s images=%d",
-                    set_id, detail["title"], len(images))
+        logger.info(
+            "写真下载完成，转入合并 id=%s title=%s images=%d missing=%d",
+            set_id, detail["title"], len(ordered), missing,
+        )
         return f"queued:{set_id}"
 
     def _enqueue_merge_locked(self, set_id: int) -> None:
@@ -633,9 +646,11 @@ class PhotoManager:
             path = Path(str(item.get("path") or ""))
             if not path.is_file():
                 path = work / f"{int(item['idx']):04d}.img"
-            if not path.is_file():
-                raise XiurenError(f"缺少待合并图片：{path.name}")
-            ordered.append(path)
+            if path.is_file():
+                ordered.append(path)
+        if not ordered:
+            raise XiurenError("缺少待合并图片")
+        missing = len(images) - len(ordered)
         detail = {"title": row.get("title") or row.get("site_id"), "category_label": row.get("category_label") or ""}
         target = self._pdf_target(row, detail)
         with self.lock:
@@ -650,8 +665,8 @@ class PhotoManager:
             progress=self._merge_progress,
         )
         pages = page_count(target)
-        if pages != len(images):
-            raise XiurenError(f"PDF 页数校验失败：{pages} != {len(images)}")
+        if pages != len(ordered):
+            raise XiurenError(f"PDF 页数校验失败：{pages} != {len(ordered)}")
         keep = self.settings.get_bool("photo_keep_images", False, group="photo")
         if keep:
             keep_dir = target.parent / f"{target.stem}_images"
@@ -670,10 +685,12 @@ class PhotoManager:
             self.store.clear_image_paths(set_id)
         self.store.update_set(
             set_id, state="done", pdf_path=str(target), pdf_size=int(result["size"]),
-            page_count=pages, downloaded_images=len(images), error="", collected_at=now_str(),
+            page_count=pages, downloaded_images=len(ordered),
+            error=(f"缺少 {missing} 张图片，PDF 已跳过坏图" if missing else ""),
+            collected_at=now_str(),
         )
-        logger.info("写真合并完成 id=%s title=%s pages=%d pdf=%s size=%d",
-                    set_id, detail["title"], pages, target, result["size"])
+        logger.info("写真合并完成 id=%s title=%s pages=%d missing=%d pdf=%s size=%d",
+                    set_id, detail["title"], pages, missing, target, result["size"])
         return str(target)
 
     def _pdf_target(self, row: dict, detail: dict) -> Path:

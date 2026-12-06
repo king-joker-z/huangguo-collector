@@ -73,6 +73,15 @@ class FakeXiuren:
         return len(content), "image/jpeg"
 
 
+class PartialFakeXiuren(FakeXiuren):
+    """第 2 张图固定 404，模拟站点坏图。"""
+
+    def download_image(self, url: str, target: Path):
+        if url.endswith("/2.jpg"):
+            raise RuntimeError("图片 HTTP 404: https://example.test/2.jpg")
+        return super().download_image(url, target)
+
+
 class SlowFakeXiuren(FakeXiuren):
     """记录同时进入详情页的套图数量，用于验证多本并行。"""
 
@@ -158,6 +167,30 @@ class PhotoManagerTests(unittest.TestCase):
             self.assertFalse((manager.root / ".work" / str(set_id)).exists())
             self.assertEqual(row["tags"], ["测试", "写真"])
             self.assertGreater(row["pdf_size"], 0)
+            db.conn.close()
+
+    def test_partial_broken_image_still_builds_pdf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = Database(root / "photo.db")
+            settings = Settings(db)
+            settings.update({"download_root": str(root / "lib"), "photo_workers": "2"})
+            settings.reload()
+            manager = PhotoManager(db, settings, scraper=PartialFakeXiuren())
+            manager.cover_dir = root / "covers"
+            manager.cover_dir.mkdir(parents=True, exist_ok=True)
+            started, _ = manager.start_scan(categories=["jigou-xingyan"], pages=1, details=False)
+            self.assertTrue(started)
+            self.assertTrue(wait_until(lambda: manager.status()["scan"]["state"] == "done"))
+            set_id = int(manager.store.list_sets(category="jigou-xingyan")["items"][0]["id"])
+            started, _ = manager.start_collect(ids=[set_id])
+            self.assertTrue(started)
+            self.assertTrue(wait_until(lambda: manager.status()["merge"]["state"] == "done", timeout=20))
+            row = manager.store.get_set(set_id)
+            self.assertEqual(row["state"], "done")
+            self.assertEqual(row["page_count"], 2)
+            self.assertIn("缺少 1 张", row["error"])
+            self.assertTrue(Path(row["pdf_path"]).is_file())
             db.conn.close()
 
     def test_store_filters_and_favorite(self):

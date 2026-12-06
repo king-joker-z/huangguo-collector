@@ -500,7 +500,7 @@
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
       else {
         const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
-        $('#health-text').textContent = `v${state.health.version || '1.15.13'} · ${tail}`;
+        $('#health-text').textContent = `v${state.health.version || '1.15.14'} · ${tail}`;
       }
     }
   }
@@ -2741,7 +2741,7 @@
       : '';
     const synthLine = `<div class="photo-synth-line ${synthesized ? 'ok' : 'miss'}">
       <span>${synthesized ? '✓ 已下载合成' : '○ 未下载合成'}</span>
-      <em>${synthesized ? (pdfMeta || 'PDF 可打开') : (stateKey === 'queued' ? '已加入队列，等待下载' : stateKey === 'downloading' ? '正在下载图片' : stateKey === 'merging' ? '图片已下完，正在合并 PDF' : (item.error ? h(item.error).slice(0, 26) : '等待采集'))}</em>
+      <em>${synthesized ? (item.error ? h(item.error).slice(0, 32) : (pdfMeta || 'PDF 可打开')) : (stateKey === 'queued' ? '已加入队列，等待下载' : stateKey === 'downloading' ? '正在下载图片' : stateKey === 'merging' ? '图片已下完，正在合并 PDF' : (item.error ? h(item.error).slice(0, 26) : '等待采集'))}</em>
     </div>`;
     return `<article class="photo-card ${selected ? 'selected' : ''}" data-photo-id="${item.id}">
       <label class="photo-check"><input type="checkbox" data-photo-check="${item.id}" ${selected ? 'checked' : ''}></label>
@@ -3582,7 +3582,7 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.13')}" readonly></div>
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.14')}" readonly></div>
                 <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
                 <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
               </div>
