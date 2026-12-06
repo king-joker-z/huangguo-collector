@@ -58,8 +58,9 @@ class CreatorManager:
 
     def list(self, source: str = SOURCE_KEY) -> list[dict]:
         items = self.db.list_creator_subs(source=source)
+        stats = self.db.creator_video_stats_map(source)
         for item in items:
-            item.update(self.db.creator_video_stats(source, str(item.get("creator_key") or "")))
+            item.update(stats.get(str(item.get("creator_key") or ""), {"videos": 0, "done": 0, "downloading": 0}))
             item["avatar"] = (
                 f"/avatars/{str(item.get('avatar_path') or '').rsplit('/', 1)[-1]}"
                 if item.get("avatar_path") else ""

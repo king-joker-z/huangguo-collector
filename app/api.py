@@ -209,7 +209,7 @@ def stats(group: str = "", groups: int = 1):
 @router.get("/overview")
 def overview():
     """导航页轻量概览：分区数量、模块数量、写真总数，不扫分集和任务表。"""
-    data = db.overview(ttl=30)
+    data = db.overview(ttl=300)
     photo_stats = photos.photo_stats(ttl=30)
     data.setdefault("by_group", {})["photo"] = int(photo_stats.get("total") or 0)
     data.setdefault("by_module", {})["xr"] = int(photo_stats.get("total") or 0)
@@ -218,10 +218,11 @@ def overview():
 
 
 @router.get("/activity")
-def activity(group: str = "", include_stats: int = 1):
+def activity(group: str = "", include_stats: int = 1, drama_id: int = 0):
     payload = dict(
         scan=scan.status(),
-        tasks=downloads.active(group=group),
+        # 只有详情页需要逐集状态；其他页面不拉全库活跃任务，减少轮询负载。
+        tasks=downloads.active(group=group, drama_id=drama_id) if drama_id else [],
         summary=downloads.summary(group=group),
         covers=covers.status(),
         translate=title_translate.status(),
@@ -671,10 +672,13 @@ def batch(payload: dict = Body(...)):
 
 
 # -------------------------------------------------------------------- duplicates
+def _duplicate_page(group: str, page: int, per_page: int, q: str) -> dict:
+    return db.duplicate_groups_page(scope=group, page=page, per_page=per_page, q=q)
+
+
 @router.get("/duplicates")
-def duplicates(group: str = ""):
-    groups = db.list_duplicate_groups(scope=group)
-    return ok(groups=groups, total=len(groups), group=group)
+def duplicates(group: str = "", page: int = 1, per_page: int = 30, q: str = ""):
+    return ok(**_duplicate_page(group, page, per_page, q), group=group)
 
 
 @router.post("/duplicates/batch")
@@ -725,7 +729,6 @@ def batch_duplicates(payload: dict = Body(...)):
     else:
         message = f"已入队 {queued} 集，处理 {changed} 个版本" + (f"，失败 {failed} 个" if failed else "")
     return ok(
-        groups=db.list_duplicate_groups(scope=scope),
         changed=changed, skipped=skipped, queued=queued, failed=failed,
         message=message,
     )
@@ -741,7 +744,7 @@ def prefer_duplicate(drama_id: int, payload: dict | None = Body(None)):
         fail(str(exc), 404)
     except ValueError as exc:
         fail(str(exc))
-    return ok(groups=db.list_duplicate_groups(scope=scope), message="已设为主版本")
+    return ok(message="已设为主版本")
 
 
 @router.post("/duplicates/{drama_id}/keep")
@@ -754,7 +757,7 @@ def keep_duplicate(drama_id: int, payload: dict | None = Body(None)):
         fail(str(exc), 404)
     except ValueError as exc:
         fail(str(exc))
-    return ok(groups=db.list_duplicate_groups(scope=scope), message="已更新独立保留状态")
+    return ok(message="已更新独立保留状态")
 
 
 @router.post("/duplicates/{drama_id}/auto")
@@ -767,7 +770,7 @@ def reset_duplicate(drama_id: int, payload: dict | None = Body(None)):
         fail(str(exc), 404)
     except ValueError as exc:
         fail(str(exc))
-    return ok(groups=db.list_duplicate_groups(scope=scope), message="已恢复自动选择")
+    return ok(message="已恢复自动选择")
 
 
 # -------------------------------------------------------------------- updates
@@ -779,13 +782,19 @@ def updates(limit: int = 120, group: str = ""):
 
 # --------------------------------------------------------------- subscriptions
 @router.get("/subscriptions")
-def subscriptions(group: str = ""):
-    items = db.list_subscriptions(group=group)
+def subscriptions(group: str = "", page: int = 1, per_page: int = 50, q: str = ""):
+    page = max(1, int(page or 1))
+    per_page = max(1, min(100, int(per_page or 50)))
+    items = db.list_subscriptions(group=group, page=page, per_page=per_page, q=q)
+    stats = db.subscription_stats(group=group, q=q)
     return ok(
         items=items,
-        total=len(items),
-        updates=sum(1 for item in items if item.get("has_update")),
-        auto=sum(1 for item in items if item.get("sub_auto")),
+        total=stats["total"],
+        pages=(stats["total"] + per_page - 1) // per_page if stats["total"] else 0,
+        page=page,
+        per_page=per_page,
+        updates=stats["updates"],
+        auto=stats["auto"],
         group=group,
     )
 
@@ -860,19 +869,19 @@ def subscriptions_auto(payload: dict = Body(...)):
 @router.get("/creator-subs")
 def creator_subs(group: str = ""):
     items = creators.list()
-    # 每位演员名下还有多少标题真正需要翻译（纯中文标题不计入）
+    # 每位演员名下还有多少标题真正需要翻译（纯中文标题不计入）。
+    # 一次取全部待译候选再按 creator_key 汇总，避免 74 次逐演员查询。
     lang = translator.target_for("film")
+    pending: dict[str, int] = {}
+    for row in db.query(
+        "SELECT creator_key, title FROM dramas WHERE source='ph' AND COALESCE(title_zh,'')=''"
+    ):
+        title = str(row["title"] or "")
+        if translator.title_needs_translation(title, lang):
+            key = str(row["creator_key"] or "")
+            pending[key] = pending.get(key, 0) + 1
     for item in items:
-        key = str(item.get("creator_key") or "")
-        rows = db.query(
-            "SELECT title FROM dramas WHERE source='ph' AND creator_key=? "
-            "AND COALESCE(title_zh,'')=''",
-            (key,),
-        ) if key else []
-        item["translate_pending"] = sum(
-            1 for row in rows
-            if translator.title_needs_translation(str(row["title"] or ""), lang)
-        )
+        item["translate_pending"] = pending.get(str(item.get("creator_key") or ""), 0)
     return ok(
         items=items,
         total=len(items),

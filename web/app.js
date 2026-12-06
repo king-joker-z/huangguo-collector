@@ -96,9 +96,21 @@
     tasks: [],
     history: [],
     subscriptions: [],
+    subTotal: 0,
+    subPage: 1,
+    subPages: 1,
+    subQ: '',
+    subPerPage: 50,
+    subUpdates: 0,
+    subAuto: 0,
     creators: [],
     schedules: [],
     duplicates: [],
+    dupTotal: 0,
+    dupPage: 1,
+    dupPages: 1,
+    dupQ: '',
+    dupPerPage: 30,
     dupSelected: new Set(),
     scanRuns: [],
     covers: { state: 'idle' },
@@ -227,14 +239,22 @@
     }, 3600);
   }
 
+  function thumbURL(src, width = 360) {
+    const raw = String(src || '');
+    if (!raw.startsWith('/covers/')) return raw;
+    const rel = raw.split('?')[0].slice('/covers/'.length);
+    return rel ? `/cover-thumb/${rel.split('/').map(encodeURIComponent).join('/')}?w=${width}` : raw;
+  }
+
   function coverHTML(item, extra = '') {
     const src = item.cover || '';
+    const thumb = thumbURL(src, 360);
     const fallback = item.cover_url && item.cover_url !== src ? item.cover_url : '';
     const char = h((item.title || '?').trim().charAt(0));
     const onerr = fallback
       ? `if(this.dataset.fb){this.src=this.dataset.fb;this.removeAttribute('data-fb')}else{this.style.display='none'}`
       : `this.style.display='none'`;
-    return `${src ? `<img src="${h(src)}" data-fb="${h(fallback)}" alt="" loading="lazy" referrerpolicy="no-referrer" ${extra} onerror="${onerr}">` : ''}
+    return `${src ? `<img src="${h(thumb)}" data-fb="${h(fallback)}" alt="${h(item.title || '')}" loading="lazy" decoding="async" referrerpolicy="no-referrer" ${extra} onerror="${onerr}">` : ''}
       <div class="ph">${char}</div>`;
   }
 
@@ -506,7 +526,7 @@
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
       else {
         const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
-        $('#health-text').textContent = `v${state.health.version || '1.15.15'} · ${tail}`;
+        $('#health-text').textContent = `v${state.health.version || '1.15.16'} · ${tail}`;
       }
     }
   }
@@ -626,7 +646,8 @@
 
   async function refreshActivity() {
     try {
-      const data = await api(gurl('/activity?include_stats=0'));
+      const detailId = state.route.name === 'drama' && state.detail ? Number(state.detail.id) : 0;
+      const data = await api(gurl('/activity?include_stats=0' + (detailId ? `&drama_id=${detailId}` : '')));
       const knownPhotos = (state.stats && state.stats.photos) || (state.photo && state.photo.stats);
       state.activity = data;
       state.stats = data.stats || state.stats;
@@ -1359,7 +1380,7 @@
             const file = String(a.thumb || '').replace(/\\/g, '/').split('/').pop();
             const avatar = file ? `/avatars/${encodeURIComponent(file)}` : '';
             return `<div class="actor-chip" data-action="filter-actor" data-actor="${h(a.name)}" title="筛选这位演员的影片">
-              ${avatar ? `<img src="${h(avatar)}" alt="" loading="lazy" onerror="this.style.display='none'">` : '<span class="actor-fallback">☺</span>'}
+              ${avatar ? `<img src="${h(avatar)}" alt="演员头像" loading="lazy" onerror="this.style.display='none'">` : '<span class="actor-fallback">☺</span>'}
               <div class="actor-text"><b>${h(a.name)}</b>${a.role ? `<small>${h(a.role)}</small>` : ''}</div>
             </div>`;
           }).join('')}</div>` : ''}
@@ -1455,7 +1476,7 @@
     const stateClass = ep.state === 'done' ? 'done' : ep.state === 'downloading' ? 'downloading' : ep.state === 'queued' ? 'queued' : ep.state === 'failed' ? 'failed' : '';
     const stateText = ep.state === 'done' ? '已下载' : ep.state === 'downloading' ? '下载中' : ep.state === 'queued' ? '排队中' : ep.state === 'failed' ? '失败' : (ep.duration ? fmtDuration(ep.duration) : '待下载');
     return `<div class="ep ${stateClass} ${selected ? 'selected' : ''}" data-ep="${ep.ep}" title="${h(ep.synopsis || ep.title || '')}">
-      ${ep.thumb ? `<img src="${h(ep.thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer" ${ep.cover_url ? `data-fb="${h(ep.cover_url)}"` : ''} onerror="if(this.dataset.fb){this.src=this.dataset.fb;this.removeAttribute('data-fb')}else{this.style.display='none'}">` : ''}
+      ${ep.thumb ? `<img src="${h(ep.thumb)}" alt="第${h(ep.ep)}集封面" loading="lazy" referrerpolicy="no-referrer" ${ep.cover_url ? `data-fb="${h(ep.cover_url)}"` : ''} onerror="if(this.dataset.fb){this.src=this.dataset.fb;this.removeAttribute('data-fb')}else{this.style.display='none'}">` : ''}
       <b>${String(ep.ep).padStart(2, '0')}</b>
       <small>${stateText}</small>
       <span class="ep-dot"></span>
@@ -1738,21 +1759,30 @@
       </div>`;
     await loadPhotoTaskCenter(true);
     if (taskTimer) clearInterval(taskTimer);
+    let photoTaskTick = 0;
     taskTimer = setInterval(() => {
-      if (!document.hidden && state.route.name === 'tasks' && state.group === 'photo') loadPhotoTaskCenter(false);
+      if (document.hidden || state.route.name !== 'tasks' || state.group !== 'photo') return;
+      photoTaskTick += 1;
+      // 状态每 2.5 秒刷新；三个列表较慢，10 秒刷一次，避免 NAS 上四个请求一起打满。
+      loadPhotoTaskCenter(false, photoTaskTick % 4 === 0);
     }, 2500);
   }
 
-  async function loadPhotoTaskCenter(initial = false) {
+  async function loadPhotoTaskCenter(initial = false, refreshLists = true) {
     if (photoTaskBusy) return;
     photoTaskBusy = true;
     try {
-      const [status, active, failed, pending] = await Promise.all([
-        api('/photos/status'),
-        api('/photos?state=downloading&per_page=60'),
-        api('/photos?state=failed&per_page=60'),
-        api('/photos?state=new&per_page=60'),
-      ]);
+      const status = await api('/photos/status');
+      let active = null;
+      let failed = null;
+      let pending = null;
+      if (initial || refreshLists) {
+        [active, failed, pending] = await Promise.all([
+          api('/photos?state=downloading&per_page=60'),
+          api('/photos?state=failed&per_page=60'),
+          api('/photos?state=new&per_page=60'),
+        ]);
+      }
       state.photo.stats = status.stats || {};
       state.photo.scan = status.jobs.scan || null;
       state.photo.job = status.jobs.collect || null;
@@ -1772,15 +1802,15 @@
       const ptRoot = $('#pt-root');
       if (ptRoot) ptRoot.textContent = `写真根目录：${status.root || '未知'}`;
       const activeBox = $('#pt-active');
-      if (activeBox) activeBox.innerHTML = photoTaskListRows(active.items || [], 'downloading');
+      if (activeBox && active) activeBox.innerHTML = photoTaskListRows(active.items || [], 'downloading');
       const am = $('#pt-active-meta');
-      if (am) am.textContent = `${active.total || 0} 本正在下载`;
+      if (am && active) am.textContent = `${active.total || 0} 本正在下载`;
       const pendingBox = $('#pt-pending');
-      if (pendingBox) pendingBox.innerHTML = photoTaskListRows(pending.items || [], 'pending', 20);
+      if (pendingBox && pending) pendingBox.innerHTML = photoTaskListRows(pending.items || [], 'pending', 20);
       const pm = $('#pt-pending-meta');
-      if (pm) pm.textContent = `共 ${pending.total || 0} 本${pending.total > 20 ? ' · 显示前 20' : ''}`;
+      if (pm && pending) pm.textContent = `共 ${pending.total || 0} 本${pending.total > 20 ? ' · 显示前 20' : ''}`;
       const failedBox = $('#pt-failed');
-      if (failedBox) failedBox.innerHTML = photoTaskListRows(failed.items || [], 'failed');
+      if (failedBox && failed) failedBox.innerHTML = photoTaskListRows(failed.items || [], 'failed');
       const fm = $('#pt-failed-meta');
       if (fm) fm.textContent = `${failed.total || 0} 本`;
     } catch (err) {
@@ -2290,7 +2320,7 @@
   function updateRow(item) {
     const added = Math.max(0, (item.total_ep || 0) - (item.prev_total_ep || 0));
     return `<div class="update-row">
-      <img src="${h(item.cover || '')}" alt="" onerror="this.style.visibility='hidden'">
+      <img src="${h(thumbURL(item.cover, 240))}" alt="${h(item.title || '')}" loading="lazy" decoding="async" onerror="this.style.visibility='hidden'">
       <div>
         <div class="update-title">${h(item.title)}</div>
         <div class="update-sub">${h(item.module_label || '')} · 已下载 ${item.done_ep || 0}/${item.total_ep || 0} 集 · ${h(item.status_text || '')}</div>
@@ -2309,11 +2339,19 @@
     const token = ++renderToken;
     $('#view').innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
     try {
-      const res = await api(gurl('/subscriptions'));
+      const params = new URLSearchParams({
+        page: String(state.subPage), per_page: String(state.subPerPage), q: state.subQ || '',
+      });
+      const res = await api(gurl('/subscriptions?' + params.toString()));
       if (token !== renderToken) return;
       state.subscriptions = res.items || [];
-      const updates = state.subscriptions.filter((i) => i.has_update).length;
-      const auto = state.subscriptions.filter((i) => i.sub_auto).length;
+      state.subTotal = Number(res.total) || 0;
+      state.subPages = Number(res.pages) || 0;
+      state.subPage = Number(res.page) || 1;
+      state.subUpdates = Number(res.updates) || 0;
+      state.subAuto = Number(res.auto) || 0;
+      const from = state.subTotal ? (state.subPage - 1) * state.subPerPage + 1 : 0;
+      const to = Math.min(state.subTotal, state.subPage * state.subPerPage);
       $('#view').innerHTML = `
         <div class="page-head"><h1>订阅追更</h1><p>扫库发现新分集后自动下载；可单独设置画质</p>
           <div class="right">
@@ -2321,11 +2359,23 @@
             <button class="btn pri" data-action="open-scan">＋ 开始采集</button>
           </div></div>
         <div class="summary-row">
-          <span>订阅 <b>${state.subscriptions.length}</b> 部</span>
-          <span class="accent">有更新 <b>${updates}</b></span>
-          <span class="ok">自动下载 <b>${auto}</b></span>
+          <span>订阅 <b>${state.subTotal}</b> 部</span>
+          <span class="accent">有更新 <b>${state.subUpdates}</b></span>
+          <span class="ok">自动下载 <b>${state.subAuto}</b></span>
         </div>
-        ${state.subscriptions.length ? state.subscriptions.map(subRow).join('') : emptyHTML('还没有订阅', '在媒体库卡片上点 ◉，或进入详情页点「订阅追更」。', '去媒体库', 'go-library')}`;
+        <div class="list-toolbar">
+          <input id="sub-q" type="search" value="${h(state.subQ)}" placeholder="搜索标题 / 站点 ID…" autocomplete="off">
+          <button class="btn sm ghost" data-action="sub-search">搜索</button>
+          ${state.subPages > 1 ? `<span class="list-page">第 <b>${state.subPage}</b> / ${state.subPages} 页 · ${from}–${to} / ${state.subTotal}</span>
+            <button class="btn sm ghost" data-action="sub-prev" ${state.subPage <= 1 ? 'disabled' : ''}>上一页</button>
+            <button class="btn sm ghost" data-action="sub-next" ${state.subPage >= state.subPages ? 'disabled' : ''}>下一页</button>` : ''}
+        </div>
+        ${state.subscriptions.length ? state.subscriptions.map(subRow).join('') : emptyHTML(state.subQ ? '没有匹配的订阅' : '还没有订阅',
+          state.subQ ? '换个关键词试试。' : '在媒体库卡片上点 ◉，或进入详情页点「订阅追更」。', '', '')}`;
+      const sq = $('#sub-q');
+      if (sq) sq.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') { event.preventDefault(); $('[data-action="sub-search"]')?.click(); }
+      });
     } catch (err) {
       if (token === renderToken) $('#view').innerHTML = emptyHTML('订阅页加载失败', err.message, '重试', 'reload');
     }
@@ -2338,7 +2388,7 @@
     const quality = item.sub_quality || state.quality;
     const lastAuto = item.last_auto_at ? `上次自动 ${shortTime(item.last_auto_at)} +${item.last_auto_count || 0} 集` : '尚未自动下载';
     return `<div class="sub-row">
-      <img src="${h(item.cover || '')}" alt="" onerror="this.style.visibility='hidden'">
+      <img src="${h(thumbURL(item.cover, 240))}" alt="${h(item.title || '')}" loading="lazy" decoding="async" onerror="this.style.visibility='hidden'">
       <div class="sub-main">
         <div class="sub-title">${h(item.title)}
           ${item.has_update ? '<span class="badge red">有更新</span>' : ''}
@@ -2809,7 +2859,7 @@
     const stateText = synthesized ? '已合成' : (PHOTO_STATE_LABEL[stateKey] || '待采集');
     const cls = synthesized ? 'ok' : stateKey === 'failed' ? 'bad' : busyState ? 'busy' : '';
     const tags = (item.tags || []).slice(0, 3).map((tag) => `<span>${h(tag)}</span>`).join('');
-    const cover = item.cover || '';
+    const cover = thumbURL(item.cover || '', 360);
     const fallback = item.cover_url && item.cover_url !== cover ? item.cover_url : '';
     const onerr = fallback ? `if(this.dataset.fb){this.src=this.dataset.fb;this.removeAttribute('data-fb')}else{this.style.display='none'}` : `this.style.display='none'`;
     const pdf = item.pdf_url ? `<a class="photo-pdf" href="${h(item.pdf_url)}" target="_blank" rel="noopener" title="打开 PDF">PDF ✓</a>` : '';
@@ -2827,7 +2877,7 @@
     return `<article class="photo-card ${selected ? 'selected' : ''}" data-photo-id="${item.id}">
       <label class="photo-check"><input type="checkbox" data-photo-check="${item.id}" ${selected ? 'checked' : ''}></label>
       <div class="photo-cover">
-        ${cover ? `<img src="${h(cover)}" data-fb="${h(fallback)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="${onerr}">` : '<div class="photo-ph">◫</div>'}
+        ${cover ? `<img src="${h(cover)}" data-fb="${h(fallback)}" alt="${h(item.title || '写真封面')}" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="${onerr}">` : '<div class="photo-ph">◫</div>'}
         <span class="photo-state ${cls}">${h(stateText)}</span>
         ${progress}
         ${pdf}
@@ -3198,16 +3248,26 @@
     }
     $('#view').innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
     try {
-      const res = await api(gurl('/duplicates'));
+      const params = new URLSearchParams({
+        page: String(state.dupPage), per_page: String(state.dupPerPage), q: state.dupQ || '',
+      });
+      const res = await api(gurl('/duplicates?' + params.toString()));
       if (token !== renderToken) return;
       state.duplicates = res.groups || [];
+      state.dupTotal = Number(res.total) || 0;
+      state.dupPages = Number(res.pages) || 0;
+      state.dupPage = Number(res.page) || 1;
       const existingIds = new Set(state.duplicates.flatMap((g) => g.items.map((i) => i.id)));
       state.dupSelected = new Set([...state.dupSelected].filter((id) => existingIds.has(id)));
+      const from = state.dupTotal ? (state.dupPage - 1) * state.dupPerPage + 1 : 0;
+      const to = Math.min(state.dupTotal, state.dupPage * state.dupPerPage);
       $('#view').innerHTML = `
         <div class="page-head"><h1>重复剧</h1><p>同名剧默认只展示一个版本；内容不同的可「独立保留」，目录名会自动带站点 ID 防止覆盖</p></div>
         <div class="dup-toolbar">
+          <input id="dup-q" type="search" class="dup-search" value="${h(state.dupQ)}" placeholder="搜索标题…" autocomplete="off">
+          <button class="btn sm ghost" data-action="dup-search">搜索</button>
           <span>已选 <b id="dup-selected-count">${state.dupSelected.size}</b> 个版本</span>
-          <button class="btn sm ghost" data-action="dup-select-all">全选</button>
+          <button class="btn sm ghost" data-action="dup-select-all">全选本页</button>
           <button class="btn sm ghost" data-action="dup-select-hidden">全选隐藏</button>
           <button class="btn sm ghost" data-action="dup-select-clear">清空</button>
           <span class="divider"></span>
@@ -3223,7 +3283,7 @@
             <div class="dup-grid">
               ${group.items.map((item) => `<div class="dup-card ${item.is_duplicate ? 'hidden-version' : 'preferred'} ${item.keep_separate ? 'kept-version' : ''} ${state.dupSelected.has(item.id) ? 'selected' : ''}" data-dup-id="${item.id}">
                 <label class="dup-check" title="选择"><input type="checkbox" data-action="dup-check" data-id="${item.id}" ${state.dupSelected.has(item.id) ? 'checked' : ''}></label>
-                <img src="${h(item.cover || '')}" alt="" onerror="this.style.visibility='hidden'">
+                <img src="${h(thumbURL(item.cover, 160))}" alt="${h(item.title || '')}" loading="lazy" decoding="async" onerror="this.style.visibility='hidden'">
                 <div class="dup-main">
                   <div class="dup-title">${h(item.title)}</div>
                   <div class="dup-sub">${h(item.source_label || '')} · ${h(item.module_label || '')} · #${h(item.raw_site_id || '')} · ${item.done_ep || 0}/${item.total_ep || 0} 集</div>
@@ -3242,8 +3302,21 @@
                 </div>
               </div>`).join('')}
             </div>
-          </div>`).join('') : emptyHTML('没有同名重复剧', '当前媒体库没有同名分组。', '', '')}
+          </div>`).join('') : emptyHTML(state.dupQ ? '没有匹配的重复剧' : '没有同名重复剧',
+            state.dupQ ? '换个关键词试试。' : '当前媒体库没有同名分组。', '', '')}
+        ${state.dupPages > 1 ? `<div class="dup-pager">
+          <button class="btn sm ghost" data-action="dup-prev" ${state.dupPage <= 1 ? 'disabled' : ''}>上一页</button>
+          <span>第 <b>${state.dupPage}</b> / ${state.dupPages} 页 · ${from}–${to} / ${state.dupTotal} 组</span>
+          <button class="btn sm ghost" data-action="dup-next" ${state.dupPage >= state.dupPages ? 'disabled' : ''}>下一页</button>
+        </div>` : ''}
       `;
+      const dq = $('#dup-q');
+      if (dq) dq.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          $('[data-action="dup-search"]')?.click();
+        }
+      });
       syncDupSelection();
     } catch (err) {
       if (token === renderToken) $('#view').innerHTML = emptyHTML('重复剧加载失败', err.message, '重试', 'reload');
@@ -3508,7 +3581,7 @@
 
   async function renderPhotoSettingsView() {
     await loadHealth();
-    await loadStats();
+    // 设置页只需要配置与磁盘信息；全量 stats 由后台缓存预热，不再阻塞页面。
     try { state.settings = (await api(gurl('/settings'))).settings || {}; } catch (_) {}
     const s = state.settings || {};
     const health = state.health || {};
@@ -3663,7 +3736,7 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.15')}" readonly></div>
+                <div class="field"><label>版本</label><input type="text" value="${h(health.version || '1.15.16')}" readonly></div>
                 <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
                 <div class="field"><label>FFmpeg</label><input type="text" value="${health.ffmpeg ? '就绪' : '未就绪'}" readonly></div>
               </div>
@@ -4575,7 +4648,7 @@
         const res = await api('/dramas/batch', { method: 'POST', body: { ids, action: 'unsubscribe', group: state.group } });
         toast(res.message || '已取消订阅', 'ok');
         state.selected.clear();
-        await loadStats();
+        loadStats();
         render();
       } catch (err) { toast(err.message, 'err'); }
       return;
@@ -4616,7 +4689,7 @@
         modal.close();
         toast(res.message || '已订阅', 'ok');
         state.selected.clear();
-        await loadStats();
+        loadStats();
         refreshActivity();
         render();
       } catch (err) {
@@ -4669,7 +4742,7 @@
       ${modalHead('确认下载')}
       <div class="mbody">
         <div class="dl-summary">
-          ${detail ? `<img src="${h(detail.cover || '')}" alt="" onerror="this.style.visibility='hidden'">` : ''}
+          ${detail ? `<img src="${h(detail.cover || '')}" alt="${h(title)}" loading="lazy" onerror="this.style.visibility='hidden'">` : ''}
           <div><div class="t">${h(title)}</div><div class="s">共 ${count} 集 · 预计时长 ${Math.round(duration / 60)} 分钟</div></div>
         </div>
         <div class="quality-list">
@@ -4745,6 +4818,24 @@
     });
   }
 
+  let hlsLoader = null;
+  function loadHls() {
+    if (window.Hls) return Promise.resolve(window.Hls);
+    if (hlsLoader) return hlsLoader;
+    hlsLoader = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = '/static/hls.min.js?v=1.15.16';
+      script.async = true;
+      script.onload = () => resolve(window.Hls);
+      script.onerror = () => reject(new Error('播放器加载失败'));
+      document.head.appendChild(script);
+    }).catch((err) => {
+      hlsLoader = null;
+      throw err;
+    });
+    return hlsLoader;
+  }
+
   async function openPlayer(dramaId, startEp) {
     let detail = state.detail;
     if (!detail || detail.id !== dramaId) {
@@ -4770,16 +4861,21 @@
     const titleEl = modal.q('#player-title');
     const subEl = modal.q('#player-sub');
 
-    function load(ep) {
+    async function load(ep) {
       current = ep;
       loading.style.display = 'grid';
-      loading.textContent = '正在加载…';
+      loading.textContent = window.Hls ? '正在加载…' : '正在加载播放器…';
       titleEl.textContent = `第 ${ep} 集`;
       subEl.textContent = `共 ${detail.total_ep || episodes.length} 集 · ${QUALITY_LABEL[state.quality] || ''}`;
       $$('#player-eps button', modal.mask).forEach((btn) => btn.classList.toggle('active', Number(btn.dataset.ep) === ep));
       if (hls) { hls.destroy(); hls = null; }
       video.removeAttribute('src');
       video.load();
+      if (!window.Hls) {
+        try { await loadHls(); } catch (_) { /* 回退到原生播放 */ }
+        if (current !== ep) return;
+        loading.textContent = '正在加载…';
+      }
       const src = `/api/watch/${dramaId}/${ep}`;
       if (window.Hls && window.Hls.isSupported()) {
         hls = new window.Hls({ maxBufferLength: 40, enableWorker: true });
@@ -5274,6 +5370,26 @@
         syncDupSelection();
         break;
       }
+      case 'dup-search':
+        state.dupQ = String(($('#dup-q') && $('#dup-q').value) || '').trim();
+        state.dupPage = 1;
+        state.dupSelected.clear();
+        renderDuplicatesView();
+        break;
+      case 'dup-prev':
+        if (state.dupPage > 1) {
+          state.dupPage -= 1;
+          state.dupSelected.clear();
+          renderDuplicatesView();
+        }
+        break;
+      case 'dup-next':
+        if (state.dupPage < state.dupPages) {
+          state.dupPage += 1;
+          state.dupSelected.clear();
+          renderDuplicatesView();
+        }
+        break;
       case 'dup-select-all':
         state.dupSelected = new Set(allDuplicateItems().map((item) => item.id));
         syncDupSelection();
@@ -5297,25 +5413,27 @@
         try {
           const res = await api('/duplicates/batch', {
             method: 'POST',
-            body: { ids, action: act, quality: state.quality, auto_download: true, group: state.group },
+            body: {
+              ids, action: act, quality: state.quality, auto_download: true, group: state.group,
+              page: state.dupPage, per_page: state.dupPerPage, q: state.dupQ,
+            },
           });
-          state.duplicates = res.groups || [];
           state.dupSelected.clear();
           toast(res.message || '批量操作完成', 'ok');
-          await loadStats();
           refreshActivity();
-          renderDuplicatesView();
+          await renderDuplicatesView();
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
       case 'dup-keep': {
         const keep = el.dataset.keep !== '0';
         try {
-          const res = await api(`/duplicates/${id}/keep`, { method: 'POST', body: { keep, group: state.group } });
-          state.duplicates = res.groups || [];
+          const res = await api(`/duplicates/${id}/keep`, {
+            method: 'POST',
+            body: { keep, group: state.group, page: state.dupPage, per_page: state.dupPerPage, q: state.dupQ },
+          });
           toast(keep ? '已独立保留，会作为独立剧集出现' : '已取消独立', 'ok');
-          await loadStats();
-          renderDuplicatesView();
+          await renderDuplicatesView();
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
@@ -5323,15 +5441,17 @@
         try {
           const item = (state.duplicates || []).flatMap((g) => g.items).find((x) => Number(x.id) === id);
           if (item && item.is_duplicate) {
-            await api(`/duplicates/${id}/keep`, { method: 'POST', body: { keep: true, group: state.group } });
+            await api(`/duplicates/${id}/keep`, {
+              method: 'POST',
+              body: { keep: true, group: state.group, page: state.dupPage, per_page: state.dupPerPage, q: state.dupQ },
+            });
           }
           const res = await api(`/dramas/${id}/subscribe`, {
             method: 'POST',
             body: { quality: state.quality, auto_download: true, download_now: false },
           });
           toast(res.message || '已订阅', 'ok');
-          await loadStats();
-          renderDuplicatesView();
+          await renderDuplicatesView();
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
@@ -5340,7 +5460,10 @@
         try {
           const item = (state.duplicates || []).flatMap((g) => g.items).find((x) => Number(x.id) === id);
           if (item && item.is_duplicate) {
-            await api(`/duplicates/${id}/keep`, { method: 'POST', body: { keep: true, group: state.group } });
+            await api(`/duplicates/${id}/keep`, {
+              method: 'POST',
+              body: { keep: true, group: state.group, page: state.dupPage, per_page: state.dupPerPage, q: state.dupQ },
+            });
           }
           const res = await api(`/dramas/${id}/download`, {
             method: 'POST',
@@ -5348,29 +5471,34 @@
           });
           toast(res.message || '已加入下载队列', 'ok');
           refreshActivity();
-          await loadStats();
-          renderDuplicatesView();
+          await renderDuplicatesView();
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
       case 'dup-prefer': {
         if (!confirm('设为主版本？会合并重复版本的标签和收藏，已下载文件不会删除。')) break;
         try {
-          const res = await api(`/duplicates/${id}/prefer`, { method: 'POST', body: { merge_metadata: true, group: state.group } });
-          state.duplicates = res.groups || [];
+          const res = await api(`/duplicates/${id}/prefer`, {
+            method: 'POST',
+            body: {
+              merge_metadata: true, group: state.group,
+              page: state.dupPage, per_page: state.dupPerPage, q: state.dupQ,
+            },
+          });
           toast(res.message || '已设为主版本', 'ok');
-          await loadStats();
-          renderDuplicatesView();
+          await renderDuplicatesView();
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
       case 'dup-auto': {
         try {
-          const res = await api(`/duplicates/${id}/auto`, { method: 'POST', body: { group: state.group } });
-          state.duplicates = res.groups || [];
+          const res = await api(`/duplicates/${id}/auto`, {
+            method: 'POST',
+            body: { group: state.group, page: state.dupPage, per_page: state.dupPerPage, q: state.dupQ },
+          });
           toast(res.message || '已恢复自动选择', 'ok');
-          await loadStats();
-          renderDuplicatesView();
+          loadStats();
+          await renderDuplicatesView();
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
@@ -5378,7 +5506,7 @@
         const value = Number(el.dataset.value ?? 1);
         const res = await api('/dramas/batch', { method: 'POST', body: { ids: [...state.selected], action: 'favorite', value, group: state.group } }).catch((err) => ({ message: err.message }));
         toast(res.message || (value ? '已收藏' : '已取消收藏'), 'ok');
-        await loadStats();
+        loadStats();
         render();
         break;
       }
@@ -5387,7 +5515,7 @@
           const res = await api('/dramas/batch', { method: 'POST', body: { ids: [...state.selected], action: 'clear_update' } });
           toast(res.message || '已忽略更新', 'ok');
           state.selected.clear();
-          await loadStats();
+          loadStats();
           render();
         } catch (err) { toast(err.message, 'err'); }
         break;
@@ -5881,6 +6009,17 @@
         if (ids.length) openDownloadDialog(ids, 'new');
         break;
       }
+      case 'sub-search':
+        state.subQ = String(($('#sub-q') && $('#sub-q').value) || '').trim();
+        state.subPage = 1;
+        renderSubscriptionsView();
+        break;
+      case 'sub-prev':
+        if (state.subPage > 1) { state.subPage -= 1; renderSubscriptionsView(); }
+        break;
+      case 'sub-next':
+        if (state.subPage < state.subPages) { state.subPage += 1; renderSubscriptionsView(); }
+        break;
       case 'sub-download': openDownloadDialog([id], 'new'); break;
       case 'sub-download-all': {
         try {
@@ -5895,6 +6034,7 @@
         try {
           await api(`/subscriptions/${id}`, { method: 'DELETE' });
           toast('已取消订阅', 'ok');
+          if (state.subscriptions.length === 1 && state.subPage > 1) state.subPage -= 1;
           renderSubscriptionsView();
           loadStats();
         } catch (err) { toast(err.message, 'err'); }
@@ -6107,7 +6247,7 @@
           state.excludedTags = res.excluded || [];
           if (state.tag === name) state.tag = '';
           if (state.siteTag === name) state.siteTag = '';
-          await loadStats();
+          loadStats();
           await loadTags();
           toast(res.message || '已排除标签', 'ok');
           renderTagsView();
@@ -6120,7 +6260,7 @@
         try {
           const res = await api(`/excluded-tags?name=${encodeURIComponent(name)}`, { method: 'DELETE' });
           state.excludedTags = res.excluded || [];
-          await loadStats();
+          loadStats();
           await loadTags();
           toast(res.message || '已恢复标签', 'ok');
           renderTagsView();
@@ -6489,11 +6629,14 @@
       state.module = state.route.module;
     }
     await Promise.all([loadTags(), loadHealth()]);
-    loadStats();
+    const routeName = state.route.name;
+    const skipBootStats = routeName === 'hub'
+      || routeName === 'library' || routeName === 'module'
+      || (state.group === 'photo' && (routeName === 'settings' || routeName === 'tasks'));
+    if (!skipBootStats) loadStats();
     updateNotifications();
     renderSidebar();
     await render();
-    refreshActivity();
     pollLoop();
   }
 

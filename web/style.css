@@ -1911,3 +1911,62 @@ body.modal-open { overflow: hidden; }
   .q-fail-main span { white-space: normal; }
   .q-fail-note { text-align: left; max-width: none; }
 }
+
+/* 1.15.16 列表分页、重复剧搜索与移动端触控 */
+.dup-search {
+  width: min(230px, 100%); height: 30px; padding: 0 10px; border-radius: 7px;
+  border: 1px solid var(--line2); background: var(--bg2); color: var(--text); font-size: 12px; outline: none;
+}
+.dup-search:focus { border-color: var(--accent); }
+.dup-pager { display: flex; align-items: center; justify-content: center; gap: 10px; margin: 18px 0 4px; color: var(--dim); font-size: 12px; flex-wrap: wrap; }
+.dup-pager b { color: var(--text); }
+.list-toolbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 9px 11px;
+  margin-bottom: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel);
+}
+.list-toolbar input {
+  flex: 1; min-width: 180px; height: 30px; padding: 0 10px; border-radius: 7px;
+  border: 1px solid var(--line2); background: var(--bg2); color: var(--text); font-size: 12px; outline: none;
+}
+.list-page { margin-left: auto; color: var(--dim); font-size: 11.5px; }
+.list-page b { color: var(--text); }
+
+@media (max-width: 700px) {
+  .set-head {
+    position: sticky; top: 0; z-index: 20; margin: -4px -2px 10px;
+    padding: 8px 2px; background: color-mix(in srgb, var(--bg) 88%, transparent);
+    backdrop-filter: blur(12px);
+  }
+  .set-head .right { gap: 6px; }
+  .btn.sm, .btn, .icon-btn, .photo-page, .qa-chip, .chip {
+    min-height: 34px;
+  }
+  .dup-toolbar > span, .dup-toolbar .divider { display: none; }
+  .dup-search { width: 100%; }
+  .dup-grid { grid-template-columns: 1fr; }
+  .dup-card { align-items: flex-start; }
+  .dup-actions { justify-content: flex-start; }
+  .dup-actions .btn { min-height: 34px; }
+  .list-toolbar input { min-width: 0; width: 100%; flex: 1 0 100%; }
+  .list-page { margin-left: 0; }
+}
+
+.side-link { min-height: 28px; padding: 0 8px; }
+@media (max-width: 700px) { .side-link { min-height: 34px; } }
+
+@media (max-width: 700px) {
+  .dup-card {
+    display: grid; grid-template-columns: 64px minmax(0, 1fr);
+    align-items: start; gap: 8px 10px; padding: 10px;
+  }
+  .dup-card img { grid-column: 1; grid-row: 1; width: 64px; height: 84px; }
+  .dup-main { grid-column: 2; grid-row: 1; }
+  .dup-title { white-space: normal; line-height: 1.35; word-break: break-word; }
+  .dup-sub { white-space: normal; line-height: 1.45; word-break: break-word; }
+  .dup-tags { flex-wrap: wrap; }
+  .dup-actions {
+    grid-column: 1 / -1; grid-row: 2; justify-content: flex-start;
+    gap: 6px; padding-top: 7px; border-top: 1px dashed var(--line);
+  }
+  .dup-actions .btn { min-height: 34px; }
+}

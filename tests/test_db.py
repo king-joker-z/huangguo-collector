@@ -320,6 +320,44 @@ class DatabaseStatsTests(unittest.TestCase):
         self.assertEqual(len(ids), 1)
         self.assertEqual(len(self.db.list_drama_ids()), 2)
 
+    def test_duplicate_groups_page_and_trim(self):
+        for site_id, title in (("11001", "分页重复A"), ("11002", "分页重复A"), ("11003", "独立标题B")):
+            card = {
+                "site_id": site_id, "module": "duanju", "title": title,
+                "url": f"https://example/video/{site_id}/", "cover_url": "",
+                "score": 0, "total_ep": 2, "views": "", "tags": [], "badges": [],
+            }
+            self.db.upsert_card(card)
+        page = self.db.duplicate_groups_page("duanju", page=1, per_page=1)
+        self.assertEqual(page["total"], 1)
+        self.assertEqual(page["pages"], 1)
+        self.assertEqual(len(page["groups"]), 1)
+        item = page["groups"][0]["items"][0]
+        self.assertNotIn("description", item)
+        self.assertNotIn("actors", item)
+        self.assertEqual(len(self.db.duplicate_groups_page("duanju", q="分页重复A")["groups"]), 1)
+        self.assertEqual(len(self.db.duplicate_groups_page("duanju", q="不存在")["groups"]), 0)
+
+    def test_subscriptions_page_and_stats(self):
+        ids = []
+        for site_id, title in (("12001", "订阅一"), ("12002", "订阅二"), ("12003", "订阅三")):
+            card = {
+                "site_id": site_id, "module": "duanju", "title": title,
+                "url": f"https://example/video/{site_id}/", "cover_url": "",
+                "score": 0, "total_ep": 2, "views": "", "tags": [], "badges": [],
+            }
+            drama_id, _, _ = self.db.upsert_card(card)
+            ids.append(drama_id)
+        self.db.set_subscription(ids[0])
+        self.db.set_subscription(ids[1], auto_download=False)
+        items = self.db.list_subscriptions(group="duanju", page=1, per_page=1)
+        self.assertEqual(self.db.count_subscriptions(group="duanju"), 2)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(len(self.db.list_subscriptions(group="duanju", q="订阅二")), 1)
+        stats = self.db.subscription_stats(group="duanju")
+        self.assertEqual(stats["total"], 2)
+        self.assertEqual(stats["auto"], 1)
+
     def test_manual_duplicate_preference(self):
         def make(site_id, total):
             card = {
@@ -496,6 +534,6 @@ class DatabaseStatsTests(unittest.TestCase):
         self.assertEqual(summary["errors"][0]["count"], 2)
         self.assertEqual(summary["errors"][0]["text"], "播放接口失败：视频不存在或不可播放")
 
-
 if __name__ == "__main__":
     unittest.main()
+

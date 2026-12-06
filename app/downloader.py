@@ -53,6 +53,7 @@ class DownloadManager:
         self.workers: list[threading.Thread] = []
         self.active_sources: dict[str, int] = {}
         self.source_lock = threading.Lock()
+        self._summary_cache: dict[str, tuple[float, dict]] = {}
         self.ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
 
     # ------------------------------------------------------------------ lifecycle
@@ -909,10 +910,16 @@ class DownloadManager:
         return data
 
     # -------------------------------------------------------------------- status
-    def active(self, group: str = "") -> list[dict]:
-        return self.db.active_tasks(group=group)
+    def active(self, group: str = "", drama_id: int = 0) -> list[dict]:
+        return self.db.active_tasks(group=group, drama_id=drama_id)
 
     def summary(self, group: str = "") -> dict:
+        # 活动轮询每 2 秒一次，任务总数不需要实时到毫秒；2 秒缓存能显著减少 NAS 上的全表扫描。
+        cache_key = group or "__all__"
+        now = time.monotonic()
+        cached = self._summary_cache.get(cache_key)
+        if cached and now - cached[0] < 2.0:
+            return dict(cached[1])
         if group:
             table = self.db.scope_table(group)
             query = f"""SELECT
@@ -931,7 +938,7 @@ class DownloadManager:
                  SUM(CASE WHEN state='paused' THEN 1 ELSE 0 END) AS paused_tasks
                FROM tasks"""
         row = self.db.query_one(query)
-        return {
+        result = {
             "downloading": int(row["downloading"] or 0) if row else 0,
             "queued": int(row["queued"] or 0) if row else 0,
             "done": int(row["done"] or 0) if row else 0,
@@ -941,3 +948,5 @@ class DownloadManager:
             "workers": self.worker_count,
             "ffmpeg": self.ffmpeg,
         }
+        self._summary_cache[cache_key] = (now, result)
+        return dict(result)

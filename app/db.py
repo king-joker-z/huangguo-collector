@@ -345,6 +345,13 @@ class Database:
         self._scope_views: set[str] = set()
         self._stats_lock = threading.Lock()
         self._stats_cache: dict[str, tuple[float, dict]] = {}
+        self._stats_refreshing: set[str] = set()
+        self._overview_refreshing = False
+        try:
+            path_obj = Path(path)
+            self._overview_file = path_obj.parent / "cache" / "overview.json" if str(path_obj) != ":memory:" else None
+        except (TypeError, ValueError):
+            self._overview_file = None
         self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=60)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -446,6 +453,7 @@ class Database:
             )
             self.conn.commit()
             self.resolve_all_duplicates()
+        self._load_overview_snapshot()
 
     # ------------------------------------------------------------------ basic
     def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
@@ -774,6 +782,84 @@ class Database:
             out.append(group)
         out.sort(key=lambda g: (not g["manual"], -len(g["items"]), g["title"]))
         return out
+
+    def duplicate_groups_page(self, scope: str = "", page: int = 1, per_page: int = 30,
+                              q: str = "") -> dict:
+        """分页返回同名去重组，避免一次构造几千组、几 MB JSON。"""
+        page = max(1, int(page or 1))
+        per_page = max(1, min(100, int(per_page or 30)))
+        outer_sql, outer_params = dedup_scope_sql("d")
+        where = [f"d.title_key<>''", outer_sql]
+        params: list[Any] = [*outer_params]
+        if q.strip():
+            needle = f"%{q.strip()}%"
+            where.append("(d.title LIKE ? OR d.title_zh LIKE ? OR d.title_key LIKE ?)")
+            params.extend([needle, needle, needle])
+        if scope:
+            modules = modules_in_group(scope)
+            if not modules:
+                return {"groups": [], "total": 0, "page": 1, "pages": 0, "per_page": per_page}
+            placeholders = ",".join("?" for _ in modules)
+            where.append(
+                "EXISTS (SELECT 1 FROM json_each(d.modules_json) jm "
+                f"WHERE jm.value IN ({placeholders}))"
+            )
+            params.extend(modules)
+        where_sql = " AND ".join(where)
+        key_rows = self.query(
+            f"""SELECT d.title_key AS title_key, COUNT(*) AS n,
+                       MAX(d.manual_preferred) AS manual
+                FROM dramas d WHERE {where_sql}
+                GROUP BY d.title_key HAVING COUNT(*)>1
+                ORDER BY manual DESC, n DESC, d.title_key""",
+            params,
+        )
+        total = len(key_rows)
+        pages = (total + per_page - 1) // per_page if total else 0
+        page = min(page, max(1, pages))
+        selected = key_rows[(page - 1) * per_page: page * per_page]
+        keys = [str(r["title_key"]) for r in selected]
+        if not keys:
+            return {"groups": [], "total": total, "page": page, "pages": pages, "per_page": per_page}
+        marks = ",".join("?" for _ in keys)
+        rows = self.query(
+            f"""SELECT d.*,
+                 (SELECT COUNT(*) FROM episodes e WHERE e.drama_id=d.id AND e.state='done') AS done_ep,
+                 (SELECT COUNT(*) FROM episodes e WHERE e.drama_id=d.id) AS ep_rows,
+                 (SELECT COUNT(*) FROM subscriptions s WHERE s.drama_id=d.id AND s.enabled=1) AS subscribed_flag,
+                 (SELECT s.quality FROM subscriptions s WHERE s.drama_id=d.id LIMIT 1) AS sub_quality,
+                 (SELECT s.auto_download FROM subscriptions s WHERE s.drama_id=d.id LIMIT 1) AS sub_auto
+               FROM dramas d
+               WHERE d.title_key IN ({marks}) AND {where_sql}
+               ORDER BY d.title_key, d.is_duplicate, d.manual_preferred DESC, d.total_ep DESC, d.id""",
+            [*keys, *params],
+        )
+        groups: dict[str, dict] = {}
+        for row in rows:
+            item = self._drama_dict(row)
+            # 去重页只渲染这些字段，裁掉演员/标签/简介可把响应从几 MB 降到几百 KB。
+            item = {
+                k: item.get(k) for k in (
+                    "id", "title", "title_original", "title_zh", "source", "source_label",
+                    "module", "module_label", "raw_site_id", "cover", "is_duplicate",
+                    "keep_separate", "manual_preferred", "done_ep", "total_ep", "ep_rows",
+                    "subscribed", "sub_quality", "sub_auto",
+                )
+            }
+            key = str(row["title_key"])
+            group = groups.setdefault(key, {"key": key, "title": item["title"], "items": []})
+            group["items"].append(item)
+        out = []
+        for key in keys:
+            group = groups.get(key)
+            if not group or not group["items"]:
+                continue
+            visible = [i for i in group["items"] if not i["is_duplicate"]]
+            group["preferred"] = visible[0] if visible else group["items"][0]
+            group["duplicates"] = [i for i in group["items"] if i["is_duplicate"]]
+            group["manual"] = bool(group["preferred"].get("manual_preferred"))
+            out.append(group)
+        return {"groups": out, "total": total, "page": page, "pages": pages, "per_page": per_page}
 
     def prefer_duplicate(self, drama_id: int, merge_metadata: bool = True) -> str:
         row = self.get_drama(drama_id)
@@ -1130,8 +1216,18 @@ class Database:
             (now_str(), int(count), drama_id),
         )
 
-    def list_subscriptions(self, group: str = "") -> list[dict]:
+    def list_subscriptions(self, group: str = "", page: int = 1, per_page: int = 50,
+                           q: str = "") -> list[dict]:
         table = self._scope_table(group)
+        where: list[str] = []
+        params: list[Any] = []
+        if q.strip():
+            needle = f"%{q.strip()}%"
+            where.append("(d.title LIKE ? OR d.title_zh LIKE ? OR d.site_id LIKE ? OR d.creator_key LIKE ?)")
+            params.extend([needle] * 4)
+        where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+        page = max(1, int(page or 1))
+        per_page = max(1, min(100, int(per_page or 50)))
         rows = self.query(
             f"""SELECT d.*,
                  s.quality AS sub_quality,
@@ -1146,13 +1242,53 @@ class Database:
                  (SELECT COUNT(*) FROM episodes e WHERE e.drama_id=d.id) AS ep_rows,
                  (SELECT COUNT(*) FROM tasks t WHERE t.drama_id=d.id AND t.state IN ('queued','downloading')) AS active_tasks
                FROM subscriptions s JOIN {table} d ON d.id=s.drama_id
-               ORDER BY d.has_update DESC, s.created_at DESC"""
+               {where_sql}
+               ORDER BY d.has_update DESC, s.created_at DESC
+               LIMIT ? OFFSET ?""",
+            [*params, per_page, (page - 1) * per_page],
         )
         items = [self._drama_dict(r) for r in rows]
         tag_map = self.tags_for_dramas([int(r["id"]) for r in rows])
         for item in items:
             item["tags"] = tag_map.get(item["id"], [])
         return items
+
+    def count_subscriptions(self, group: str = "", q: str = "") -> int:
+        table = self._scope_table(group)
+        where: list[str] = []
+        params: list[Any] = []
+        if q.strip():
+            needle = f"%{q.strip()}%"
+            where.append("(d.title LIKE ? OR d.title_zh LIKE ? OR d.site_id LIKE ? OR d.creator_key LIKE ?)")
+            params.extend([needle] * 4)
+        where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+        row = self.query_one(
+            f"SELECT COUNT(*) n FROM subscriptions s JOIN {table} d ON d.id=s.drama_id {where_sql}",
+            params,
+        )
+        return int((row and row["n"]) or 0)
+
+    def subscription_stats(self, group: str = "", q: str = "") -> dict:
+        table = self._scope_table(group)
+        where: list[str] = []
+        params: list[Any] = []
+        if q.strip():
+            needle = f"%{q.strip()}%"
+            where.append("(d.title LIKE ? OR d.title_zh LIKE ? OR d.site_id LIKE ? OR d.creator_key LIKE ?)")
+            params.extend([needle] * 4)
+        row = self.query_one(
+            f"""SELECT COUNT(*) AS total,
+                       COALESCE(SUM(CASE WHEN d.has_update=1 THEN 1 ELSE 0 END),0) AS updates,
+                       COALESCE(SUM(CASE WHEN s.auto_download=1 THEN 1 ELSE 0 END),0) AS auto
+                FROM subscriptions s JOIN {table} d ON d.id=s.drama_id
+                {('WHERE ' + ' AND '.join(where)) if where else ''}""",
+            params,
+        )
+        return {
+            "total": int((row and row["total"]) or 0),
+            "updates": int((row and row["updates"]) or 0),
+            "auto": int((row and row["auto"]) or 0),
+        }
 
     # ------------------------------------------------------------- creator subs
     def actor_options(self, group: str = "") -> list[dict]:
@@ -1313,6 +1449,35 @@ class Database:
             "videos": int((row and row["videos"]) or 0),
             "done": int((row and row["done"]) or 0),
             "downloading": int((row and row["downloading"]) or 0),
+        }
+
+    def creator_video_stats_map(self, source: str) -> dict[str, dict]:
+        """一次聚合所有博主的影片/已下载/下载中数量，避免逐博主 N+1。"""
+        rows = self.query(
+            """SELECT d.creator_key AS creator_key,
+                      COUNT(*) AS videos,
+                      SUM(CASE WHEN COALESCE(e.done_ep,0)>0 THEN 1 ELSE 0 END) AS done,
+                      SUM(CASE WHEN COALESCE(t.active_tasks,0)>0 THEN 1 ELSE 0 END) AS downloading
+               FROM dramas d
+               LEFT JOIN (
+                 SELECT drama_id, COUNT(*) AS done_ep FROM episodes
+                 WHERE state='done' GROUP BY drama_id
+               ) e ON e.drama_id=d.id
+               LEFT JOIN (
+                 SELECT drama_id, COUNT(*) AS active_tasks FROM tasks
+                 WHERE state IN ('queued','downloading') GROUP BY drama_id
+               ) t ON t.drama_id=d.id
+               WHERE d.source=? AND COALESCE(d.creator_key,'')<>''
+               GROUP BY d.creator_key""",
+            (str(source),),
+        )
+        return {
+            str(row["creator_key"]): {
+                "videos": int(row["videos"] or 0),
+                "done": int(row["done"] or 0),
+                "downloading": int(row["downloading"] or 0),
+            }
+            for row in rows
         }
 
     # --------------------------------------------------------------- schedules
@@ -1520,8 +1685,24 @@ class Database:
         ]
         return {"total": len(rows), "errors": errors}
 
-    def active_tasks(self, group: str = "") -> list[dict]:
-        return self.list_tasks(["queued", "downloading"], limit=500, group=group)
+    def active_tasks(self, group: str = "", drama_id: int = 0) -> list[dict]:
+        """当前活跃任务。详情页只传 drama_id，避免每次拉全库 500 条。"""
+        table = self._scope_table(group)
+        where = "t.state IN ('queued','downloading')"
+        params: list[Any] = []
+        if drama_id:
+            where += " AND t.drama_id=?"
+            params.append(int(drama_id))
+        rows = self.query(
+            f"""SELECT t.*, d.title AS drama_title, d.site_id, d.module
+                FROM tasks t JOIN dramas d ON d.id=t.drama_id
+                JOIN {table} s ON s.id=d.id
+                WHERE {where}
+                ORDER BY CASE t.state WHEN 'downloading' THEN 0 ELSE 1 END,
+                         t.updated_at DESC LIMIT 500""",
+            params,
+        )
+        return [dict(r) for r in rows]
 
     def clear_finished_tasks(self) -> None:
         self.execute("DELETE FROM tasks WHERE state IN ('done','canceled')")
@@ -1902,15 +2083,31 @@ class Database:
             item["tags"] = tag_map.get(item["id"], [])
         return items
 
-    def overview(self, ttl: float = 30.0) -> dict:
-        """导航页轻量概览：只算分区/模块数量，不做下载状态和分集聚合。"""
+    def overview(self, ttl: float = 300.0, stale: float = 86400.0) -> dict:
+        """导航页轻量概览：只算分区/模块数量，不做下载状态和分集聚合。
+
+        先返回上次快照，再在后台刷新，避免 NAS 满负载时首页等 8 秒。
+        """
         cache_key = "__overview__"
+        if ttl <= 0:
+            data = self._compute_overview()
+            self._store_overview(data)
+            return data
         now_mono = time.monotonic()
-        if ttl > 0:
-            with self._stats_lock:
-                cached = self._stats_cache.get(cache_key)
-                if cached and now_mono - cached[0] < ttl:
-                    return copy.deepcopy(cached[1])
+        with self._stats_lock:
+            cached = self._stats_cache.get(cache_key)
+        if cached:
+            age = now_mono - cached[0]
+            if age < ttl:
+                return copy.deepcopy(cached[1])
+            if age < stale:
+                self._refresh_overview_async()
+                return copy.deepcopy(cached[1])
+        data = self._compute_overview()
+        self._store_overview(data)
+        return data
+
+    def _compute_overview(self) -> dict:
         by_module = {
             str(r["module"]): int(r["n"])
             for r in self.query(
@@ -1931,14 +2128,53 @@ class Database:
             )
             by_group[group_key] = int(row["n"]) if row else 0
         last_row = self.query_one("SELECT MAX(last_scraped_at) AS t FROM visible_dramas")
-        result = {
+        return {
             "by_group": by_group,
             "by_module": by_module,
             "last_scraped_at": (last_row["t"] if last_row and last_row["t"] else ""),
         }
+
+    def _store_overview(self, data: dict) -> None:
         with self._stats_lock:
-            self._stats_cache[cache_key] = (now_mono, copy.deepcopy(result))
-        return result
+            self._stats_cache["__overview__"] = (time.monotonic(), copy.deepcopy(data))
+        if not self._overview_file:
+            return
+        try:
+            self._overview_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._overview_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"saved_at": time.time(), "data": data}, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._overview_file)
+        except OSError:
+            pass
+
+    def _refresh_overview_async(self) -> None:
+        with self._stats_lock:
+            if self._overview_refreshing:
+                return
+            self._overview_refreshing = True
+
+        def refresh() -> None:
+            try:
+                self._store_overview(self._compute_overview())
+            finally:
+                with self._stats_lock:
+                    self._overview_refreshing = False
+
+        threading.Thread(target=refresh, name="overview-refresh", daemon=True).start()
+
+    def _load_overview_snapshot(self) -> None:
+        if not self._overview_file or not self._overview_file.is_file():
+            return
+        try:
+            raw = json.loads(self._overview_file.read_text(encoding="utf-8"))
+            data = raw.get("data")
+            saved_at = float(raw.get("saved_at") or 0)
+            if not isinstance(data, dict):
+                return
+            age = max(0.0, time.time() - saved_at)
+            self._stats_cache["__overview__"] = (time.monotonic() - age, data)
+        except (OSError, ValueError, TypeError):
+            pass
 
     def stats(self, ttl: float = 2.0, group: str = "", include_groups: bool = True) -> dict:
         # 写真分区只有 photo_* 表，没有剧集；不要为了零行去扫 6 万条 dramas。
@@ -1958,11 +2194,16 @@ class Database:
         if not include_groups:
             cache_key += "|nogroups"
         now_mono = time.monotonic()
+        cached = None
         if ttl > 0:
             with self._stats_lock:
                 cached = self._stats_cache.get(cache_key)
-                if cached and now_mono - cached[0] < ttl:
-                    return copy.deepcopy(cached[1])
+            if cached and now_mono - cached[0] < ttl:
+                return copy.deepcopy(cached[1])
+            if cached:
+                # 先返回旧统计，后台再算；满负载时接口不再把 9 秒查询压到用户身上。
+                self._refresh_stats_async(cache_key, group, include_groups)
+                return copy.deepcopy(cached[1])
         total = int(self.query_one(f"SELECT COUNT(*) n FROM {table}")["n"])
         by_module = {
             r["module"]: int(r["n"])
@@ -2106,6 +2347,21 @@ class Database:
         with self._stats_lock:
             self._stats_cache[cache_key] = (now_mono, copy.deepcopy(result))
         return result
+
+    def _refresh_stats_async(self, cache_key: str, group: str, include_groups: bool) -> None:
+        with self._stats_lock:
+            if cache_key in self._stats_refreshing:
+                return
+            self._stats_refreshing.add(cache_key)
+
+        def refresh() -> None:
+            try:
+                self.stats(ttl=0, group=group, include_groups=include_groups)
+            finally:
+                with self._stats_lock:
+                    self._stats_refreshing.discard(cache_key)
+
+        threading.Thread(target=refresh, name="stats-refresh", daemon=True).start()
 
     # ------------------------------------------------------------- 字幕任务队列
     def enqueue_subtitle_job(self, drama_id: int, ep: int, video_path: str,
