@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
-from . import nfo
+from . import covers, nfo
 from .actors import ensure_avatars
 from .assets import asset_health
 from .config import (
@@ -1468,11 +1468,19 @@ def cover_status():
 
 
 # --------------------------------------------------------------------- photos
-def _photo_item(item: dict) -> dict:
+def _photo_item(item: dict, cover_names: set[str] | None = None) -> dict:
+    """写真条目补上可访问的封面 / PDF 地址。
+
+    ``cover_names`` 是封面目录的文件名集合：列表页传进来，一页 36 张只列一次目录。
+    """
     data = dict(item)
     data["tags"] = item.get("tags") or []
     cover_path = Path(str(item.get("cover_path") or ""))
-    data["cover"] = f"/covers/photos/{item['id']}.jpg" if cover_path.is_file() else str(item.get("cover_url") or "")
+    if cover_names is not None:
+        has_cover = cover_path.name in cover_names
+    else:
+        has_cover = cover_path.is_file()
+    data["cover"] = f"/covers/photos/{item['id']}.jpg" if has_cover else str(item.get("cover_url") or "")
     pdf_path = Path(str(item.get("pdf_path") or ""))
     data["pdf_url"] = f"/api/photos/{item['id']}/pdf" if pdf_path.is_file() else ""
     data["pdf_ready"] = bool(data["pdf_url"])
@@ -1613,7 +1621,8 @@ def photo_list(
         favorite=bool(favorite), sort=sort, page=page, per_page=per_page,
         exclude_categories=list(photos.hidden_categories()),
     )
-    data["items"] = [_photo_item(item) for item in data["items"]]
+    cover_names = covers.cover_names(COVERS_DIR / "photos")
+    data["items"] = [_photo_item(item, cover_names) for item in data["items"]]
     data["stats"] = photos.photo_stats(ttl=10)
     return ok(**data)
 
@@ -1906,21 +1915,36 @@ _local_sync_lock = threading.Lock()
 
 
 def _local_sync_candidates(group: str = "") -> list[dict]:
-    rows = db.query(
-        "SELECT DISTINCT d.id FROM dramas d JOIN episodes e ON e.drama_id=d.id "
-        "WHERE e.state='done' AND d.is_duplicate=0"
-    )
+    """本地还是旧名（未同步译名）的条目。
+
+    以前是「先查一遍候选剧，再对每一部 get_drama_detail()」，几千部剧就是几千次
+    查询，而且每次 detail 都带上全部分集。改成两条批量查询：剧一行一条，
+    分集一次取回按剧分组，剩下的只是纯字符串比较，不碰文件系统。
+    """
     allowed = set(modules_in_group(group)) if group else None
+    rows = db.query(
+        "SELECT d.* FROM dramas d WHERE d.is_duplicate=0 AND EXISTS ("
+        "  SELECT 1 FROM episodes e WHERE e.drama_id=d.id AND e.state='done'"
+        "  AND e.file_path<>'')"
+    )
+    episodes: dict[int, list[dict]] = {}
+    for row in db.query(
+        "SELECT drama_id, ep, file_path, state FROM episodes "
+        "WHERE state='done' AND file_path<>''"
+    ):
+        episodes.setdefault(int(row["drama_id"]), []).append({
+            "ep": int(row["ep"] or 0),
+            "file_path": str(row["file_path"] or ""),
+            "state": "done",
+        })
     found: list[dict] = []
     for row in rows:
-        detail = db.get_drama_detail(int(row["id"]))
-        if not detail:
+        drama = dict(row)
+        if allowed and str(drama.get("module") or "") not in allowed:
             continue
-        if allowed and str(detail.get("module") or "") not in allowed:
-            continue
-        state = nfo.local_name_state(settings, detail, detail.get("episodes") or [])
+        state = nfo.local_name_state(settings, drama, episodes.get(int(drama["id"])) or [])
         if state:
-            state["module"] = detail.get("module")
+            state["module"] = drama.get("module")
             found.append(state)
     return found
 

@@ -547,7 +547,30 @@ def refresh_fanart_thumb(settings: Settings, drama: dict, episodes: list[dict]) 
 
 
 # ------------------------------------------------------------------ 本地改名同步
+def _norm(path: Path) -> str:
+    """词法规范化：不做 resolve（Windows 上每次 resolve 都是一次 _getfinalpathname，
+    NAS 上更是逐个路径分量的网络往返）。这些路径都是本程序自己拼出来的，
+    不需要靠解析符号链接来判断同一个位置。"""
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
 def _same_path(left: Path, right: Path) -> bool:
+    """同一个位置？纯词法比较。
+
+    以前这里调 Path.resolve()：它在 Windows 上是一次 _getfinalpathname，在 NAS
+    挂载上还要逐个路径分量往返。扫描「哪些条目还没改名」时，每集都要比一次，
+    几千集就是上万次系统调用——这才是同步预览按钮卡住的真正原因。
+    """
+    try:
+        return _norm(left) == _norm(right)
+    except (OSError, ValueError):
+        return False
+
+
+def _same_real(left: Path, right: Path) -> bool:
+    """真实路径比较（会解析符号链接/大小写）。只用在真正要动文件的地方。"""
+    if _same_path(left, right):
+        return True
     try:
         return left.resolve() == right.resolve()
     except OSError:
@@ -556,17 +579,19 @@ def _same_path(left: Path, right: Path) -> bool:
 
 def _inside(child: Path, parent: Path) -> bool:
     """child 是否在 parent 目录内部（含相等）。"""
-    try:
-        child_r = child.resolve()
-        parent_r = parent.resolve()
-    except OSError:
+    left, right = _norm(child), _norm(parent)
+    if left == right:
         return True
-    return child_r == parent_r or parent_r in child_r.parents
+    try:
+        rel = os.path.relpath(left, right)
+    except ValueError:
+        return True
+    return not (rel.startswith("..") or rel == ".")
 
 
 def _move_dir(old: Path, new: Path) -> None:
     """把旧目录整体搬进新目录；目标已存在时按文件合并（同名文件保留新目录的）。"""
-    if not old.exists() or _same_path(old, new):
+    if not old.exists() or _same_real(old, new):
         return
     try:
         if not new.exists():

@@ -135,6 +135,31 @@ class LocalSyncTests(unittest.TestCase):
         Translator(self.db, self.settings).sync_local_titles(did, "film")
         self.assertTrue(old_folder.exists())
 
+    def test_pending_scan_uses_batch_queries(self):
+        """「未改名条目」扫描不能对每部剧查一次详情：几千部剧时会拖到超时。"""
+        import app.api as api_mod
+        from unittest import mock
+
+        ids = []
+        for n in range(1, 6):
+            did = self._make(f"b{n}", "duanju", f"Batch Title {n}", total_ep=2)
+            folder = self._lay_down("duanju", f"Batch Title {n}", 2021, [1, 2])
+            for ep in (1, 2):
+                path = nfo.episode_path(
+                    self.settings, {"module": "duanju", "title": f"Batch Title {n}",
+                                    "title_zh": "", "year": 2021}, ep)
+                self.db.set_episode_state(did, ep, "done", str(path), 100)
+            self.db.execute("UPDATE dramas SET title_zh=? WHERE id=?",
+                            (f"批量剧名 {n}", did))
+            ids.append(did)
+        with mock.patch.object(api_mod, "db", self.db), \
+             mock.patch.object(api_mod, "settings", self.settings), \
+             mock.patch.object(Database, "get_drama_detail",
+                               side_effect=AssertionError("不应逐部剧查详情")):
+            found = api_mod._local_sync_candidates()
+        self.assertEqual({item["id"] for item in found}, set(ids))
+        self.assertTrue(all(item["kind"] == "folder" for item in found))
+
 
 if __name__ == "__main__":
     unittest.main()

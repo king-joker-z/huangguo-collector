@@ -236,6 +236,45 @@ class ImageRepairTests(unittest.TestCase):
         self.db.execute("UPDATE dramas SET cover_path=? WHERE id=?", (str(cover), self.drama_id))
         self.assertEqual(self.images.collect(group="film"), [])
 
+    def test_collect_lists_cover_dir_once_regardless_of_library_size(self):
+        """整库缺图扫描不能按剧数做文件系统调用，否则几千部剧时预览按钮会超时。"""
+        from app import covers as covers_mod
+        for n in range(2, 61):
+            self.db.upsert_card({
+                "site_id": f"ph_bulk{n}", "module": "ph_creator", "title": f"Bulk {n}",
+                "url": f"https://x.example.com/view_video.php?viewkey=b{n}",
+                "total_ep": 1, "tags": [], "badges": [], "source": "ph",
+            })
+        calls = {"scandir": 0, "stat": 0}
+        real_scandir, real_stat = covers_mod.os.scandir, covers_mod.os.stat
+        with mock.patch.object(covers_mod.os, "scandir",
+                               lambda p: (calls.__setitem__("scandir", calls["scandir"] + 1),
+                                          real_scandir(p))[1]), \
+             mock.patch.object(covers_mod.os, "stat",
+                               lambda p, **kw: (calls.__setitem__("stat", calls["stat"] + 1),
+                                                real_stat(p, **kw))[1]):
+            hits = self.images.collect(group="film")
+        self.assertGreaterEqual(len(hits), 60)
+        # 60 部未下载剧：封面目录只列一次，不应按剧数各查一遍
+        self.assertEqual(calls["scandir"], 1)
+        self.assertLessEqual(calls["stat"], 6)
+
+    def test_collect_detects_missing_poster_and_zero_byte_cover(self):
+        """已下载剧仍要按真实文件判断 poster/缩略图；0 字节封面算缺失。"""
+        drama = dict(self.db.get_drama(self.drama_id))
+        folder = nfo.show_folder(self.settings, drama)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "poster.jpg").write_bytes(b"")
+        cover = self.root / "covers" / "ph_i1.jpg"
+        cover.parent.mkdir(parents=True, exist_ok=True)
+        cover.write_bytes(b"c")
+        self.db.execute("UPDATE dramas SET cover_path=? WHERE id=?", (str(cover), self.drama_id))
+        hits = {h["id"]: h for h in self.images.collect(group="film")}
+        self.assertIn("poster", hits[self.drama_id]["gaps"])
+        cover.write_bytes(b"")
+        hits = {h["id"]: h for h in self.images.collect(group="film")}
+        self.assertIn("cover", hits[self.drama_id]["gaps"])
+
 
 if __name__ == "__main__":
     unittest.main()

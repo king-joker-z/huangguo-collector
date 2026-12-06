@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import platform
 import threading
 import time
@@ -124,42 +125,83 @@ class CoverBackfillManager:
                 )
 
 
-def cover_missing(drama) -> bool:
-    """站点封面：DB 路径失效或文件不存在时，再看 data/covers 里按 site_id 命名的缓存。"""
+def cover_names(folder: Path) -> set[str] | None:
+    """一个目录里的文件名集合（一次 readdir），目录不可读返回 None。"""
+    try:
+        with os.scandir(str(folder)) as it:
+            return {entry.name for entry in it}
+    except OSError:
+        return None
+
+
+def cover_missing(drama, cached_names: set[str] | None = None) -> bool:
+    """站点封面：DB 路径失效或文件不存在时，再看 data/covers 里按 site_id 命名的缓存。
+
+    ``cached_names`` 是所属封面目录的文件名集合：整库扫描时传进来，几千部剧
+    就只列举一次目录，而不是每部剧两次 stat（NAS 上这是分钟级的差距）。
+    用集合时只看文件名、不再逐部剧看大小；0 字节封面会当作存在——卡片接口
+    自己还会按大小回退远程图，补图任务也仍按真实大小重算，不会漏修。
+    """
     text = str(drama.get("cover_path") or "").strip()
     if text:
         cover = Path(text)
-        try:
-            if cover.is_file() and cover.stat().st_size > 0:
+        if cached_names is not None and not _outside(cover, COVERS_DIR):
+            if cover.name in cached_names:
                 return False
-        except OSError:
-            pass
+        else:
+            try:
+                if cover.is_file() and cover.stat().st_size > 0:
+                    return False
+            except OSError:
+                pass
     site_cover = COVERS_DIR / f"{drama.get('site_id') or ''}.jpg"
+    if cached_names is not None:
+        return site_cover.name not in cached_names
     try:
         return not (site_cover.is_file() and site_cover.stat().st_size > 0)
     except OSError:
         return True
 
 
-def missing_images(settings: Settings, drama, episodes) -> list[str]:
+def _outside(path: Path, folder: Path) -> bool:
+    """词法判断是否在目录之外（不用 resolve，避免每部剧一次 _getfinalpathname）。"""
+    left = os.path.normcase(os.path.normpath(str(path)))
+    right = os.path.normcase(os.path.normpath(str(folder)))
+    try:
+        rel = os.path.relpath(left, right)
+    except ValueError:  # 跨盘符
+        return True
+    return rel.startswith("..") or rel == "."
+
+
+def has_file(path) -> bool:
+    """文件存在且非空。一次 os.stat，而不是 exists() + stat() 两次。"""
+    try:
+        return os.stat(str(path)).st_size > 0
+    except OSError:
+        return False
+
+
+def missing_images(settings: Settings, drama, episodes,
+                   cached_names: set[str] | None = None) -> list[str]:
     """检查一条已下载条目的图片缺口：poster / fanart / 缩略图 / 站点封面。"""
     folder = nfo.show_folder(settings, drama)
     gaps: list[str] = []
-    if cover_missing(drama):
+    if cover_missing(drama, cached_names):
         gaps.append("cover")
     poster = folder / "poster.jpg"
-    if not (poster.exists() and poster.stat().st_size > 0):
+    if not has_file(poster):
         gaps.append("poster")
     group = module_group(str(drama.get("module") or ""))
     if settings.get("write_fanart", group=group) == "1":
         fanart = folder / "fanart.jpg"
-        if not (fanart.exists() and fanart.stat().st_size > 0):
+        if not has_file(fanart):
             gaps.append("fanart")
     for episode in episodes:
         if episode.get("state") != "done":
             continue
         thumb = nfo.episode_thumb_path(settings, drama, int(episode.get("ep") or 0))
-        if not (thumb.exists() and thumb.stat().st_size > 0):
+        if not has_file(thumb):
             gaps.append("thumb")
             break
     return gaps
@@ -198,9 +240,15 @@ class ImageRepairManager:
 
     def collect(self, group: str = "", drama_ids: list[int] | None = None,
                 episode_covers: bool = False) -> list[dict]:
-        """只查必要字段，几千部短剧也能秒出结果；只有已下载的才去算 poster/thumb。"""
+        """只查必要字段，几千部短剧也能秒出结果；只有已下载的才去算 poster/thumb。
+
+        这一路以前是「每部剧两次 stat 查封面 + 每部已下载剧再查一次详情」：
+        整库 3,373 部时是六七千次文件系统调用加三千次查询，NAS 上预览按钮直接转圈。
+        现在封面目录只列举一次，详情与分集各用一条查询批量取回。
+        """
         table = self.db.scope_table(group)
-        sql = (f"SELECT d.id,d.title,d.cover_path,d.site_id,d.module,d.source,"
+        sql = (f"SELECT d.id,d.title,d.title_zh,d.actors_json,d.year,d.premiered,d.author,"
+               f"d.keep_separate,d.cover_path,d.site_id,d.module,d.source,"
                f"(SELECT COUNT(*) FROM episodes e WHERE e.drama_id=d.id AND e.state='done') done_ep "
                f"FROM dramas d JOIN {table} s ON s.id=d.id")
         params: list = []
@@ -214,15 +262,26 @@ class ImageRepairManager:
                 "SELECT drama_id, COUNT(*) n FROM episodes WHERE IFNULL(cover_path,'')='' GROUP BY drama_id"
             ):
                 missing_eps[int(r["drama_id"])] = int(r["n"])
+        # 已下载剧的分集号：一次查回，避免每部剧再 get_drama_detail()
+        done_eps: dict[int, list[dict]] = {}
+        wanted = {int(r["id"]) for r in rows if int(r.get("done_ep") or 0) > 0}
+        if wanted:
+            for r in self.db.query(
+                "SELECT drama_id, ep FROM episodes WHERE state='done' ORDER BY drama_id, ep"
+            ):
+                drama_id = int(r["drama_id"])
+                if drama_id in wanted:
+                    done_eps.setdefault(drama_id, []).append(
+                        {"ep": int(r["ep"] or 0), "state": "done"})
+        names = cover_names(COVERS_DIR)
         hits: list[dict] = []
         for row in rows:
             gaps: list[str] = []
-            if cover_missing(row):
-                gaps.append("cover")
             if int(row.get("done_ep") or 0) > 0:
-                detail = self.db.get_drama_detail(int(row["id"]))
-                if detail:
-                    gaps = missing_images(self.settings, detail, detail.get("episodes") or [])
+                gaps = missing_images(self.settings, row, done_eps.get(int(row["id"])) or [],
+                                      cached_names=names)
+            elif cover_missing(row, names):
+                gaps.append("cover")
             if episode_covers and missing_eps.get(int(row["id"])):
                 provider = self.scrapers.get(str(row.get("source") or "huangguo"))
                 if provider is not None and hasattr(provider, "save_episode_covers"):
