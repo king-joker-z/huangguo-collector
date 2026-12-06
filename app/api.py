@@ -2054,7 +2054,9 @@ def subtitle_status(group: str = Query(""), state: str = Query(""), q: str = Que
         subtitles=status,
         jobs=db.subtitle_jobs_page(state=state, q=q, limit=limit, offset=offset),
         total=db.subtitle_jobs_count(state=state, q=q),
-        pending=len(subtitles.pending_episodes(group=group)),
+        # 计数走纯 SQL。以前这里取 len(pending_episodes())，每次都把全部已下载集
+        # 查出来再逐集做两次文件系统检查，几千集时这个 2 秒轮询会直接超时。
+        pending=db.subtitle_pending_count(group=group),
         group=group,
     )
 

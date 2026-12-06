@@ -1416,11 +1416,10 @@ class SubtitleManager:
         if zh_subtitle_path(path).exists() and not force:
             return False
         # 上次判定「无人声/纯音乐」的，别再自动抓回来重跑 35 秒（要重做请显式强制）
-        if not force and (int(drama_id), int(ep)) in self.db.subtitle_nospeech_pairs():
+        if not force and self.db.subtitle_is_nospeech(int(drama_id), int(ep)):
             return False
         # 同一个视频文件只允许一个任务在队列里：别的剧集/分集也指向同一路径时不再重复入队
-        busy = self.db.subtitle_job_paths(["queued", "running"])
-        if str(path) in busy:
+        if self.db.subtitle_path_busy(str(path)):
             return False
         queued = self.db.enqueue_subtitle_job(
             int(drama_id), int(ep), str(path),
@@ -1438,11 +1437,18 @@ class SubtitleManager:
             return 0, "没有需要生成字幕的已下载视频"
         if limit:
             rows = rows[:limit]
-        queued = 0
+        # pending_episodes 已经做过文件存在性、字幕存在性、任务去重；
+        # 这里不再逐集重复查「无人声集合 / 队列路径集合」，否则几千集就是几千次查询。
+        items: list[tuple[int, int, str]] = []
+        seen_paths: set[str] = set()
         for row in rows:
-            if self.enqueue_episode(int(row["drama_id"]), int(row["ep"]),
-                                    str(row["file_path"]), force=force):
-                queued += 1
+            path = str(row["file_path"])
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
+            items.append((int(row["drama_id"]), int(row["ep"]), path))
+        queued = self.db.enqueue_subtitle_jobs(items)
+        logger.info("字幕批量入队 %s 条（候选 %s 条）", queued, len(items))
         message = f"已加入字幕队列 {queued} 条"
         if not self.translator.ready():
             message += "；注意：字幕大模型还没配置，只有自带中文字幕的视频能直接出结果"
@@ -1464,18 +1470,40 @@ class SubtitleManager:
         rows = [dict(row) for row in self.db.query(sql, params)]
         busy = self.db.subtitle_job_pairs(["queued", "running"])
         nospeech = set() if force else self.db.subtitle_nospeech_pairs()
+        dir_files: dict[str, set[str]] = {}
         out = []
         for row in rows:
-            video = Path(str(row["file_path"]))
-            if not video.is_file():
-                continue
-            if zh_subtitle_path(video).exists():
-                continue
             pair = (int(row["drama_id"]), int(row["ep"]))
             if pair in busy or pair in nospeech:
                 continue
+            video = Path(str(row["file_path"]))
+            names = self._dir_names(video.parent, dir_files)
+            # 一次目录列举代替每集两次 stat：NAS 上几千集逐条 is_file()/exists()
+            # 是最容易把接口拖到超时的地方（每集两次网络文件系统调用）。
+            if names is None or video.name not in names:
+                continue
+            if (video.stem + ".zh.srt") in names:
+                continue
             out.append(row)
         return out
+
+    @staticmethod
+    def _dir_names(folder: Path, cache: dict[str, set[str]]) -> set[str] | None:
+        """列出目录内的文件名（带缓存）；目录不可读时返回 None。
+
+        只取名字、不逐条 stat：SMB/NFS 上 readdir 已经带回目录项，
+        再对每个条目做一次属性查询等于把放射状的小请求又翻一倍。
+        """
+        key = str(folder)
+        if key in cache:
+            return cache[key]
+        try:
+            with os.scandir(folder) as it:
+                names = {entry.name for entry in it}
+        except OSError:
+            names = None
+        cache[key] = names
+        return names
 
     # ------------------------------------------------------------------ 控制
     def cancel(self, job_id: int) -> bool:

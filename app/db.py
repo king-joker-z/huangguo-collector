@@ -74,6 +74,25 @@ CREATE TABLE IF NOT EXISTS drama_modules (
     PRIMARY KEY (drama_id, module)
 );
 CREATE INDEX IF NOT EXISTS idx_drama_modules_module ON drama_modules(module, drama_id);
+
+-- 模块镜像由触发器维护：任何写入路径（包括以后新增的）都不会漏同步，
+-- 否则分区过滤会悄悄漏掉这些剧集，且很难排查。
+CREATE TRIGGER IF NOT EXISTS trg_dramas_modules_ins AFTER INSERT ON dramas
+BEGIN
+  INSERT OR IGNORE INTO drama_modules(drama_id, module)
+  SELECT new.id, value FROM json_each(
+    CASE WHEN new.modules_json IS NULL OR new.modules_json=''
+         THEN json_array(new.module) ELSE new.modules_json END);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_dramas_modules_upd
+AFTER UPDATE OF modules_json, module ON dramas
+BEGIN
+  DELETE FROM drama_modules WHERE drama_id=new.id;
+  INSERT OR IGNORE INTO drama_modules(drama_id, module)
+  SELECT new.id, value FROM json_each(
+    CASE WHEN new.modules_json IS NULL OR new.modules_json=''
+         THEN json_array(new.module) ELSE new.modules_json END);
+END;
 CREATE INDEX IF NOT EXISTS idx_dramas_update ON dramas(has_update);
 CREATE INDEX IF NOT EXISTS idx_dramas_score ON dramas(score);
 CREATE INDEX IF NOT EXISTS idx_dramas_last_scraped ON dramas(last_scraped_at DESC);
@@ -227,6 +246,10 @@ CREATE TABLE IF NOT EXISTS subtitle_jobs (
     UNIQUE(drama_id, ep)
 );
 CREATE INDEX IF NOT EXISTS idx_subtitle_jobs_state ON subtitle_jobs(state);
+-- 领取任务：WHERE state='queued' ORDER BY id LIMIT 1，复合索引可直接取到，不必回表排序。
+CREATE INDEX IF NOT EXISTS idx_subtitle_jobs_state_id ON subtitle_jobs(state, id);
+-- (drama_id, ep) 已有 UNIQUE 约束自带的索引，不再重复建；清掉中间版本误建的冗余索引。
+DROP INDEX IF EXISTS idx_subtitle_jobs_drama_ep;
 
 CREATE TABLE IF NOT EXISTS subtitle_tm (
     hash TEXT PRIMARY KEY,
@@ -614,7 +637,7 @@ class Database:
                 )
                 self.conn.commit()
                 drama_id = int(cur.lastrowid)
-                self._sync_drama_modules(drama_id, [card["module"]])
+                # 模块镜像由 trg_dramas_modules_* 触发器维护，这里只管排除标记。
                 self._sync_drama_excluded(drama_id, commit=True)
                 self.resolve_title_group(key)
                 return drama_id, True, False
@@ -663,7 +686,7 @@ class Database:
                     row["id"],
                 ),
             )
-            self._sync_drama_modules(int(row["id"]), ordered)
+            # 模块镜像由 trg_dramas_modules_* 触发器维护。
             self._sync_drama_excluded(int(row["id"]), commit=True)
             self.resolve_title_group(key)
             if old_key and old_key != key:
@@ -1184,14 +1207,6 @@ class Database:
         )
         if commit:
             self._commit()
-
-    def _sync_drama_modules(self, drama_id: int, modules: Iterable[str]) -> None:
-        """替换一条剧集的模块镜像；须在持有 self.lock 时调用。"""
-        self.conn.execute("DELETE FROM drama_modules WHERE drama_id=?", (drama_id,))
-        for module in ordered_modules(modules):
-            self.conn.execute(
-                "INSERT OR IGNORE INTO drama_modules(drama_id, module) VALUES(?,?)", (drama_id, module)
-            )
 
     def _excluded_clause(self, alias: str = "d") -> tuple[str, list[str]]:
         return f"{alias}.excluded=0", []
@@ -2540,6 +2555,31 @@ class Database:
         )
         return True
 
+    def enqueue_subtitle_jobs(self, items: list[tuple[int, int, str]]) -> int:
+        """批量入队：一个事务内完成，几千条也只提交一次。
+
+        单条 enqueue_subtitle_job 每条都要 commit 一次，几千条在 NAS 上会跑到超时。
+        """
+        if not items:
+            return 0
+        ts = now_str()
+        queued = 0
+        with self.transaction():
+            for drama_id, ep, video_path in items:
+                cur = self.conn.execute(
+                    """INSERT INTO subtitle_jobs(drama_id,ep,video_path,state,message,created_at,updated_at)
+                       VALUES(?,?,?,'queued','排队中',?,?)
+                       ON CONFLICT(drama_id,ep) DO UPDATE SET
+                         state='queued',stage='',video_path=excluded.video_path,
+                         done_cues=0,total_cues=0,out_path='',message='排队中',error='',
+                         updated_at=excluded.updated_at,started_at=NULL,finished_at=NULL
+                       WHERE subtitle_jobs.state NOT IN ('queued','running')""",
+                    (drama_id, ep, video_path, ts, ts),
+                )
+                if cur.rowcount:
+                    queued += 1
+        return queued
+
     def subtitle_jobs(self, limit: int = 60, states: list[str] | None = None) -> list[dict]:
         sql = ("SELECT j.*, d.title AS drama_title, d.module AS drama_module "
                "FROM subtitle_jobs j LEFT JOIN dramas d ON d.id=j.drama_id")
@@ -2593,6 +2633,46 @@ class Database:
         marks = ",".join("?" for _ in states)
         cur = self.execute(f"DELETE FROM subtitle_jobs WHERE state IN ({marks})", states)
         return int(cur.rowcount or 0)
+
+    def subtitle_pending_count(self, group: str = "") -> int:
+        """待生成字幕的集数（纯 SQL，不碰文件系统）。
+
+        以前这个数字是 len(pending_episodes())，即把全部已下载集查出来再逐集做两次
+        文件系统检查；几千集时轮询接口会被拖到超时。这里只做数据库判断：已有任务
+        （排队/运行/已完成）或已判定无人声的集不计入，数值与真实待处理量基本一致。
+        """
+        table = self._scope_table(group)
+        row = self.query_one(
+            f"""SELECT COUNT(*) AS n FROM episodes e JOIN {table} d ON d.id=e.drama_id
+                WHERE e.state='done' AND e.file_path<>''
+                  AND NOT EXISTS (
+                    SELECT 1 FROM subtitle_jobs j
+                    WHERE j.drama_id=e.drama_id AND j.ep=e.ep
+                      AND (j.state IN ('queued','running','done')
+                           OR (j.state='skipped' AND j.error='nospeech'))
+                  )"""
+        )
+        return int(row["n"] or 0) if row else 0
+
+    def subtitle_is_nospeech(self, drama_id: int, ep: int) -> bool:
+        """该集是否已被判定为无人声（单条查询，避免逐集拉全表）。"""
+        row = self.query_one(
+            "SELECT 1 AS hit FROM subtitle_jobs WHERE drama_id=? AND ep=? "
+            "AND state='skipped' AND error='nospeech'",
+            (int(drama_id), int(ep)),
+        )
+        return bool(row)
+
+    def subtitle_path_busy(self, video_path: str) -> bool:
+        """同一个视频文件是否已有排队/运行中的任务。"""
+        if not str(video_path or "").strip():
+            return False
+        row = self.query_one(
+            "SELECT 1 AS hit FROM subtitle_jobs WHERE video_path=? "
+            "AND state IN ('queued','running') LIMIT 1",
+            (str(video_path),),
+        )
+        return bool(row)
 
     def subtitle_nospeech_pairs(self) -> set[tuple[int, int]]:
         """上次判定为「无人声/纯音乐」而跳过的集，普通入队不再重复识别。"""
