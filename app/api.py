@@ -1768,8 +1768,8 @@ _photo_pdf_job: dict = {"state": "idle"}
 _photo_pdf_lock = threading.Lock()
 _PDF_JOB_FIELDS = (
     "state", "started_at", "finished_at", "phase", "total", "scanned", "bad_files",
-    "bad_pages", "repaired", "rotated_files", "rotated_pages", "errors",
-    "message", "samples", "updated_at", "elapsed",
+    "bad_pages", "dim_files", "dim_pages", "repaired", "rotated_files", "rotated_pages",
+    "errors", "message", "samples", "updated_at", "elapsed",
 )
 
 
@@ -1791,6 +1791,7 @@ def _photo_pdf_repair_worker(params: dict) -> None:
         _photo_pdf_update(
             phase=stats.get("phase"), scanned=stats.get("scanned"), total=stats.get("total"),
             bad_files=stats.get("bad_files"), bad_pages=stats.get("bad_pages"),
+            dim_files=stats.get("dim_files"), dim_pages=stats.get("dim_pages"),
             repaired=stats.get("repaired"), rotated_files=stats.get("rotated_files"),
             rotated_pages=stats.get("rotated_pages"), errors=stats.get("errors"),
             updated_at=time.time(),
@@ -1813,6 +1814,7 @@ def _photo_pdf_repair_worker(params: dict) -> None:
         state="done", finished_at=now_str(), message=stats.get("message") or "扫描完成",
         total=stats.get("total"), scanned=stats.get("scanned"),
         bad_files=stats.get("bad_files"), bad_pages=stats.get("bad_pages"),
+        dim_files=stats.get("dim_files"), dim_pages=stats.get("dim_pages"),
         repaired=stats.get("repaired"), rotated_files=stats.get("rotated_files"),
         rotated_pages=stats.get("rotated_pages"), errors=stats.get("errors"),
         samples=stats.get("samples", [])[:6], updated_at=time.time(),
@@ -1834,8 +1836,8 @@ def photo_pdf_repair_apply(payload: dict | None = Body(None)):
         _photo_pdf_job.clear()
         _photo_pdf_job.update(
             state="running", phase="scan", started_at=now_str(), finished_at=None,
-            total=0, scanned=0, bad_files=0, bad_pages=0, repaired=0,
-            rotated_files=0, rotated_pages=0, errors=0, message="准备扫描…",
+            total=0, scanned=0, bad_files=0, bad_pages=0, dim_files=0, dim_pages=0,
+            repaired=0, rotated_files=0, rotated_pages=0, errors=0, message="准备扫描…",
             samples=[], _started_ts=time.time(), updated_at=time.time(), elapsed=0,
         )
     params = {"limit": int(payload.get("limit") or 0), "workers": int(payload.get("workers") or 4)}

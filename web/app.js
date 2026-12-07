@@ -2813,16 +2813,18 @@
     const job = state.photo.pdfRepair;
     if (!job || job.state !== 'running') return '';
     const repairing = job.phase === 'repair';
+    const fixTotal = (job.bad_files || 0) + (job.dim_files || 0);
     const bits = repairing
-      ? [`已修 ${job.repaired || 0}/${job.bad_files || 0} 本`]
+      ? [`已修 ${job.repaired || 0}/${fixTotal} 本`]
       : [`已扫 ${job.scanned || 0} 本`, `叠图 ${job.bad_files || 0} 本`];
+    if (!repairing && job.dim_files) bits.push(`尺寸不符 ${job.dim_files} 本`);
     if (job.rotated_files) bits.push(`含旋转页 ${job.rotated_files} 本`);
     if (job.errors) bits.push(`失败 ${job.errors}`);
     if (job.elapsed) bits.push(`已跑 ${fmtDuration(job.elapsed)}`);
     return photoJobHTML(repairing ? '正在重写 PDF' : '正在扫描 PDF 叠图', {
       state: 'running',
       current_done: repairing ? (job.repaired || 0) : (job.scanned || 0),
-      current_total: repairing ? (job.bad_files || 0) : (job.total || 0),
+      current_total: repairing ? fixTotal : (job.total || 0),
       current: bits.join(' · '),
     }, 'soft');
   }
@@ -2902,7 +2904,7 @@
       <button class="btn sm" data-action="${bulkAction}">${bulkLabel}</button>
       <button class="btn sm ghost" data-action="photo-tag-sync">同步标签</button>
       <button class="btn sm ghost" data-action="photo-title-repair">修复乱码标题</button>
-      <button class="btn sm ghost" data-action="photo-pdf-repair">修复 PDF 叠图</button>
+      <button class="btn sm ghost" data-action="photo-pdf-repair" title="扫描已下载的 PDF：一页叠两张图、图片尺寸声明不对（NAS/Komga 里看是斜的、有重影）都会修掉">修复 PDF 叠图/错位</button>
       <button class="btn sm ghost" data-action="photo-stop">停止队列</button>
     </div>`;
   }
@@ -3351,8 +3353,10 @@
       toast('已经在扫描了，进度见上方', 'warn');
       return;
     }
-    const go = confirm('会扫描写真目录下的所有 PDF：发现「一页叠了两张整页大图 / 页面被旋转」的，'
-      + '就重写成一页一张、方向摆正的 PDF（原文件就地替换，页数和页序不变）。\n\n'
+    const go = confirm('会扫描写真目录下的所有 PDF，修两类问题：\n'
+      + '1) 一页叠了两张整页大图 / 页面被旋转；\n'
+      + '2) 图片声明的宽高和 JPEG 真实宽高不一致（在 NAS、Komga 里看就是「斜着、两层重影」的元凶）。\n\n'
+      + '修完一页一张、方向摆正、尺寸声明正确，原文件就地替换，页数和页序不变。'
       + '文件多时会跑很久，可以离开页面，进度会保留。继续？');
     if (!go) return;
     try {

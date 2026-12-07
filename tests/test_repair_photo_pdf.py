@@ -6,7 +6,7 @@ from pathlib import Path
 from PIL import Image
 
 from app.photos_pdf import _page_geometry, make_pdf, page_count
-from app.repair_photo_pdf import inspect_pdf, repair_pdf, run
+from app.repair_photo_pdf import inspect_pdf, repair_dims, repair_pdf, run
 
 PDF_HEAD = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n"
 
@@ -155,6 +155,33 @@ class InspectTest(unittest.TestCase):
             }])
             self.assertEqual(inspect_pdf(path)["rotated_pages"], [1])
 
+    def test_detects_declared_dim_mismatch(self):
+        """声明 121×180、JPEG 实际 120×180 —— NAS/Komga 里「斜着叠图」的病根。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            page_w, page_h = _page_geometry(120, 180)
+            path = tmp / "dims.pdf"
+            _raw_pdf(path, [{
+                "w": page_w, "h": page_h,
+                "images": [(_jpeg((120, 60, 30)), 121, 180, _cm(page_w))],
+            }])
+            report = inspect_pdf(path)
+            self.assertEqual(report["dim_pages"], [1])
+            self.assertEqual(report["multi_pages"], [])
+            self.assertEqual(report["dim_samples"][0]["declared"], [121, 180])
+            self.assertEqual(report["dim_samples"][0]["actual"], [120, 180])
+
+    def test_declared_match_is_not_flagged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            page_w, page_h = _page_geometry(120, 180)
+            path = tmp / "ok.pdf"
+            _raw_pdf(path, [{
+                "w": page_w, "h": page_h,
+                "images": [(_jpeg((120, 60, 30)), 120, 180, _cm(page_w))],
+            }])
+            self.assertEqual(inspect_pdf(path)["dim_pages"], [])
+
 
 class RepairTest(unittest.TestCase):
     def test_repair_keeps_first_full_page_image(self):
@@ -211,8 +238,48 @@ class RepairTest(unittest.TestCase):
             stats = run(tmp, apply=True, workers=1)
             self.assertEqual(stats["scanned"], 1)
             self.assertEqual(stats["bad_files"], 0)
+            self.assertEqual(stats["dim_files"], 0)
             self.assertEqual(stats["repaired"], 0)
             self.assertEqual(clean.read_bytes(), before)
+
+    def test_repair_dims_rewrites_without_reencoding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            page_w, page_h = _page_geometry(120, 180)
+            jpeg = _jpeg((20, 90, 160))
+            path = tmp / "dims.pdf"
+            _raw_pdf(path, [{
+                "w": page_w, "h": page_h,
+                "images": [(jpeg, 121, 180, _cm(page_w))],
+            }])
+            result = repair_dims(path)
+            self.assertEqual(result["pages"], 1)
+            report = inspect_pdf(path)
+            self.assertEqual(report["dim_pages"], [])
+            self.assertEqual(report["pages"], 1)
+            self.assertEqual(page_count(path), 1)
+
+            from pypdf import PdfReader
+            reader = PdfReader(str(path))
+            # 像素字节原样搬过去，不重编码
+            self.assertEqual(reader.pages[0].images[0].data, jpeg)
+            xo = reader.pages[0]["/Resources"]["/XObject"]["/Im0"].get_object()
+            self.assertEqual((int(xo["/Width"]), int(xo["/Height"])), (120, 180))
+
+    def test_run_repairs_dim_only_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            page_w, page_h = _page_geometry(120, 180)
+            path = tmp / "dims.pdf"
+            _raw_pdf(path, [{
+                "w": page_w, "h": page_h,
+                "images": [(_jpeg((9, 9, 200)), 119, 180, _cm(page_w))],
+            }])
+            stats = run(tmp, apply=True, workers=1)
+            self.assertEqual(stats["dim_files"], 1)
+            self.assertEqual(stats["bad_files"], 0)
+            self.assertEqual(stats["repaired"], 1)
+            self.assertEqual(inspect_pdf(path)["dim_pages"], [])
 
     def test_run_repairs_bad_file(self):
         with tempfile.TemporaryDirectory() as tmp:
