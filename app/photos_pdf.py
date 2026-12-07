@@ -61,7 +61,9 @@ def _page_jpeg(image: Image.Image, quality: int, dpi: float = DPI) -> tuple[byte
     buf = io.BytesIO()
     # optimize=True 对 JPEG 只多花 CPU，体积几乎不变；关闭后 NAS 上合并快约一倍。
     resized.save(buf, "JPEG", quality=max(40, min(int(quality or 82), 95)), optimize=False)
-    return buf.getvalue(), page_w, page_h, px_w, px_h
+    # 必须回报 thumbnail 之后的实际尺寸：按比例取整常会少 1px，声明成请求值
+    # 会让 PDF 的 /Width 和 JPEG 头不一致，严格的阅读器可能画歪。
+    return buf.getvalue(), page_w, page_h, resized.size[0], resized.size[1]
 
 
 def make_pdf(image_paths: list[str | Path], out_path: str | Path, title: str = "",
@@ -154,6 +156,10 @@ def write_pdf(parts: list[tuple[bytes, float, float, int, int]], out_path: str |
     write_obj(2, f"<< /Type /Pages /Count {n} /Kids [{' '.join(kids)}] >>".encode("ascii"))
 
     for i, (jpeg, page_w, page_h, px_w, px_h) in enumerate(parts):
+        # 页框取整：小数页框在少数阅读器（NAS 自带预览一类）里会被
+        # 当成异常尺寸缩放/旋转，取整能少一类兼容问题。
+        page_w = float(round(page_w))
+        page_h = float(round(page_h))
         page_id = 3 + i * 3
         content_id = page_id + 1
         image_id = page_id + 2
