@@ -4,6 +4,8 @@ requests>=2.31
 beautifulsoup4>=4.12
 lxml>=5.0
 Pillow>=10.0
+# 读 PDF 结构（「修复 PDF 叠图」扫描用），纯 Python，不引入编译依赖
+pypdf>=4.0
 cryptography>=42.0
 curl_cffi>=0.7
 # 本地语音识别（字幕功能用；装不上不影响其它功能，只是本地引擎不可用）

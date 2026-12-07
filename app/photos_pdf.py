@@ -121,8 +121,19 @@ def make_pdf(image_paths: list[str | Path], out_path: str | Path, title: str = "
     if any(part is None for part in parts):
         raise ValueError("图片转 PDF 失败：存在未完成页面")
     rendered = [part for part in parts if part is not None]
+    return write_pdf(rendered, out, title)
 
-    n = len(rendered)
+
+def write_pdf(parts: list[tuple[bytes, float, float, int, int]], out_path: str | Path,
+              title: str = "") -> dict:
+    """把 (JPEG 字节, 页宽, 页高, 像素宽, 像素高) 列表写成一个最小 PDF。
+
+    一页只画一张图、只用一个 ``cm``，不写 ``/Rotate``——这是「页面被叠了
+    第二张图 / 被旋转」的修复入口：修好的页也走这里重新生成。
+    """
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    n = len(parts)
     total_objects = 2 + n * 3 + 1
     info_id = total_objects
     offsets: list[int] = [0] * (total_objects + 1)
@@ -142,7 +153,7 @@ def make_pdf(image_paths: list[str | Path], out_path: str | Path, title: str = "
         kids.append(f"{page_id} 0 R")
     write_obj(2, f"<< /Type /Pages /Count {n} /Kids [{' '.join(kids)}] >>".encode("ascii"))
 
-    for i, (jpeg, page_w, page_h, px_w, px_h) in enumerate(rendered):
+    for i, (jpeg, page_w, page_h, px_w, px_h) in enumerate(parts):
         page_id = 3 + i * 3
         content_id = page_id + 1
         image_id = page_id + 2

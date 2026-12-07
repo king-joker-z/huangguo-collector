@@ -1764,6 +1764,88 @@ def photo_title_repair_apply(payload: dict | None = Body(None)):
     return ok(**snapshot)
 
 
+_photo_pdf_job: dict = {"state": "idle"}
+_photo_pdf_lock = threading.Lock()
+_PDF_JOB_FIELDS = (
+    "state", "started_at", "finished_at", "phase", "total", "scanned", "bad_files",
+    "bad_pages", "repaired", "rotated_files", "rotated_pages", "errors",
+    "message", "samples", "updated_at", "elapsed",
+)
+
+
+def _photo_pdf_update(**fields) -> None:
+    with _photo_pdf_lock:
+        _photo_pdf_job.update(fields)
+
+
+def _photo_pdf_snapshot() -> dict:
+    with _photo_pdf_lock:
+        return {key: _photo_pdf_job.get(key) for key in _PDF_JOB_FIELDS}
+
+
+def _photo_pdf_repair_worker(params: dict) -> None:
+    from .repair_photo_pdf import run as run_pdf_repair
+
+    def on_progress(stats: dict) -> None:
+        started = _photo_pdf_job.get("_started_ts")
+        _photo_pdf_update(
+            phase=stats.get("phase"), scanned=stats.get("scanned"), total=stats.get("total"),
+            bad_files=stats.get("bad_files"), bad_pages=stats.get("bad_pages"),
+            repaired=stats.get("repaired"), rotated_files=stats.get("rotated_files"),
+            rotated_pages=stats.get("rotated_pages"), errors=stats.get("errors"),
+            updated_at=time.time(),
+            elapsed=round(time.time() - started, 1) if started else None,
+        )
+
+    try:
+        logger.info("写真 PDF 叠图修复开始：%s", params)
+        stats = run_pdf_repair(root=str(photos.root), apply=True,
+                               limit=int(params.get("limit") or 0),
+                               workers=int(params.get("workers") or 4),
+                               progress=on_progress)
+    except Exception as exc:  # noqa: BLE001 - 后台线程必须把异常落到日志和状态里
+        logger.exception("写真 PDF 叠图修复失败")
+        _photo_pdf_update(state="error", finished_at=now_str(), updated_at=time.time(),
+                          message=f"修复失败：{type(exc).__name__}: {exc}")
+        return
+    logger.info("写真 PDF 叠图修复完成：%s", stats.get("message"))
+    _photo_pdf_update(
+        state="done", finished_at=now_str(), message=stats.get("message") or "扫描完成",
+        total=stats.get("total"), scanned=stats.get("scanned"),
+        bad_files=stats.get("bad_files"), bad_pages=stats.get("bad_pages"),
+        repaired=stats.get("repaired"), rotated_files=stats.get("rotated_files"),
+        rotated_pages=stats.get("rotated_pages"), errors=stats.get("errors"),
+        samples=stats.get("samples", [])[:6], updated_at=time.time(),
+        elapsed=round(time.time() - _photo_pdf_job.get("_started_ts", time.time()), 1),
+    )
+
+
+@router.get("/photos/pdf-repair/status")
+def photo_pdf_repair_status():
+    return ok(**_photo_pdf_snapshot())
+
+
+@router.post("/photos/pdf-repair")
+def photo_pdf_repair_apply(payload: dict | None = Body(None)):
+    payload = payload or {}
+    with _photo_pdf_lock:
+        if _photo_pdf_job.get("state") == "running":
+            fail("正在扫描修复中，等这一轮结束再点", 409)
+        _photo_pdf_job.clear()
+        _photo_pdf_job.update(
+            state="running", phase="scan", started_at=now_str(), finished_at=None,
+            total=0, scanned=0, bad_files=0, bad_pages=0, repaired=0,
+            rotated_files=0, rotated_pages=0, errors=0, message="准备扫描…",
+            samples=[], _started_ts=time.time(), updated_at=time.time(), elapsed=0,
+        )
+    params = {"limit": int(payload.get("limit") or 0), "workers": int(payload.get("workers") or 4)}
+    threading.Thread(target=_photo_pdf_repair_worker, args=(params,),
+                     name="photo-pdf-repair", daemon=True).start()
+    snapshot = _photo_pdf_snapshot()
+    snapshot["message"] = "已开始扫描，进度会自动刷新"
+    return ok(**snapshot)
+
+
 @router.post("/photos/{set_id}/favorite")
 def photo_favorite(set_id: int, payload: dict = Body(default={})):
     row = photos.store.get_set(set_id)

@@ -2809,6 +2809,24 @@
     }, 'soft');
   }
 
+  function photoPdfRepairBannerHTML() {
+    const job = state.photo.pdfRepair;
+    if (!job || job.state !== 'running') return '';
+    const repairing = job.phase === 'repair';
+    const bits = repairing
+      ? [`已修 ${job.repaired || 0}/${job.bad_files || 0} 本`]
+      : [`已扫 ${job.scanned || 0} 本`, `叠图 ${job.bad_files || 0} 本`];
+    if (job.rotated_files) bits.push(`含旋转页 ${job.rotated_files} 本`);
+    if (job.errors) bits.push(`失败 ${job.errors}`);
+    if (job.elapsed) bits.push(`已跑 ${fmtDuration(job.elapsed)}`);
+    return photoJobHTML(repairing ? '正在重写 PDF' : '正在扫描 PDF 叠图', {
+      state: 'running',
+      current_done: repairing ? (job.repaired || 0) : (job.scanned || 0),
+      current_total: repairing ? (job.bad_files || 0) : (job.total || 0),
+      current: bits.join(' · '),
+    }, 'soft');
+  }
+
   function photoBannersHTML() {
     const p = state.photo;
     return [
@@ -2817,6 +2835,7 @@
       photoJobHTML('正在合并 PDF', p.merge, 'soft'),
       photoJobHTML('正在同步写真标签', p.tagJob, 'soft'),
       photoRepairBannerHTML(),
+      photoPdfRepairBannerHTML(),
     ].join('');
   }
 
@@ -2883,6 +2902,7 @@
       <button class="btn sm" data-action="${bulkAction}">${bulkLabel}</button>
       <button class="btn sm ghost" data-action="photo-tag-sync">同步标签</button>
       <button class="btn sm ghost" data-action="photo-title-repair">修复乱码标题</button>
+      <button class="btn sm ghost" data-action="photo-pdf-repair">修复 PDF 叠图</button>
       <button class="btn sm ghost" data-action="photo-stop">停止队列</button>
     </div>`;
   }
@@ -3048,6 +3068,7 @@
       await loadPhotoList();
       if (token === renderToken) startPhotoPolling();
       if (token === renderToken) syncPhotoRepair();
+      if (token === renderToken) syncPhotoPdfRepair();
     } catch (err) {
       if (token === renderToken) $('#view').innerHTML = emptyHTML('写真采集加载失败', err.message, '重试', 'reload');
     }
@@ -3316,6 +3337,65 @@
       markRepairProgress(job);
       updatePhotoBanners();
       if (job.state === 'running') startPhotoRepairPolling();
+    } catch (err) { /* 旧版后端没有这个接口，忽略 */ }
+  }
+
+  // PDF 叠图修复：扫全部已下载的 PDF，只重写「一页叠了两张整页图」的页面。
+  async function photoRepairPdfs() {
+    let current = null;
+    try { current = await api('/photos/pdf-repair/status'); } catch (err) { /* 旧版后端 */ }
+    if (current && current.state === 'running') {
+      state.photo.pdfRepair = current;
+      updatePhotoBanners();
+      startPhotoPdfRepairPolling();
+      toast('已经在扫描了，进度见上方', 'warn');
+      return;
+    }
+    const go = confirm('会扫描写真目录下的所有 PDF：发现「一页叠了两张整页大图 / 页面被旋转」的，'
+      + '就重写成一页一张、方向摆正的 PDF（原文件就地替换，页数和页序不变）。\n\n'
+      + '文件多时会跑很久，可以离开页面，进度会保留。继续？');
+    if (!go) return;
+    try {
+      const job = await api('/photos/pdf-repair', {
+        method: 'POST',
+        body: { workers: 4 },
+        timeout: 30000,
+      });
+      state.photo.pdfRepair = job;
+      updatePhotoBanners();
+      startPhotoPdfRepairPolling();
+    } catch (err) { toast(err.message, 'err'); }
+  }
+
+  function startPhotoPdfRepairPolling() {
+    if (state.photo.pdfRepairTimer) return;
+    const tick = async () => {
+      let job;
+      try {
+        job = await api('/photos/pdf-repair/status');
+      } catch (err) {
+        state.photo.pdfRepairTimer = null;
+        return;
+      }
+      state.photo.pdfRepair = job;
+      updatePhotoBanners();
+      if (!job || job.state !== 'running') {
+        state.photo.pdfRepairTimer = null;
+        toast((job && job.message) || '扫描结束', job && job.state === 'error' ? 'err' : 'ok');
+        return;
+      }
+      state.photo.pdfRepairTimer = setTimeout(tick, 1500);
+    };
+    state.photo.pdfRepairTimer = setTimeout(tick, 800);
+  }
+
+  async function syncPhotoPdfRepair() {
+    try {
+      const job = await api('/photos/pdf-repair/status');
+      if (!job || !job.state || job.state === 'idle') return;
+      state.photo.pdfRepair = job;
+      updatePhotoBanners();
+      if (job.state === 'running') startPhotoPdfRepairPolling();
     } catch (err) { /* 旧版后端没有这个接口，忽略 */ }
   }
 
@@ -5180,6 +5260,7 @@
       case 'photo-collect-undone': await photoCollectFilter('undone'); break;
       case 'photo-tag-sync': await photoSyncTags(); break;
       case 'photo-title-repair': await photoRepairTitles(); break;
+      case 'photo-pdf-repair': await photoRepairPdfs(); break;
       case 'photo-stop':
         try {
           await api('/photos/collect/stop', { method: 'POST' });

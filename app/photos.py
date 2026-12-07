@@ -12,7 +12,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .adapters.xiuren import SOURCE, XiurenError, XiurenPhotoScraper
 from .config import COVERS_DIR
@@ -667,6 +667,7 @@ class PhotoManager:
         pages = page_count(target)
         if pages != len(ordered):
             raise XiurenError(f"PDF 页数校验失败：{pages} != {len(ordered)}")
+        self._verify_pdf_layout(set_id, target)
         keep = self.settings.get_bool("photo_keep_images", False, group="photo")
         if keep:
             keep_dir = target.parent / f"{target.stem}_images"
@@ -692,6 +693,27 @@ class PhotoManager:
         logger.info("写真合并完成 id=%s title=%s pages=%d missing=%d pdf=%s size=%d",
                     set_id, detail["title"], pages, missing, target, result["size"])
         return str(target)
+
+    def _verify_pdf_layout(self, set_id: int, target: Path) -> None:
+        """合并后自检：一页应该只有一张整页图、没有 /Rotate。
+
+        新下载的 PDF 由本项目写入器生成，正常不会出问题；这里只是兜底，
+        发现异常就写 WARNING（可在写真页点「修复 PDF 叠图」重建）。
+        """
+        try:
+            from .repair_photo_pdf import inspect_pdf
+            report = inspect_pdf(target)
+        except Exception as exc:  # noqa: BLE001 - 自检失败不能影响合并
+            logger.debug("写真 PDF 自检跳过 id=%s：%s", set_id, exc)
+            return
+        if report.get("error"):
+            logger.warning("写真 PDF 自检读不了 id=%s：%s", set_id, report["error"])
+            return
+        if report.get("multi_pages") or report.get("rotated_pages"):
+            logger.warning(
+                "写真 PDF 自检异常 id=%s 叠图页=%s 旋转页=%s",
+                set_id, report["multi_pages"][:8], report["rotated_pages"][:8],
+            )
 
     def _pdf_target(self, row: dict, detail: dict) -> Path:
         category = _safe_name(row.get("category_label") or detail.get("category_label") or "未分类", 60)
@@ -723,6 +745,8 @@ class PhotoManager:
                     continue
                 image = Image.open(io.BytesIO(content))
                 image.load()
+                # 站点偶尔给带 EXIF Orientation 的封面，不转正的话列表里会横躺。
+                image = ImageOps.exif_transpose(image)
                 image = image.convert("RGB")
                 width = max(300, self.settings.get_int("photo_cover_width", 600, group="photo"))
                 image.thumbnail((width, 900), Image.Resampling.BICUBIC)
