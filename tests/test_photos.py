@@ -14,6 +14,7 @@ from PIL import Image
 from app import photos_pdf
 from app.db import Database
 from app.photos import PhotoManager
+from app.photos_cbz import page_count as cbz_page_count
 from app.photos_pdf import page_count
 from app.settings import Settings
 
@@ -162,7 +163,7 @@ class PhotoManagerTests(unittest.TestCase):
             self.assertEqual(row["page_count"], 3)
             self.assertEqual(row["downloaded_images"], 3)
             self.assertTrue(row["pdf_path"] and Path(row["pdf_path"]).is_file())
-            self.assertEqual(page_count(row["pdf_path"]), 3)
+            self.assertEqual(cbz_page_count(row["pdf_path"]), 3)
             self.assertTrue(row["cover_path"] and Path(row["cover_path"]).is_file())
             self.assertFalse((manager.root / ".work" / str(set_id)).exists())
             self.assertEqual(row["tags"], ["测试", "写真"])
@@ -397,14 +398,14 @@ class PhotoManagerTests(unittest.TestCase):
 
             merge_started = threading.Event()
             release_merge = threading.Event()
-            real_make_pdf = photos_pdf.make_pdf
+            real_render_pages = photos_pdf.render_pages
 
-            def slow_make_pdf(*args, **kwargs):
+            def slow_render_pages(*args, **kwargs):
                 merge_started.set()
                 release_merge.wait(10)
-                return real_make_pdf(*args, **kwargs)
+                return real_render_pages(*args, **kwargs)
 
-            with mock.patch("app.photos.make_pdf", side_effect=slow_make_pdf):
+            with mock.patch("app.photos.render_pages", side_effect=slow_render_pages):
                 started, _ = manager.start_collect(ids=ids)
                 self.assertTrue(started)
                 # 第一本进入合并并卡住；下载槽已经释放，第二本应该开始抓详情。

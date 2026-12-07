@@ -1848,6 +1848,89 @@ def photo_pdf_repair_apply(payload: dict | None = Body(None)):
     return ok(**snapshot)
 
 
+# --------------------------------------------------------------- PDF → CBZ
+_cbz_job: dict = {"state": "idle"}
+_cbz_lock = threading.Lock()
+_CBZ_FIELDS = (
+    "state", "started_at", "finished_at", "total", "scanned", "converted", "skipped",
+    "failed", "pages", "bytes", "message", "errors", "updated_at", "elapsed",
+)
+
+
+def _cbz_update(**fields) -> None:
+    with _cbz_lock:
+        _cbz_job.update(fields)
+
+
+def _cbz_snapshot() -> dict:
+    with _cbz_lock:
+        return {key: _cbz_job.get(key) for key in _CBZ_FIELDS}
+
+
+def _cbz_worker(params: dict) -> None:
+    from .convert_photo_cbz import run as run_cbz
+
+    def on_progress(stats: dict) -> None:
+        started = _cbz_job.get("_started_ts")
+        _cbz_update(
+            scanned=stats.get("scanned"), total=stats.get("total"),
+            converted=stats.get("converted"), skipped=stats.get("skipped"),
+            failed=stats.get("failed"), pages=stats.get("pages"), bytes=stats.get("bytes"),
+            errors=stats.get("errors") or [], updated_at=time.time(),
+            elapsed=round(time.time() - started, 1) if started else None,
+        )
+
+    try:
+        logger.info("写真 PDF→CBZ 开始：%s", params)
+        stats = run_cbz(root=str(photos.root), apply=True,
+                        limit=int(params.get("limit") or 0),
+                        workers=int(params.get("workers") or 4),
+                        progress=on_progress)
+        relinked = photos.store.relink_cbz_paths()
+        logger.info("写真 PDF→CBZ 完成：%s · 回写记录 %d 条", stats.get("message"), relinked)
+    except Exception as exc:  # noqa: BLE001 - 后台线程必须把异常落到状态里
+        logger.exception("写真 PDF→CBZ 失败")
+        _cbz_update(state="error", finished_at=now_str(), updated_at=time.time(),
+                    message=f"转换失败：{type(exc).__name__}: {exc}")
+        return
+    message = stats.get("message") or "转换完成"
+    if relinked:
+        message += f"；已更新 {relinked} 条记录指向 CBZ"
+    _cbz_update(
+        state="done", finished_at=now_str(), message=message,
+        total=stats.get("total"), scanned=stats.get("scanned"),
+        converted=stats.get("converted"), skipped=stats.get("skipped"),
+        failed=stats.get("failed"), pages=stats.get("pages"), bytes=stats.get("bytes"),
+        errors=stats.get("errors") or [], updated_at=time.time(),
+        elapsed=round(time.time() - _cbz_job.get("_started_ts", time.time()), 1),
+    )
+
+
+@router.get("/photos/cbz/status")
+def photo_cbz_status():
+    return ok(**_cbz_snapshot())
+
+
+@router.post("/photos/cbz/convert")
+def photo_cbz_convert(payload: dict | None = Body(None)):
+    payload = payload or {}
+    with _cbz_lock:
+        if _cbz_job.get("state") == "running":
+            fail("正在转换中，等这一轮结束再点", 409)
+        _cbz_job.clear()
+        _cbz_job.update(
+            state="running", started_at=now_str(), finished_at=None,
+            total=0, scanned=0, converted=0, skipped=0, failed=0, pages=0, bytes=0,
+            message="准备转换…", errors=[], _started_ts=time.time(),
+            updated_at=time.time(), elapsed=0,
+        )
+    params = {"limit": int(payload.get("limit") or 0), "workers": int(payload.get("workers") or 4)}
+    threading.Thread(target=_cbz_worker, args=(params,), name="pdf-to-cbz", daemon=True).start()
+    snapshot = _cbz_snapshot()
+    snapshot["message"] = "已开始转换，进度会自动刷新"
+    return ok(**snapshot)
+
+
 @router.post("/photos/{set_id}/favorite")
 def photo_favorite(set_id: int, payload: dict = Body(default={})):
     row = photos.store.get_set(set_id)
@@ -1894,9 +1977,12 @@ def photo_pdf(set_id: int):
         fail("写真套图不存在", 404)
     path = Path(str(row.get("pdf_path") or ""))
     if not path.is_file():
-        fail("这本写真还没有生成 PDF", 404)
-    name = f"{row.get('title') or path.stem}.pdf"
-    return FileResponse(path, media_type="application/pdf", filename=name)
+        fail("这本写真还没有生成文件", 404)
+    title = row.get('title') or path.stem
+    if path.suffix.lower() == ".cbz":
+        return FileResponse(path, media_type="application/vnd.comicbook+zip",
+                            filename=f"{title}.cbz")
+    return FileResponse(path, media_type="application/pdf", filename=f"{title}.pdf")
 
 
 # --------------------------------------------------------------- nfo rebuild

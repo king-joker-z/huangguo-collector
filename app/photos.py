@@ -1,4 +1,4 @@
-"""写真采集：分类扫描、套图下载、PDF 合并、失败重试与定时任务。"""
+"""写真采集：分类扫描、套图下载、CBZ 合并、失败重试与定时任务。"""
 from __future__ import annotations
 
 import copy
@@ -18,7 +18,9 @@ from .adapters.xiuren import SOURCE, XiurenError, XiurenPhotoScraper
 from .config import COVERS_DIR
 from .db import Database, now_str
 from .photo_db import PhotoStore
-from .photos_pdf import make_pdf, page_count
+from .photos_cbz import page_count as cbz_page_count
+from .photos_cbz import write_cbz
+from .photos_pdf import render_pages
 from .settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -49,7 +51,7 @@ class PhotoManager:
         self.tag_stop = threading.Event()
         self.scan_job = self._job("扫描写真分类")
         self.collect_job = self._job("采集写真套图")
-        self.merge_job = self._job("合并写真 PDF")
+        self.merge_job = self._job("合并写真 CBZ")
         self.tag_job = self._job("同步写真标签")
         self.cover_dir = COVERS_DIR / "photos"
         self.cover_dir.mkdir(parents=True, exist_ok=True)
@@ -71,7 +73,7 @@ class PhotoManager:
             logger.info("恢复写真下载队列 %d 本", len(queued))
         if merging:
             self.merge_queue = merging
-            self.merge_job = self._job("合并写真 PDF")
+            self.merge_job = self._job("合并写真 CBZ")
             self.merge_job.update(
                 state="running", total=len(merging), started_at=now_str(),
                 current=f"已恢复合并队列：{len(merging)} 本",
@@ -538,7 +540,7 @@ class PhotoManager:
         missing = len(images) - len(ordered)
         warning = f"缺少 {missing} 张图片，PDF 已跳过坏图" if missing else ""
         self._save_cover(set_id, detail, work)
-        # 图片下载完就释放下载槽，PDF 合并进入独立队列；下一本可以立刻开始下载。
+        # 图片下载完就释放下载槽，CBZ 打包进入独立队列；下一本可以立刻开始下载。
         with self.lock:
             self.store.update_set(
                 set_id, state="merging", total_images=len(images),
@@ -560,7 +562,7 @@ class PhotoManager:
             return
         self.merge_queue.append(set_id)
         if self.merge_job.get("state") != "running":
-            self.merge_job = self._job("合并写真 PDF")
+            self.merge_job = self._job("合并写真 CBZ")
             self.merge_job.update(state="running", started_at=now_str())
         else:
             self.merge_job["stopping"] = False
@@ -595,7 +597,7 @@ class PhotoManager:
                         job["current"] = ""
                         job["active"] = 0
                         job["message"] = (
-                            f"写真 PDF 合并完成：成功 {job.get('done', 0)}，"
+                            f"写真 CBZ 合并完成：成功 {job.get('done', 0)}，"
                             f"失败 {job.get('failed', 0)}"
                         )
                         if self.merge_worker is threading.current_thread():
@@ -609,7 +611,7 @@ class PhotoManager:
                         with self.lock:
                             job["done"] += 1
                     except Exception as exc:
-                        logger.exception("写真 PDF 合并失败 id=%s", set_id)
+                        logger.exception("写真 CBZ 合并失败 id=%s", set_id)
                         with self.lock:
                             job["failed"] += 1
                             job["errors"] = (job.get("errors") or [])[-19:] + [f"#{set_id}: {str(exc)[:240]}"]
@@ -654,20 +656,21 @@ class PhotoManager:
         detail = {"title": row.get("title") or row.get("site_id"), "category_label": row.get("category_label") or ""}
         target = self._pdf_target(row, detail)
         with self.lock:
-            self.merge_job["current"] = f"合并 PDF：{detail['title']}"
+            self.merge_job["current"] = f"合并 CBZ：{detail['title']}"
             self.merge_job["current_done"] = 0
             self.merge_job["current_total"] = len(ordered)
-        result = make_pdf(
-            ordered, target, title=detail["title"],
+        parts = render_pages(
+            ordered,
             quality=self.settings.get_int("photo_pdf_quality", 82, group="photo"),
             dpi=self.settings.get_int("photo_pdf_dpi", 150, group="photo"),
             workers=self.settings.get_int("photo_pdf_workers", 3, group="photo"),
             progress=self._merge_progress,
         )
-        pages = page_count(target)
+        entries = [(f"{index:03d}.jpg", part[0]) for index, part in enumerate(parts, 1)]
+        result = write_cbz(entries, target, title=detail["title"])
+        pages = cbz_page_count(target)
         if pages != len(ordered):
-            raise XiurenError(f"PDF 页数校验失败：{pages} != {len(ordered)}")
-        self._verify_pdf_layout(set_id, target)
+            raise XiurenError(f"CBZ 页数校验失败：{pages} != {len(ordered)}")
         keep = self.settings.get_bool("photo_keep_images", False, group="photo")
         if keep:
             keep_dir = target.parent / f"{target.stem}_images"
@@ -687,48 +690,28 @@ class PhotoManager:
         self.store.update_set(
             set_id, state="done", pdf_path=str(target), pdf_size=int(result["size"]),
             page_count=pages, downloaded_images=len(ordered),
-            error=(f"缺少 {missing} 张图片，PDF 已跳过坏图" if missing else ""),
+            error=(f"缺少 {missing} 张图片，已跳过坏图" if missing else ""),
             collected_at=now_str(),
         )
-        logger.info("写真合并完成 id=%s title=%s pages=%d missing=%d pdf=%s size=%d",
+        logger.info("写真合并完成 id=%s title=%s pages=%d missing=%d cbz=%s size=%d",
                     set_id, detail["title"], pages, missing, target, result["size"])
         return str(target)
 
-    def _verify_pdf_layout(self, set_id: int, target: Path) -> None:
-        """合并后自检：一页应该只有一张整页图、没有 /Rotate。
-
-        新下载的 PDF 由本项目写入器生成，正常不会出问题；这里只是兜底，
-        发现异常就写 WARNING（可在写真页点「修复 PDF 叠图」重建）。
-        """
-        try:
-            from .repair_photo_pdf import inspect_pdf
-            report = inspect_pdf(target)
-        except Exception as exc:  # noqa: BLE001 - 自检失败不能影响合并
-            logger.debug("写真 PDF 自检跳过 id=%s：%s", set_id, exc)
-            return
-        if report.get("error"):
-            logger.warning("写真 PDF 自检读不了 id=%s：%s", set_id, report["error"])
-            return
-        if report.get("multi_pages") or report.get("rotated_pages"):
-            logger.warning(
-                "写真 PDF 自检异常 id=%s 叠图页=%s 旋转页=%s",
-                set_id, report["multi_pages"][:8], report["rotated_pages"][:8],
-            )
-
     def _pdf_target(self, row: dict, detail: dict) -> Path:
+        """合并文件的落点。采集器现在产 CBZ；历史 PDF 会在转换时被替换掉。"""
         category = _safe_name(row.get("category_label") or detail.get("category_label") or "未分类", 60)
         title = _safe_name(detail.get("title") or row.get("title") or row.get("site_id"), 110)
         folder = self.root / category
         folder.mkdir(parents=True, exist_ok=True)
-        target = folder / f"{title}.pdf"
+        target = folder / f"{title}.cbz"
         old = str(row.get("pdf_path") or "")
         if target.exists() and str(target) != old:
-            target = folder / f"{title} [{row.get('id')}].pdf"
+            target = folder / f"{title} [{row.get('id')}].cbz"
         if old and Path(old) != target and Path(old).is_file():
             try:
                 Path(old).unlink()
             except OSError:
-                logger.warning("删除旧写真 PDF 失败 path=%s", old)
+                logger.warning("删除旧合并文件失败 path=%s", old)
         return target
 
     def _save_cover(self, set_id: int, detail: dict, work: Path) -> None:
@@ -796,7 +779,7 @@ class PhotoManager:
             if self.collect_job["state"] == "running":
                 return self.collect_job.get("message") or "写真采集中"
             if self.merge_job["state"] == "running":
-                return self.merge_job.get("message") or "写真 PDF 合并中"
+                return self.merge_job.get("message") or "写真 CBZ 合并中"
             if self.tag_job["state"] == "running":
                 return self.tag_job.get("message") or "写真标签同步中"
         return ""

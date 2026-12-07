@@ -66,15 +66,16 @@ def _page_jpeg(image: Image.Image, quality: int, dpi: float = DPI) -> tuple[byte
     return buf.getvalue(), page_w, page_h, resized.size[0], resized.size[1]
 
 
-def make_pdf(image_paths: list[str | Path], out_path: str | Path, title: str = "",
-             quality: int = 82, dpi: int = 150,
-             progress: Callable[[int, int], None] | None = None,
-             workers: int = 1) -> dict:
+def render_pages(image_paths: list[str | Path], quality: int = 82, dpi: int = 150,
+                 progress: Callable[[int, int], None] | None = None,
+                 workers: int = 1) -> list[tuple[bytes, float, float, int, int]]:
+    """把图片逐页压成 JPEG，返回 (JPEG 字节, 页宽, 页高, 像素宽, 像素高)。
+
+    PDF 和 CBZ 共用这一层：PDF 拿去当页图，CBZ 直接当 001.jpg、002.jpg。
+    """
     paths = [Path(p) for p in image_paths if Path(p).is_file()]
     if not paths:
         raise ValueError("没有可合并的图片")
-    out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
     parts: list[tuple[bytes, float, float, int, int] | None] = [None] * len(paths)
     total = len(paths)
     quality = max(40, min(int(quality or 82), 95))
@@ -100,7 +101,7 @@ def make_pdf(image_paths: list[str | Path], out_path: str | Path, title: str = "
                 image.load()
                 return _page_jpeg(image, quality, target_dpi)
         except Exception as exc:
-            raise ValueError(f"图片转 PDF 失败：{path.name}: {exc}") from exc
+            raise ValueError(f"图片转 JPEG 失败：{path.name}: {exc}") from exc
 
     # WebP 解码 + 缩放 + JPEG 编码都在 Pillow 的 C 层，线程可并行；
     # 单本内并行 2-4 页，比整本串行快 2-3 倍，且不会同时开多个 PDF 争 CPU。
@@ -122,8 +123,17 @@ def make_pdf(image_paths: list[str | Path], out_path: str | Path, title: str = "
                     progress(done, total)
     if any(part is None for part in parts):
         raise ValueError("图片转 PDF 失败：存在未完成页面")
-    rendered = [part for part in parts if part is not None]
-    return write_pdf(rendered, out, title)
+    return [part for part in parts if part is not None]
+
+
+def make_pdf(image_paths: list[str | Path], out_path: str | Path, title: str = "",
+             quality: int = 82, dpi: int = 150,
+             progress: Callable[[int, int], None] | None = None,
+             workers: int = 1) -> dict:
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    parts = render_pages(image_paths, quality=quality, dpi=dpi, progress=progress, workers=workers)
+    return write_pdf(parts, out, title)
 
 
 def write_pdf(parts: list[tuple[bytes, float, float, int, int]], out_path: str | Path,

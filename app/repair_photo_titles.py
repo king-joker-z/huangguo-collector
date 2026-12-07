@@ -233,7 +233,9 @@ def _rename_pdf(set_id: int, old_raw: str, new_title: str, dry_run: bool = False
     if not old_path.is_file():
         return old_raw, False, "pdf_missing"
 
-    new_path = old_path.with_name(_safe_name(new_title) + ".pdf")
+    # 采集器现在产 .cbz，老库还有 .pdf；改名时保留原后缀。
+    suffix = old_path.suffix or ".pdf"
+    new_path = old_path.with_name(_safe_name(new_title) + suffix)
     if new_path == old_path:
         return old_raw, False, "same_name"
     if new_path.exists():
@@ -242,7 +244,7 @@ def _rename_pdf(set_id: int, old_raw: str, new_title: str, dry_run: bool = False
                 return old_raw, False, "same_file"
         except OSError:
             pass
-        new_path = old_path.with_name(f"{_safe_name(new_title, 100)} [{set_id}].pdf")
+        new_path = old_path.with_name(f"{_safe_name(new_title, 100)} [{set_id}]{suffix}")
 
     if dry_run:
         return str(new_path), True, "would_rename"

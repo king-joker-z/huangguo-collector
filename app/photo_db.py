@@ -427,6 +427,25 @@ class PhotoStore:
             params.append(int(limit))
         return [int(row["id"]) for row in self.db.query(sql, params)]
 
+    def relink_cbz_paths(self) -> int:
+        """PDF 转成 CBZ 后，把还指着 .pdf 的记录改到同名 .cbz 上。"""
+        from pathlib import Path
+
+        rows = self.db.query(
+            "SELECT id,pdf_path FROM photo_sets WHERE pdf_path LIKE '%.pdf'"
+        )
+        changed = 0
+        for row in rows:
+            old = str(row["pdf_path"] or "")
+            if not old:
+                continue
+            cbz = Path(old).with_suffix(".cbz")
+            if not cbz.is_file():
+                continue
+            self.update_set(int(row["id"]), pdf_path=str(cbz), pdf_size=int(cbz.stat().st_size))
+            changed += 1
+        return changed
+
     def update_set(self, set_id: int, **fields: Any) -> None:
         allowed = {
             "category_key", "category_label", "title", "url", "cover_url", "cover_path",

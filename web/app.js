@@ -36,7 +36,7 @@
   const DEFAULT_GROUPS = [
     { key: 'duanju', label: '短剧', icon: '▶', desc: 'AI 短剧 / 漫剧 / 原创' },
     { key: 'film', label: '欧美影视', icon: '▷', desc: '博主 / 创作者影片，按演员订阅采集' },
-    { key: 'photo', label: '写真采集', icon: '◫', desc: '写真套图采集，合并为 PDF 后清理原图' },
+    { key: 'photo', label: '写真采集', icon: '◫', desc: '写真套图采集，合并为 CBZ 后清理原图' },
   ];
   const DEFAULT_MODULES = [
     { key: 'original', label: '原创', icon: '◆', group: 'duanju', desc: '黄果原创', media_type: 'tv' },
@@ -390,7 +390,7 @@
       if ($('#hs-total-box')) $('#hs-total-box').innerHTML = `共 <b id="hs-total">${photo.total || 0}</b> 套`;
       if ($('#hs-done-box')) $('#hs-done-box').innerHTML = `已下载合成 <b id="hs-done">${photo.done || 0}</b> 份`;
       if ($('#hs-updates-box')) $('#hs-updates-box').innerHTML = `未下载合成 <b id="hs-updates">${photo.undone || Math.max(0, (photo.total || 0) - (photo.done || 0))}</b>`;
-      if ($('#hs-subs-box')) $('#hs-subs-box').innerHTML = `PDF <b id="hs-subs">${fmtBytes(photo.pdf_bytes || 0)}</b>`;
+      if ($('#hs-subs-box')) $('#hs-subs-box').innerHTML = `文件 <b id="hs-subs">${fmtBytes(photo.pdf_bytes || 0)}</b>`;
     } else {
       if ($('#hs-total-box')) $('#hs-total-box').innerHTML = `共 <b id="hs-total">${s.total || 0}</b> 部`;
       if ($('#hs-done-box')) $('#hs-done-box').innerHTML = `已下载 <b id="hs-done">${s.episodes_done || 0}</b> 集`;
@@ -519,7 +519,7 @@
 
     const used = photoMode ? (photoStats.pdf_bytes || 0) : (s.storage_bytes || 0);
     const free = (state.health && state.health.disk_free) || 0;
-    if ($('#storage-label')) $('#storage-label').textContent = photoMode ? '写真 PDF' : '媒体库占用';
+    if ($('#storage-label')) $('#storage-label').textContent = photoMode ? '写真文件' : '媒体库占用';
     $('#storage-used').textContent = fmtBytes(used);
     $('#storage-free').textContent = free ? `磁盘剩余 ${fmtBytes(free)}` : '磁盘剩余 --';
     $('#storage-eps').textContent = photoMode ? `${photoStats.done || 0} 套已合成` : `${s.episodes_done || 0} 集`;
@@ -1653,7 +1653,7 @@
       tcTile('已暂停', s.download_paused || 0, s.download_paused ? '可逐条恢复' : '没有暂停', s.download_paused ? 'warn' : '', '#/downloads'),
       tcTile('维护任务', s.jobs_active || 0, s.jobs_active ? '后台执行中' : '空闲', s.jobs_active ? 'blue' : '', '#/tasks'),
       tcTile('采集', s.scan_state === 'running' ? '进行中' : '空闲', s.scan_state === 'running' ? '正在扫描站点' : '等待下次扫描', s.scan_state === 'running' ? 'blue' : '', '#/scans'),
-      tcTile('写真', s.photo_state === 'running' ? '采集中' : s.photo_merge_state === 'running' ? '合并中' : `待采 ${s.photo_pending || 0}`, s.photo_failed ? `失败 ${s.photo_failed}` : (s.photo_merge_queue ? `合并队列 ${s.photo_merge_queue}` : (s.photo_queue ? `下载队列 ${s.photo_queue}` : 'PDF 队列正常')), s.photo_failed ? 'bad' : (s.photo_state === 'running' || s.photo_merge_state === 'running' ? 'blue' : ''), '#/photos'),
+      tcTile('写真', s.photo_state === 'running' ? '采集中' : s.photo_merge_state === 'running' ? '合并中' : `待采 ${s.photo_pending || 0}`, s.photo_failed ? `失败 ${s.photo_failed}` : (s.photo_merge_queue ? `合并队列 ${s.photo_merge_queue}` : (s.photo_queue ? `下载队列 ${s.photo_queue}` : '合并队列正常')), s.photo_failed ? 'bad' : (s.photo_state === 'running' || s.photo_merge_state === 'running' ? 'blue' : ''), '#/photos'),
       tcTile('字幕', s.subtitles_busy || 0, s.subtitles_failed ? `失败 ${s.subtitles_failed}` : '队列正常', s.subtitles_failed ? 'warn' : '', '#/subtitles'),
     ].join('');
   }
@@ -1746,7 +1746,7 @@
   async function renderPhotoTaskCenter() {
     $('#view').innerHTML = `
       <div class="page-head">
-        <div class="ph-main"><h1>写真采集队列</h1><p>只管理写真扫描、图片下载、PDF 合并与失败重试；不混入短剧下载队列。</p><p class="hint" id="pt-root">根目录读取中…</p></div>
+        <div class="ph-main"><h1>写真采集队列</h1><p>只管理写真扫描、图片下载、CBZ 打包与失败重试；不混入短剧下载队列。</p><p class="hint" id="pt-root">根目录读取中…</p></div>
         <div class="right">
           <button class="btn sm" data-action="photo-task-refresh">刷新</button>
           <button class="btn sm" data-action="photo-scan-open">＋ 扫描套图</button>
@@ -2706,7 +2706,7 @@
         ${photoExcludeHTML}
         <label class="checkbox-line" style="margin-bottom:8px"><input type="checkbox" id="sched-details" ${current.details ? 'checked' : ''}> ${state.group === 'photo' ? '同步详情与标签（写真采集必需，用于按标签筛选）' : '同步详情与分集（自动下载必需）'}</label>
         <label class="checkbox-line"><input type="checkbox" id="sched-enabled" ${current.enabled ? 'checked' : ''}> 创建后立即启用</label>
-        <div class="scan-note" style="margin-top:12px">${state.group === 'photo' ? '写真定时任务只扫最新 1 页，扫描完成后自动入队新套图（最多 50 本），生成 PDF 后删除原图。这个任务勾选的排除分类只对本任务生效；写真设置里的全局排除仍会叠加。写真任务需要单独创建，不能和短剧/欧美模块混排。' : '定时任务执行的是全量扫库（最新 + 热播 + 精选 / 演员订阅），会按订阅设置自动下载新集。'}</div>
+        <div class="scan-note" style="margin-top:12px">${state.group === 'photo' ? '写真定时任务只扫最新 1 页，扫描完成后自动入队新套图（最多 50 本），打包 CBZ 后删除原图。这个任务勾选的排除分类只对本任务生效；写真设置里的全局排除仍会叠加。写真任务需要单独创建，不能和短剧/欧美模块混排。' : '定时任务执行的是全量扫库（最新 + 热播 + 精选 / 演员订阅），会按订阅设置自动下载新集。'}</div>
       </div>
       <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="sched-save">保存</button></div>
     `, { wide: true });
@@ -2757,7 +2757,7 @@
     return `<div class="photo-synth-switch">
       <a class="photo-synth ok ${scope === 'done' ? 'on' : ''}" href="#/photos/done">
         <span class="photo-synth-icon">✓</span>
-        <span class="photo-synth-body"><b>${done}</b><em>已下载合成</em><small>PDF 已生成，可直接打开</small></span>
+        <span class="photo-synth-body"><b>${done}</b><em>已下载合成</em><small>CBZ 已生成，可直接打开</small></span>
       </a>
       <a class="photo-synth miss ${scope === 'undone' ? 'on' : ''}" href="#/photos/undone">
         <span class="photo-synth-icon">○</span>
@@ -2773,7 +2773,7 @@
       <div class="warn"><b>${stats.undone || 0}</b><span>未下载合成</span></div>
       <div class="${Number(stats.failed) ? 'bad' : ''}"><b>${stats.failed || 0}</b><span>失败</span></div>
       <div><b>${stats.images || 0}</b><span>图片</span></div>
-      <div><b>${fmtBytes(stats.pdf_bytes || 0)}</b><span>PDF 体积</span></div>
+      <div><b>${fmtBytes(stats.pdf_bytes || 0)}</b><span>文件体积</span></div>
     </div>${photoSynthSwitchHTML(stats)}`;
   }
 
@@ -2829,15 +2829,32 @@
     }, 'soft');
   }
 
+  function photoCbzBannerHTML() {
+    const job = state.photo.cbz;
+    if (!job || job.state !== 'running') return '';
+    const bits = [`已扫 ${job.scanned || 0}/${job.total || 0} 本`];
+    if (job.converted) bits.push(`已转 ${job.converted} 本`);
+    if (job.skipped) bits.push(`跳过 ${job.skipped}`);
+    if (job.failed) bits.push(`失败 ${job.failed}`);
+    if (job.elapsed) bits.push(`已跑 ${fmtDuration(job.elapsed)}`);
+    return photoJobHTML('正在把 PDF 转成 CBZ', {
+      state: 'running',
+      current_done: job.scanned || 0,
+      current_total: job.total || 0,
+      current: bits.join(' · '),
+    }, 'soft');
+  }
+
   function photoBannersHTML() {
     const p = state.photo;
     return [
       photoJobHTML('正在扫描写真分类', p.scan),
       photoJobHTML('正在下载套图', p.job, 'busy'),
-      photoJobHTML('正在合并 PDF', p.merge, 'soft'),
+      photoJobHTML('正在合并 CBZ', p.merge, 'soft'),
       photoJobHTML('正在同步写真标签', p.tagJob, 'soft'),
       photoRepairBannerHTML(),
       photoPdfRepairBannerHTML(),
+      photoCbzBannerHTML(),
     ].join('');
   }
 
@@ -2905,6 +2922,7 @@
       <button class="btn sm ghost" data-action="photo-tag-sync">同步标签</button>
       <button class="btn sm ghost" data-action="photo-title-repair">修复乱码标题</button>
       <button class="btn sm ghost" data-action="photo-pdf-repair" title="扫描已下载的 PDF：一页叠两张图、图片尺寸声明不对（NAS/Komga 里看是斜的、有重影）都会修掉">修复 PDF 叠图/错位</button>
+      <button class="btn sm ghost" data-action="photo-cbz" title="把写真目录里所有 PDF 转成 CBZ（无损），原 PDF 挪进 .trash/pdf；之后新采集的直接出 CBZ">PDF 转 CBZ</button>
       <button class="btn sm ghost" data-action="photo-stop">停止队列</button>
     </div>`;
   }
@@ -2921,14 +2939,14 @@
     const cover = thumbURL(item.cover || '', 360);
     const fallback = item.cover_url && item.cover_url !== cover ? item.cover_url : '';
     const onerr = fallback ? `if(this.dataset.fb){this.src=this.dataset.fb;this.removeAttribute('data-fb')}else{this.style.display='none'}` : `this.style.display='none'`;
-    const pdf = item.pdf_url ? `<a class="photo-pdf" href="${h(item.pdf_url)}" target="_blank" rel="noopener" title="打开 PDF">PDF ✓</a>` : '';
+    const pdf = item.pdf_url ? `<a class="photo-pdf" href="${h(item.pdf_url)}" target="_blank" rel="noopener" title="打开 CBZ">CBZ ✓</a>` : '';
     const progress = busyState && item.total_images
       ? `<span class="photo-progress">${item.downloaded_images || 0}/${item.total_images}</span>` : '';
     const pdfMeta = synthesized
       ? [item.page_count ? `${item.page_count} 页` : '', item.pdf_size ? fmtBytes(item.pdf_size) : ''].filter(Boolean).join(' · ')
       : '';
     const synthText = synthesized
-      ? (item.error ? h(item.error).slice(0, 36) : (pdfMeta || 'PDF 可打开'))
+      ? (item.error ? h(item.error).slice(0, 36) : (pdfMeta || 'CBZ 可打开'))
       : (item.error ? h(item.error).slice(0, 30) : '');
     const synthLine = synthText
       ? `<div class="photo-synth-line ${synthesized ? 'ok' : 'miss'}"><em>${synthText}</em></div>`
@@ -2947,7 +2965,7 @@
         <div class="photo-tags">${tags || '<span class="dim">未同步标签</span>'}<em>${item.total_images ? `${item.total_images} 图` : '待同步'}</em></div>
         ${synthLine}
         <div class="photo-actions">
-          <button class="btn sm ${synthesized ? '' : 'pri'}" data-action="photo-collect" data-id="${item.id}" ${busyState ? 'disabled' : ''}>${synthesized ? '重新生成' : '采集 PDF'}</button>
+          <button class="btn sm ${synthesized ? '' : 'pri'}" data-action="photo-collect" data-id="${item.id}" ${busyState ? 'disabled' : ''}>${synthesized ? '重新生成' : '采集'}</button>
           <button class="photo-fav ${item.favorite ? 'on' : ''}" data-action="photo-fav" data-id="${item.id}" title="${item.favorite ? '取消收藏' : '收藏'}">${item.favorite ? '★' : '☆'}</button>
         </div>
       </div>
@@ -3048,10 +3066,10 @@
       const scope = p.scope || 'all';
       const title = scope === 'undone' ? '未下载合成' : scope === 'done' ? '已下载合成' : '写真采集';
       const subtitle = scope === 'undone'
-        ? '待采集、合成中、失败与部分合成的写真套图；这里只看还没出 PDF 的。'
+        ? '待采集、合成中、失败与部分合成的写真套图；这里只看还没出 CBZ 的。'
         : scope === 'done'
-          ? 'PDF 已生成、可直接打开的写真套图；按分类或发布时间继续筛。'
-          : '秀人网 xiurenai.com · 按分类抓套图，合并 PDF 后自动删除原图';
+          ? 'CBZ 已生成、可直接打开的写真套图；按分类或发布时间继续筛。'
+          : '秀人网 xiurenai.com · 按分类抓套图，打包 CBZ 后自动删除原图';
       $('#view').innerHTML = `
         <div class="page-head photo-head">
           <div><h1>${title}</h1><p>${subtitle}</p></div>
@@ -3071,6 +3089,7 @@
       if (token === renderToken) startPhotoPolling();
       if (token === renderToken) syncPhotoRepair();
       if (token === renderToken) syncPhotoPdfRepair();
+      if (token === renderToken) syncPhotoCbz();
     } catch (err) {
       if (token === renderToken) $('#view').innerHTML = emptyHTML('写真采集加载失败', err.message, '重试', 'reload');
     }
@@ -3169,7 +3188,7 @@
         <div class="field"><label>每个分类页数上限（0 = 全部页）</label><input id="photo-scan-pages" type="number" min="0" value="0"></div>
         <label class="checkbox-line"><input type="checkbox" id="photo-scan-details"> 同时同步详情与标签（慢，会逐本打开详情页）</label>
         <label class="checkbox-line"><input type="checkbox" id="photo-scan-auto"> 扫描完成后自动入队采集新套图（最多 50 本）</label>
-        <div class="scan-note" style="margin-top:12px">首次会按 ${leaves.length} 个叶子分类逐页抓列表；如果全部分类都选、页数填 0，会翻完站点全部分页，耗时较长。采集时每本 4 线程下载图片，生成 PDF 后删除原图。</div>
+        <div class="scan-note" style="margin-top:12px">首次会按 ${leaves.length} 个叶子分类逐页抓列表；如果全部分类都选、页数填 0，会翻完站点全部分页，耗时较长。采集时每本 4 线程下载图片，打包 CBZ 后删除原图。</div>
       </div>
       <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="photo-scan-start">开始扫描</button></div>
     `, { wide: true });
@@ -3189,7 +3208,7 @@
     const p = state.photo;
     const ids = Array.from(p.selected);
     if (!ids.length) { toast('先勾选要采集的套图', 'err'); return; }
-    if (!confirm(`将把 ${ids.length} 本写真加入采集队列，生成 PDF 后删除原图。继续？`)) return;
+    if (!confirm(`将把 ${ids.length} 本写真加入采集队列，打包 CBZ 后删除原图。继续？`)) return;
     try {
       const res = await api('/photos/collect', { method: 'POST', body: { ids } });
       toast(res.message || '已加入采集队列', 'ok');
@@ -3272,7 +3291,7 @@
     const parts = [];
     if (preview.repaired) parts.push(`可离线还原 ${preview.repaired} 条`);
     if (preview.needs_fetch) parts.push(`${preview.needs_fetch} 条需要回源重抓`);
-    if (preview.with_pdf) parts.push(`涉及 ${preview.with_pdf} 个 PDF`);
+    if (preview.with_pdf) parts.push(`涉及 ${preview.with_pdf} 个文件`);
     const fetchAll = preview.needs_fetch > 0;
     if (!confirm(`发现 ${preview.suspect} 条疑似乱码：${parts.join('，')}。`
       + (fetchAll ? '\n\n回源要一条条打开详情页，会慢一些（每条 1～2 秒）。' : '')
@@ -3400,6 +3419,67 @@
       state.photo.pdfRepair = job;
       updatePhotoBanners();
       if (job.state === 'running') startPhotoPdfRepairPolling();
+    } catch (err) { /* 旧版后端没有这个接口，忽略 */ }
+  }
+
+  // PDF → CBZ：把写真目录里已下载的 PDF 全量转成 CBZ，原 PDF 挪进 .trash/pdf。
+  async function photoConvertCbz() {
+    let current = null;
+    try { current = await api('/photos/cbz/status'); } catch (err) { /* 旧版后端 */ }
+    if (current && current.state === 'running') {
+      state.photo.cbz = current;
+      updatePhotoBanners();
+      startPhotoCbzPolling();
+      toast('已经在转换了，进度见上方', 'warn');
+      return;
+    }
+    const go = confirm('会把写真目录里所有 PDF 转成同名 CBZ（一张图一页，不重新压缩，无损）：\n'
+      + '· 转好的 CBZ 就在原 PDF 旁边，原 PDF 挪进 .trash/pdf，库目录里不留重复；\n'
+      + '· 之后新采集的套图直接出 CBZ，不再生 PDF。\n\n'
+      + '文件多时会跑一阵，可以离开页面，进度会保留。继续？');
+    if (!go) return;
+    try {
+      const job = await api('/photos/cbz/convert', {
+        method: 'POST',
+        body: { workers: 4 },
+        timeout: 30000,
+      });
+      state.photo.cbz = job;
+      updatePhotoBanners();
+      startPhotoCbzPolling();
+    } catch (err) { toast(err.message, 'err'); }
+  }
+
+  function startPhotoCbzPolling() {
+    if (state.photo.cbzTimer) return;
+    const tick = async () => {
+      let job;
+      try {
+        job = await api('/photos/cbz/status');
+      } catch (err) {
+        state.photo.cbzTimer = null;
+        return;
+      }
+      state.photo.cbz = job;
+      updatePhotoBanners();
+      if (!job || job.state !== 'running') {
+        state.photo.cbzTimer = null;
+        toast((job && job.message) || '转换结束', job && job.state === 'error' ? 'err' : 'ok');
+        if (job && job.state === 'done') renderPhotosView();
+        return;
+      }
+      state.photo.cbzTimer = setTimeout(tick, 1200);
+    };
+    state.photo.cbzTimer = setTimeout(tick, 800);
+  }
+
+  async function syncPhotoCbz() {
+    try {
+      const job = await api('/photos/cbz/status');
+      if (!job || !job.state || job.state === 'idle') return;
+      state.photo.cbz = job;
+      updatePhotoBanners();
+      if (job.state === 'running') startPhotoCbzPolling();
     } catch (err) { /* 旧版后端没有这个接口，忽略 */ }
   }
 
@@ -3812,7 +3892,7 @@
     const subdirVal = s.photo_subdir == null ? '写真' : s.photo_subdir;
     const rootBase = rootVal.replace(/[\\/]+$/, '');
     const subClean = subdirVal.replace(/^[\\/]+|[\\/]+$/g, '');
-    const rootHelp = `${rootBase || '全局下载目录'}${subClean ? '/' + subClean : ''}/分类/标题.pdf`;
+    const rootHelp = `${rootBase || '全局下载目录'}${subClean ? '/' + subClean : ''}/分类/标题.cbz`;
     let photoCats = [];
     try {
       const catRes = await api('/photos/categories?include_hidden=1');
@@ -3824,7 +3904,7 @@
       <div class="page-head set-head">
         <div class="ph-main">
           <h1>写真设置</h1>
-          <p>写真采集 · 秀人网 · PDF 输出。只影响写真分区，不碰短剧和欧美影视。</p>
+          <p>写真采集 · 秀人网 · CBZ 输出。只影响写真分区，不碰短剧和欧美影视。</p>
         </div>
         <div class="right">
           <span class="set-dirty hidden" id="set-dirty"><i></i>未保存</span>
@@ -3835,9 +3915,9 @@
 
       <div class="set-layout">
         <nav class="set-tabs">
-          <button class="on" data-action="set-jump" data-target="set-storage"><b>存储</b><span>PDF 根目录与空间守卫</span></button>
+          <button class="on" data-action="set-jump" data-target="set-storage"><b>存储</b><span>文件根目录与空间守卫</span></button>
           <button data-action="set-jump" data-target="set-photo-collect"><b>采集</b><span>并发、分页与批量上限</span></button>
-          <button data-action="set-jump" data-target="set-photo-pdf"><b>PDF</b><span>压缩质量与封面宽度</span></button>
+          <button data-action="set-jump" data-target="set-photo-pdf"><b>CBZ</b><span>压缩质量与封面宽度</span></button>
           <button data-action="set-jump" data-target="set-runtime"><b>运行状态</b><span>依赖、磁盘、版本</span></button>
         </nav>
 
@@ -3845,7 +3925,7 @@
           <section class="panel set-card" id="set-storage">
             <div class="set-card-head">
               <div class="set-idx">1</div>
-              <div><h2>存储</h2><p>PDF 落盘位置。实际路径是「根目录 / 写真子目录 / 分类 / 标题.pdf」。</p></div>
+              <div><h2>存储</h2><p>CBZ 落盘位置。实际路径是「根目录 / 写真子目录 / 分类 / 标题.cbz」。</p></div>
             </div>
             <div class="set-card-body">
               <div class="set-grid">
@@ -3859,7 +3939,7 @@
                 </div>
                 <div class="field"><label>写真子目录（可留空）</label>
                   <input type="text" data-setting="photo_subdir" value="${h(subdirVal)}" placeholder="留空 = 直接放根目录">
-                  <div class="help">留空时 PDF 直接放「写真独立下载根目录」下。</div>
+                  <div class="help">留空时 CBZ 直接放「写真独立下载根目录」下。</div>
                 </div>
                 <div class="field"><label>写真磁盘最低保留（GB）</label>
                   <input type="number" min="0" max="200" step="1" data-setting="min_free_gb" value="${h(s.min_free_gb || '3')}">
@@ -3884,7 +3964,7 @@
                   <input type="number" min="1" max="6" step="1" data-setting="photo_set_concurrency" value="${h(s.photo_set_concurrency || '3')}">
                   <div class="help">建议 2-3；总下载线程 = 本值 × 每本图片并发。站点限流或磁盘吃紧时降到 1。</div>
                 </div>
-                <div class="field"><label>同时合并 PDF 数</label>
+                <div class="field"><label>同时打包 CBZ 数</label>
                   <input type="number" min="1" max="2" step="1" data-setting="photo_merge_concurrency" value="${h(s.photo_merge_concurrency || '1')}">
                   <div class="help">合并很吃 CPU，建议 1；下载完会立刻释放下载槽，进入独立合并队列。</div>
                 </div>
@@ -3914,10 +3994,10 @@
                 </div>
                 <div class="field"><label>保留原图</label>
                   <select data-setting="photo_keep_images">
-                    <option value="0" ${String(s.photo_keep_images || '0') === '0' ? 'selected' : ''}>关闭（生成 PDF 后删除）</option>
+                    <option value="0" ${String(s.photo_keep_images || '0') === '0' ? 'selected' : ''}>关闭（打包后删除原图）</option>
                     <option value="1" ${String(s.photo_keep_images || '0') === '1' ? 'selected' : ''}>保留（排障用）</option>
                   </select>
-                  <div class="help">开启后原图放在 PDF 同目录的「标题_images」。</div>
+                  <div class="help">开启后原图放在 CBZ 同目录的「标题_images」。</div>
                 </div>
               </div>
               <div class="help" id="photo-concurrency-hint">当前总下载并发：--</div>
@@ -3927,25 +4007,25 @@
           <section class="panel set-card" id="set-photo-pdf">
             <div class="set-card-head">
               <div class="set-idx">3</div>
-              <div><h2>PDF</h2><p>逐张按 A4 版心缩放并转 JPEG；缺图会跳过并提示，页数按实际可用图片校验。</p></div>
+              <div><h2>CBZ</h2><p>每张图按 150dpi 转 JPEG，再按 001.jpg、002.jpg 打进 zip；缺图会跳过并提示，页数按实际可用图片校验。</p></div>
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>PDF 图片质量</label>
+                <div class="field"><label>图片质量</label>
                   <input type="number" min="60" max="95" step="1" data-setting="photo_pdf_quality" value="${h(s.photo_pdf_quality || '82')}">
                   <div class="help">越高越清晰，文件也越大；82 适合大部分套图。</div>
                 </div>
-                <div class="field"><label>PDF 取样 DPI</label>
+                <div class="field"><label>取样 DPI</label>
                   <input type="number" min="100" max="200" step="10" data-setting="photo_pdf_dpi" value="${h(s.photo_pdf_dpi || '150')}">
                   <div class="help">150 清晰；120 更快、体积更小；100 适合只看内容。</div>
                 </div>
                 <div class="field"><label>单本并行转码页数</label>
                   <input type="number" min="1" max="4" step="1" data-setting="photo_pdf_workers" value="${h(s.photo_pdf_workers || '3')}">
-                  <div class="help">WebP 转 PDF 时一本内同时处理几页；建议 3，CPU 吃紧降到 1-2。</div>
+                  <div class="help">WebP 转 JPEG 时一本内同时处理几页；建议 3，CPU 吃紧降到 1-2。</div>
                 </div>
                 <div class="field"><label>列表封面宽度</label>
                   <input type="number" min="300" max="1200" step="50" data-setting="photo_cover_width" value="${h(s.photo_cover_width || '600')}">
-                  <div class="help">只影响列表缩略图，不影响 PDF。</div>
+                  <div class="help">只影响列表缩略图，不影响 CBZ。</div>
                 </div>
               </div>
             </div>
@@ -4284,7 +4364,7 @@
     if (!root || !sub || !help) return;
     const base = (root.value.trim() || '全局下载目录').replace(/[\\/]+$/, '');
     const child = sub.value.trim().replace(/^[\\/]+|[\\/]+$/g, '');
-    help.textContent = `保存后只影响写真，不再跟随短剧/欧美影视的下载根目录。实际写入：${base}${child ? '/' + child : ''}/分类/标题.pdf`;
+    help.textContent = `保存后只影响写真，不再跟随短剧/欧美影视的下载根目录。实际写入：${base}${child ? '/' + child : ''}/分类/标题.cbz`;
   }
   document.addEventListener('input', (event) => {
     if (event.target.matches('[data-setting]') && $('#set-savebar')) markSettingsDirty(true);
@@ -5265,6 +5345,7 @@
       case 'photo-tag-sync': await photoSyncTags(); break;
       case 'photo-title-repair': await photoRepairTitles(); break;
       case 'photo-pdf-repair': await photoRepairPdfs(); break;
+      case 'photo-cbz': await photoConvertCbz(); break;
       case 'photo-stop':
         try {
           await api('/photos/collect/stop', { method: 'POST' });
