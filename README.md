@@ -41,6 +41,14 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 1.15.31 Docker 镜像拆分 base，发版只下几 MB
+
+- `Dockerfile.base` 固化 `ffmpeg` 与 `requirements.txt` 依赖，推送 `jokermelove/huangguo-collector:base-py312-ffmpeg-1`。
+- `Dockerfile` 改为 `FROM base`，只 `COPY app / web / entrypoint`；普通发版新增层从约 330MB 降到 1–2MB。
+- `.github/workflows/base.yml` 只在 `requirements.txt` / `Dockerfile.base` 变化时重建 base；`docker.yml` 构建前等待 base 标签可用，避免同一 push 里的并发顺序问题。
+- base 标签按依赖版本递增（当前 `-1`，依赖更新时换 `-2` 并同步改 `Dockerfile` 的 `FROM`）；首次拆分仍需完整拉一次 base，之后普通发版才只下应用层。
+- 极空间 compose 不变，仍是拉 `jokermelove/huangguo-collector:1.15.31`；base 作为父镜像由 Docker 自动解析。
+
 ## 1.15.30 写真新增站点 Danryoku（danryoku.com）
 
 写真分区从「只有秀人网」变成多站点，新站点的导航、分类、列表、详情、下载与 CBZ 全链路都已接上。

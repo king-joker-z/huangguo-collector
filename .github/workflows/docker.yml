@@ -29,7 +29,7 @@ jobs:
   docker:
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -48,6 +48,23 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # base 镜像由 base.yml 在同一 push 里构建；应用镜像必须等它可用再 build。
+      # base 标签不可变，只有依赖变化时才换新标签，所以正常发版这里会瞬间通过。
+      - name: Wait for base image
+        run: |
+          set -euo pipefail
+          BASE="jokermelove/huangguo-collector:base-py312-ffmpeg-1"
+          for i in $(seq 1 90); do
+            if docker manifest inspect "$BASE" >/dev/null 2>&1; then
+              echo "base image ready: $BASE"
+              exit 0
+            fi
+            echo "waiting for $BASE ($i/90)"
+            sleep 10
+          done
+          echo "base image not available: $BASE" >&2
+          exit 1
 
       - name: Docker metadata
         id: meta
@@ -68,8 +85,8 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: VERSION=${{ steps.ver.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=app
+          cache-to: type=gha,mode=max,scope=app
 
       - name: Smoke test image
         run: |
