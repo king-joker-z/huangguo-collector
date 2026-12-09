@@ -14,8 +14,9 @@ from typing import Any
 
 from PIL import Image, ImageOps
 
-from .adapters.xiuren import SOURCE, XiurenError, XiurenPhotoScraper
-from .config import COVERS_DIR
+from .adapters.danryoku import DanryokuPhotoScraper
+from .adapters.xiuren import XiurenError, XiurenPhotoScraper
+from .config import COVERS_DIR, PHOTO_SOURCES
 from .db import Database, now_str
 from .photo_db import PhotoStore
 from .photos_cbz import page_count as cbz_page_count
@@ -25,6 +26,11 @@ from .settings import Settings
 
 logger = logging.getLogger(__name__)
 
+PHOTO_SCRAPERS = {
+    "xiuren": XiurenPhotoScraper,
+    "danryoku": DanryokuPhotoScraper,
+}
+
 
 def _safe_name(value: str, limit: int = 120) -> str:
     text = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(value or "")).strip(" .")
@@ -33,12 +39,24 @@ def _safe_name(value: str, limit: int = 120) -> str:
 
 
 class PhotoManager:
-    def __init__(self, db: Database, settings: Settings, scraper: XiurenPhotoScraper | None = None) -> None:
+    def __init__(self, db: Database, settings: Settings,
+                 scraper: XiurenPhotoScraper | None = None,
+                 scrapers: dict[str, object] | None = None) -> None:
         self.db = db
         self.settings = settings
         self.store = PhotoStore(db)
         self.store.recover_pending()
-        self.scraper = scraper or XiurenPhotoScraper(settings)
+        if scrapers:
+            self.scrapers = dict(scrapers)
+        elif scraper is not None:
+            # 单测/自定义注入：只保留这一个源，避免测试意外联网抓其它站点。
+            key = str(getattr(scraper, "source", "") or "xiuren")
+            self.scrapers = {key: scraper}
+        else:
+            self.scrapers = {key: cls(settings) for key, cls in PHOTO_SCRAPERS.items()}
+        self.scraper = self.scrapers.get("xiuren") or next(iter(self.scrapers.values()))
+        self._nav_retry_lock = threading.Lock()
+        self._nav_retry_at: dict[str, float] = {}
         self.lock = threading.RLock()
         self.queue: list[int] = []
         self.force_ids: set[int] = set()
@@ -116,6 +134,7 @@ class PhotoManager:
                 "queue": len(self.queue),
                 "merge_queue": len(self.merge_queue),
                 "root": str(self.root),
+                "sources": self.source_summary(ttl=10),
                 "stats": self.photo_stats(ttl=10),
             }
 
@@ -138,16 +157,85 @@ class PhotoManager:
         getattr(logger, level if level in ("info", "warning", "error") else "info")(message)
 
     # ------------------------------------------------------------------- nav
-    def refresh_nav(self) -> list[dict]:
-        items = self.scraper.fetch_nav()
-        self.store.replace_categories(items, SOURCE)
-        return self.store.categories()
+    def scraper_for(self, source: str):
+        """按套图/分类所属 source 取适配器；未知 source 回退到第一个源。"""
+        key = str(source or "")
+        return self.scrapers.get(key) or self.scraper
+
+    def sources(self) -> list[dict]:
+        out: list[dict] = []
+        for key, scraper in self.scrapers.items():
+            meta = PHOTO_SOURCES.get(key) or {}
+            out.append({
+                "key": str(key),
+                "label": str(meta.get("label") or key),
+                "base": str(getattr(scraper, "site_base", "") or meta.get("base") or ""),
+            })
+        return out
+
+    def source_summary(self, ttl: float = 10.0) -> list[dict]:
+        out = self.sources()
+        for item in out:
+            stat = self.photo_stats(ttl=ttl, source=item["key"])
+            item["total"] = int(stat.get("total") or 0)
+            item["done"] = int(stat.get("done") or 0)
+        return out
+
+    def refresh_nav(self, source: str = "") -> list[dict]:
+        targets = [str(source)] if source else list(self.scrapers)
+        errors: list[str] = []
+        for key in targets:
+            scraper = self.scrapers.get(key)
+            if not scraper:
+                errors.append(f"{key}：未注册适配器")
+                continue
+            try:
+                items = scraper.fetch_nav()
+                self.store.replace_categories(items, key)
+                with self._nav_retry_lock:
+                    self._nav_retry_at.pop(key, None)
+            except Exception as exc:
+                label = str((PHOTO_SOURCES.get(key) or {}).get("label") or key)
+                logger.warning("写真站点 %s 分类刷新失败：%s", key, exc)
+                errors.append(f"{label}：{str(exc)[:160]}")
+                with self._nav_retry_lock:
+                    self._nav_retry_at[key] = time.time()
+        if errors and len(errors) >= len(targets):
+            raise XiurenError("；".join(errors))
+        if errors:
+            logger.warning("部分写真站点分类刷新失败：%s", "；".join(errors))
+        return self.store.categories(source=source)
 
     def ensure_nav(self) -> list[dict]:
         cats = self.store.categories()
         if cats:
+            # 新站点接入后老库只有秀人网的分类：只补缺失的源，不整树重拉。
+            missing = [
+                key for key in self.scrapers
+                if not any(str(item.get("source")) == key for item in cats)
+            ]
+            for key in missing:
+                # 站点被 Cloudflare 拦/断网时，10 分钟内不再自动重试，避免每次开页都卡住。
+                with self._nav_retry_lock:
+                    failed_at = self._nav_retry_at.get(key, 0.0)
+                if time.time() - failed_at < 600:
+                    continue
+                try:
+                    self.refresh_nav(key)
+                except Exception as exc:
+                    logger.warning("写真站点 %s 首次拉取分类失败：%s", key, exc)
+                    with self._nav_retry_lock:
+                        self._nav_retry_at[key] = time.time()
+            return self.store.categories()
+        with self._nav_retry_lock:
+            retryable = [
+                key for key in self.scrapers
+                if time.time() - self._nav_retry_at.get(key, 0.0) >= 600
+            ]
+        if not retryable:
             return cats
-        return self.refresh_nav()
+        self.refresh_nav()
+        return self.store.categories()
 
     # ------------------------------------------------------------------ scan
     def start_scan(self, categories: list[str] | None = None, pages: int = 0,
@@ -183,8 +271,8 @@ class PhotoManager:
                     )
         return keys
 
-    def photo_stats(self, ttl: float = 10.0) -> dict:
-        return self.store.stats(ttl=ttl, exclude_categories=self.hidden_categories())
+    def photo_stats(self, ttl: float = 10.0, source: str = "") -> dict:
+        return self.store.stats(ttl=ttl, source=source, exclude_categories=self.hidden_categories())
 
     def _scan_excluded(self, exclude: list[str] | None = None,
                        expand_groups: bool = False) -> set[str]:
@@ -243,34 +331,21 @@ class PhotoManager:
                 if self.scan_stop.is_set():
                     raise XiurenError("扫描已停止")
                 self._log(job, f"扫描分类 {cat_index}/{len(leaves)}：{cat['label']}")
-                page = 1
-                total_pages = 1
-                while page <= total_pages:
+                with self.lock:
+                    job["current"] = str(cat["label"])
+                try:
+                    self._scan_category(cat, max_pages, job, new_ids)
+                except Exception as exc:
                     if self.scan_stop.is_set():
-                        raise XiurenError("扫描已停止")
-                    cards, total_pages, total_sets = self.scraper.fetch_listing(str(cat["url"]), page)
+                        raise XiurenError("扫描已停止") from exc
+                    # 单个站点被限流/验证码拦住时，只跳过这个分类，别让整轮扫描陪葬。
+                    logger.warning("写真分类扫描失败 %s：%s", cat.get("label"), exc)
+                    message = f"{cat.get('label')}：{str(exc)[:220]}"
                     with self.lock:
-                        job["page"] = page
-                        job["pages"] = total_pages
-                        job["current"] = str(cat["label"])
-                    for card in cards:
-                        set_id, created = self.store.upsert_set(
-                            card, str(cat["key"]), str(cat["label"])
-                        )
-                        with self.lock:
-                            job["found"] += 1
-                            if created:
-                                job["new"] += 1
-                                new_ids.append(set_id)
-                    self.store.set_category_stats(str(cat["key"]), total_pages, total_sets)
-                    with self.lock:
-                        job["done"] = cat_index - 1
-                    if max_pages and page >= max_pages:
-                        break
-                    if page >= total_pages:
-                        break
-                    page += 1
-                    time.sleep(0.12)
+                        job["errors"] = (job.get("errors") or [])[-9:] + [str(message)]
+                        job["done"] = cat_index
+                    self._log(job, f"分类扫描失败：{message}", "error")
+                    continue
                 with self.lock:
                     job["done"] = cat_index
             if details and new_ids:
@@ -299,6 +374,35 @@ class PhotoManager:
                 job["errors"] = (job.get("errors") or [])[-9:] + [str(exc)[:300]]
             self._log(job, f"扫描失败：{exc}", "error")
 
+    def _scan_category(self, cat: dict, max_pages: int, job: dict, new_ids: list[int]) -> None:
+        scraper = self.scraper_for(str(cat.get("source") or ""))
+        page = 1
+        total_pages = 1
+        while page <= total_pages:
+            if self.scan_stop.is_set():
+                raise XiurenError("扫描已停止")
+            cards, total_pages, total_sets = scraper.fetch_listing(str(cat["url"]), page)
+            with self.lock:
+                job["page"] = page
+                job["pages"] = total_pages
+                job["current"] = str(cat["label"])
+            for card in cards:
+                set_id, created = self.store.upsert_set(
+                    card, str(cat["key"]), str(cat["label"])
+                )
+                with self.lock:
+                    job["found"] += 1
+                    if created:
+                        job["new"] += 1
+                        new_ids.append(set_id)
+            self.store.set_category_stats(str(cat["key"]), total_pages, total_sets)
+            if max_pages and page >= max_pages:
+                break
+            if page >= total_pages:
+                break
+            page += 1
+            time.sleep(0.12)
+
     def stop_scan(self) -> None:
         self.scan_stop.set()
 
@@ -311,7 +415,7 @@ class PhotoManager:
             if not row:
                 continue
             try:
-                detail = self.scraper.fetch_detail(str(row["url"]))
+                detail = self.scraper_for(str(row.get("source") or "")).fetch_detail(str(row["url"]))
                 self.store.update_set(
                     set_id, title=detail["title"], cover_url=detail.get("cover_url") or row.get("cover_url") or "",
                     published_at=detail.get("published_at") or "", tags=detail.get("tags") or [],
@@ -350,7 +454,7 @@ class PhotoManager:
                 with self.lock:
                     job["current"] = str(row.get("title") or set_id)
                 try:
-                    detail = self.scraper.fetch_detail(str(row["url"]))
+                    detail = self.scraper_for(str(row.get("source") or "")).fetch_detail(str(row["url"]))
                     self.store.update_set(
                         set_id, title=detail["title"], cover_url=detail.get("cover_url") or row.get("cover_url") or "",
                         published_at=detail.get("published_at") or "", tags=detail.get("tags") or [],
@@ -484,7 +588,8 @@ class PhotoManager:
         if free < min_free:
             raise XiurenError(f"磁盘剩余 {free / 1024 ** 3:.1f}GB，低于保留值 {min_free / 1024 ** 3:.1f}GB")
         self.store.update_set(set_id, state="downloading", downloaded_images=0, error="")
-        detail = self.scraper.fetch_detail(str(row["url"]))
+        scraper = self.scraper_for(str(row.get("source") or ""))
+        detail = scraper.fetch_detail(str(row["url"]))
         images = detail.get("images") or []
         if not images:
             raise XiurenError("详情页没有解析到图片")
@@ -504,7 +609,7 @@ class PhotoManager:
         def fetch(item: dict) -> tuple[int, Path, int, str]:
             idx = int(item["idx"])
             path = work / f"{idx:04d}.img"
-            size, ctype = self.scraper.download_image(str(item["url"]), path)
+            size, ctype = scraper.download_image(str(item["url"]), path)
             return idx, path, size, ctype
 
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="photo-img") as pool:
@@ -539,7 +644,7 @@ class PhotoManager:
             raise XiurenError("没有可用图片，无法合并")
         missing = len(images) - len(ordered)
         warning = f"缺少 {missing} 张图片，PDF 已跳过坏图" if missing else ""
-        self._save_cover(set_id, detail, work)
+        self._save_cover(set_id, detail, work, scraper)
         # 图片下载完就释放下载槽，CBZ 打包进入独立队列；下一本可以立刻开始下载。
         with self.lock:
             self.store.update_set(
@@ -714,16 +819,17 @@ class PhotoManager:
                 logger.warning("删除旧合并文件失败 path=%s", old)
         return target
 
-    def _save_cover(self, set_id: int, detail: dict, work: Path) -> None:
+    def _save_cover(self, set_id: int, detail: dict, work: Path, scraper=None) -> None:
         url = str(detail.get("cover_url") or "").strip()
         candidates = [url] if url else []
         candidates += [str(item.get("url") or "") for item in (detail.get("images") or [])[:1]]
         target = self.cover_dir / f"{set_id}.jpg"
+        scraper = scraper or self.scraper
         for candidate in candidates:
             if not candidate:
                 continue
             try:
-                content, _ = self.scraper.get_bytes(candidate)
+                content, _ = scraper.get_bytes(candidate)
                 if not content:
                     continue
                 image = Image.open(io.BytesIO(content))

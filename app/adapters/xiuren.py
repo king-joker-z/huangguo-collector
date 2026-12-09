@@ -186,7 +186,8 @@ class XiurenPhotoScraper:
                 continue
             top_key = self._category_key(url)
             host = urlparse(url).netloc.lower()
-            external = bool(host and "xiurenai.com" not in host)
+            if host and "xiurenai.com" not in host:
+                continue
             children = []
             for sub_a in li.select("ul li a"):
                 sub_url = _abs(sub_a.get("href") or "")
@@ -200,16 +201,16 @@ class XiurenPhotoScraper:
                     "parent_key": top_key,
                     "label": sub_label,
                     "url": sub_url,
-                    "kind": "external" if external else "channel",
+                    "kind": "channel",
                     "sort": pos * 100 + len(children) + 1,
                 })
-            is_group = bool(children) and not external
+            is_group = bool(children)
             items.append({
                 "key": top_key,
                 "parent_key": "",
                 "label": label,
                 "url": url,
-                "kind": "group" if is_group else ("external" if external else "channel"),
+                "kind": "group" if is_group else "channel",
                 "sort": pos,
             })
             items.extend(children)

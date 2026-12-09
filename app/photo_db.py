@@ -93,9 +93,9 @@ class PhotoStore:
         self.db = db
         self._stats_lock = threading.Lock()
         self._stats_build_lock = threading.Lock()
-        self._stats_cache: tuple[float, dict, tuple[str, ...]] = (0.0, {}, ())
+        self._stats_cache: tuple[float, dict, tuple[str, tuple[str, ...]]] = (0.0, {}, ("", ()))
         self._tags_lock = threading.Lock()
-        self._tags_cache: tuple[float, list[dict], tuple[str, ...]] = (0.0, [], ())
+        self._tags_cache: tuple[float, list[dict], tuple[str, tuple[str, ...]]] = (0.0, [], ("", ()))
         with db.lock:
             db.conn.executescript(PHOTO_SCHEMA)
             db.conn.commit()
@@ -135,8 +135,15 @@ class PhotoStore:
             self.db.execute("UPDATE photo_categories SET enabled=0 WHERE source=?", (source,))
         return len(keys)
 
-    def categories(self, include_disabled: bool = False) -> list[dict]:
-        where = "" if include_disabled else "WHERE c.enabled=1"
+    def categories(self, include_disabled: bool = False, source: str = "") -> list[dict]:
+        conditions = []
+        params: list[Any] = []
+        if not include_disabled:
+            conditions.append("c.enabled=1")
+        if source:
+            conditions.append("c.source=?")
+            params.append(str(source))
+        where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
         rows = self.db.query(
             f"""SELECT c.*, COALESCE(s.n, 0) AS sets_count
                 FROM photo_categories c
@@ -145,7 +152,8 @@ class PhotoStore:
                     FROM photo_sets GROUP BY category_key
                 ) s ON s.category_key=c.key
                 {where}
-                ORDER BY c.sort, c.label"""
+                ORDER BY c.sort, c.label""",
+            params,
         )
         out = [dict(row) for row in rows]
         # 一级分组把子分类计数加起来，侧栏/顶部 tab 上显示的量才准确。
@@ -280,9 +288,13 @@ class PhotoStore:
         per_page: int = 36,
         favorite: bool = False,
         exclude_categories: list[str] | None = None,
+        source: str = "",
     ) -> dict:
         where = ["1=1"]
         params: list[Any] = []
+        if source:
+            where.append("s.source=?")
+            params.append(str(source))
         if category:
             # 选中一级分组时包含其下所有子分类
             where.append("(s.category_key=? OR s.category_key IN (SELECT key FROM photo_categories WHERE parent_key=?))")
@@ -355,6 +367,7 @@ class PhotoStore:
             return clean[: int(limit)] if limit else clean
         filters = filters or {}
         exclude_categories = filters.get("exclude_categories") or []
+        source = str(filters.get("source") or "")
         data = self.list_sets(
             category=str(filters.get("category") or ""),
             tag=str(filters.get("tag") or ""),
@@ -365,6 +378,7 @@ class PhotoStore:
             per_page=200,
             favorite=bool(filters.get("favorite")),
             exclude_categories=exclude_categories,
+            source=source,
         )
         out = [int(item["id"]) for item in data["items"]]
         # 超过 200 条时继续翻页，保证“当前筛选全部采集”不是只采第一页。
@@ -376,6 +390,7 @@ class PhotoStore:
                 sort=str(filters.get("sort") or "updated"), page=page, per_page=200,
                 favorite=bool(filters.get("favorite")),
                 exclude_categories=exclude_categories,
+                source=source,
             )
             if not more["items"]:
                 break
@@ -470,16 +485,21 @@ class PhotoStore:
         if "tags" in fields:
             self.invalidate_tags()
 
-    def tags(self, source: str = "xiuren", limit: int = 300, ttl: float = 0.0,
+    def tags(self, source: str = "", limit: int = 300, ttl: float = 0.0,
              exclude_categories: list[str] | set[str] | None = None) -> list[dict]:
+        source = str(source or "")
         exclude = tuple(sorted({str(item) for item in (exclude_categories or []) if str(item)}))
+        cache_key = (source, exclude)
         if ttl > 0:
             with self._tags_lock:
                 cached_at, cached, cached_key = self._tags_cache
-                if cached_at and cached_key == exclude and time.monotonic() - cached_at < ttl:
+                if cached_at and cached_key == cache_key and time.monotonic() - cached_at < ttl:
                     return [dict(item) for item in cached]
-        where = ["s.source=?", "jt.value<>''"]
-        params: list[Any] = [source]
+        where = ["jt.value<>''"]
+        params: list[Any] = []
+        if source:
+            where.insert(0, "s.source=?")
+            params.append(source)
         if exclude:
             where.append(f"s.category_key NOT IN ({','.join('?' for _ in exclude)})")
             params.extend(exclude)
@@ -493,39 +513,45 @@ class PhotoStore:
         )
         data = [{"name": str(row["name"]), "count": int(row["count"])} for row in rows]
         with self._tags_lock:
-            self._tags_cache = (time.monotonic(), [dict(item) for item in data], exclude)
+            self._tags_cache = (time.monotonic(), [dict(item) for item in data], cache_key)
         return data
 
     def invalidate_tags(self) -> None:
         with self._tags_lock:
-            self._tags_cache = (0.0, [], ())
+            self._tags_cache = (0.0, [], ("", ()))
 
-    def stats(self, source: str = "xiuren", ttl: float = 0.0,
+    def stats(self, source: str = "", ttl: float = 0.0,
               exclude_categories: list[str] | set[str] | None = None) -> dict:
+        source = str(source or "")
         exclude = tuple(sorted({str(item) for item in (exclude_categories or []) if str(item)}))
+        cache_key = (source, exclude)
         if ttl > 0:
             with self._stats_lock:
                 cached_at, cached, cached_key = self._stats_cache
-                if cached_at and cached_key == exclude and time.monotonic() - cached_at < ttl:
+                if cached_at and cached_key == cache_key and time.monotonic() - cached_at < ttl:
                     return dict(cached)
         with self._stats_build_lock:
             now = time.monotonic()
             if ttl > 0:
                 with self._stats_lock:
                     cached_at, cached, cached_key = self._stats_cache
-                    if cached_at and cached_key == exclude and now - cached_at < ttl:
+                    if cached_at and cached_key == cache_key and now - cached_at < ttl:
                         return dict(cached)
             data = self._stats_uncached(source, exclude)
             with self._stats_lock:
-                self._stats_cache = (now, dict(data), exclude)
+                self._stats_cache = (now, dict(data), cache_key)
             return data
 
     def _stats_uncached(self, source: str, exclude: tuple[str, ...] = ()) -> dict:
-        where = ["source=?"]
-        params: list[Any] = [source]
+        where: list[str] = []
+        params: list[Any] = []
+        if source:
+            where.append("source=?")
+            params.append(source)
         if exclude:
             where.append(f"category_key NOT IN ({','.join('?' for _ in exclude)})")
             params.extend(exclude)
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
         row = self.db.query_one(
             f"""SELECT COUNT(*) AS total,
                       SUM(CASE WHEN state='done' THEN 1 ELSE 0 END) AS done,
@@ -536,14 +562,17 @@ class PhotoStore:
                       SUM(CASE WHEN state='merging' THEN 1 ELSE 0 END) AS merging,
                       COALESCE(SUM(total_images),0) AS images,
                       COALESCE(SUM(pdf_size),0) AS pdf_bytes
-               FROM photo_sets WHERE {' AND '.join(where)}""",
+               FROM photo_sets {clause}""",
             params,
         )
         data = {key: int(row[key] or 0) for key in ("total", "done", "pending", "failed", "queued", "downloading", "merging", "images", "pdf_bytes")}
         data["downloading"] += data.get("merging", 0)
         data["undone"] = max(0, data["total"] - data["done"])
-        cat_where = ["source=?", "enabled=1"]
-        cat_params: list[Any] = [source]
+        cat_where: list[str] = ["enabled=1"]
+        cat_params: list[Any] = []
+        if source:
+            cat_where.append("source=?")
+            cat_params.append(source)
         if exclude:
             cat_where.append(f"key NOT IN ({','.join('?' for _ in exclude)})")
             cat_params.extend(exclude)

@@ -44,7 +44,7 @@
     { key: 'manju', label: '漫剧', icon: '✦', group: 'duanju', desc: 'AI 漫剧', media_type: 'tv' },
     { key: 'yeguo', label: '野果短剧', icon: '🍑', group: 'duanju', desc: 'yeguodj.com', media_type: 'tv' },
     { key: 'ph_creator', label: '博主影片', icon: '▷', group: 'film', desc: '按演员订阅采集博主影片', media_type: 'movie' },
-    { key: 'xr', label: '写真套图', icon: '◫', group: 'photo', desc: '秀人网写真套图', media_type: 'photo' },
+    { key: 'xr', label: '写真套图', icon: '◫', group: 'photo', desc: '秀人网 / Danryoku 套图', media_type: 'photo' },
   ];
   // 启动时用 /api/modules 覆盖：后端注册新模块后前端无需改动。
   let GROUPS = DEFAULT_GROUPS.slice();
@@ -124,6 +124,7 @@
     photo: {
       categories: [],
       tree: [],
+      sources: [],
       tags: [],
       stats: {},
       items: [],
@@ -132,6 +133,7 @@
       pages: 1,
       per_page: 30,
       category: '',
+      source: '',
       tag: '',
       q: '',
       state: 'all',
@@ -2863,18 +2865,27 @@
     const stats = p.stats || {};
     const scopeTotal = p.scope === 'undone' ? (stats.undone || 0) : p.scope === 'done' ? (stats.done || 0) : (stats.total || 0);
     const roots = (p.tree || []);
+    const sourceLabels = Object.fromEntries((p.sources || []).map((item) => [item.key, item.label]));
+    const hostOf = (url) => { try { return new URL(url).host; } catch (_) { return ''; } };
+    const sourceHosts = (p.sources || []).map((item) => hostOf(item.base)).filter(Boolean);
+    const rootLabel = (root) => {
+      if (p.source) return root.label;
+      const label = sourceLabels[root.source] || '';
+      return label ? `${label} · ${root.label}` : root.label;
+    };
     const all = `<button class="photo-cat ${!p.category ? 'on' : ''}" data-action="photo-cat" data-cat="">全部<span>${scopeTotal}</span></button>`;
     const rootHTML = roots.map((root) => {
       const key = String(root.key || '');
       const selected = p.category === key || p.category.startsWith(key + '-') && root.kind === 'group';
       if (root.kind === 'external') {
-        return `<a class="photo-cat ext" href="${h(root.url || '#')}" target="_blank" rel="noopener" title="外站，不在本站采集范围">${h(root.label)}<span>外站</span></a>`;
+        const sameSite = sourceHosts.includes(hostOf(root.url || ''));
+        return `<a class="photo-cat ext" href="${h(root.url || '#')}" target="_blank" rel="noopener" title="不在采集范围，点开是站点页面">${h(rootLabel(root))}<span>${sameSite ? '不采集' : '外站'}</span></a>`;
       }
-      return `<button class="photo-cat ${selected ? 'on' : ''}" data-action="photo-cat" data-cat="${h(key)}">${h(root.label)}<span>${root.sets_count || 0}</span></button>`;
+      return `<button class="photo-cat ${selected ? 'on' : ''}" data-action="photo-cat" data-cat="${h(key)}">${h(rootLabel(root))}<span>${root.sets_count || 0}</span></button>`;
     }).join('');
     const root = roots.find((item) => item.key === p.category
       || (item.children || []).some((child) => child.key === p.category));
-    const currentLabel = root ? root.label : '全部分类';
+    const currentLabel = root ? rootLabel(root) : '全部分类';
     const children = root && root.children && root.children.length
       ? `<div class="photo-subcats">
           <button class="photo-sub ${p.category === root.key ? 'on' : ''}" data-action="photo-cat" data-cat="${h(root.key)}">全部 ${h(root.label)}</button>
@@ -2893,11 +2904,15 @@
       const count = item.key === 'favorite' ? '' : (p.stats || {})[item.key] || (item.key === 'pending' ? (p.stats || {}).pending : '');
       return `<button class="photo-chip ${p.state === item.key ? 'on' : ''}" data-action="photo-state" data-state="${item.key}">${item.label}${count ? `<i>${count}</i>` : ''}</button>`;
     }).join('');
+    const sourceOptions = ['<option value="">全部站点</option>']
+      .concat((p.sources || []).map((item) => `<option value="${h(item.key)}" ${p.source === item.key ? 'selected' : ''}>${h(item.label)}（${item.total || 0}）</option>`))
+      .join('');
     const tagOptions = ['<option value="">全部标签</option>']
       .concat((p.tags || []).map((tag) => `<option value="${h(tag.name)}" ${p.tag === tag.name ? 'selected' : ''}>${h(tag.name)}（${tag.count}）</option>`))
       .join('');
     return `<div class="photo-controls">
       <div class="photo-chips">${chips}</div>
+      <select class="select sm" id="photo-source-filter" title="按站点筛选">${sourceOptions}</select>
       <select class="select sm" id="photo-tag-filter" title="按标签筛选">${tagOptions}</select>
       <select class="select sm" id="photo-sort-filter" title="排序">
         <option value="published" ${p.sort === 'published' ? 'selected' : ''}>按发布时间</option>
@@ -2990,10 +3005,12 @@
   }
 
   async function loadPhotoCategories() {
-    const res = await api('/photos/categories');
     const p = state.photo;
+    const qs = p.source ? `?source=${encodeURIComponent(p.source)}` : '';
+    const res = await api(`/photos/categories${qs}`);
     p.categories = res.items || [];
     p.tree = res.tree || [];
+    p.sources = res.sources || [];
     p.tags = res.tags || [];
     p.stats = res.stats || {};
     state.stats.photos = p.stats;
@@ -3015,6 +3032,7 @@
     const params = new URLSearchParams({
       category: p.category || '', tag: p.tag || '', q: p.q || '', state: p.state || 'all',
       sort: p.sort || 'published', page: String(p.page || 1), per_page: String(p.per_page || 30),
+      source: p.source || '',
     });
     if (p.state === 'favorite') params.set('favorite', '1');
     return params.toString();
@@ -3031,6 +3049,7 @@
       p.page = res.page || 1;
       p.pages = res.pages || 1;
       p.stats = res.stats || p.stats;
+      p.sources = res.sources || p.sources;
       state.stats.photos = p.stats;
       updateHeader();
       const results = $('#photo-results');
@@ -3069,7 +3088,7 @@
         ? '待采集、合成中、失败与部分合成的写真套图；这里只看还没出 CBZ 的。'
         : scope === 'done'
           ? 'CBZ 已生成、可直接打开的写真套图；按分类或发布时间继续筛。'
-          : '秀人网 xiurenai.com · 按分类抓套图，打包 CBZ 后自动删除原图';
+          : '秀人网 + Danryoku · 按分类抓套图，打包 CBZ 后自动删除原图';
       $('#view').innerHTML = `
         <div class="page-head photo-head">
           <div><h1>${title}</h1><p>${subtitle}</p></div>
@@ -3113,9 +3132,10 @@
 
   async function refreshPhotoStatus() {
     if (state.route.name !== 'photos') return;
+    const p = state.photo;
     try {
-      const res = await api('/photos/status');
-      const p = state.photo;
+      const qs = p.source ? `?source=${encodeURIComponent(p.source)}` : '';
+      const res = await api(`/photos/status${qs}`);
       const wasRunning = [p.scan, p.job, p.merge, p.tagJob].some((job) => job && job.state === 'running');
       p.scan = res.jobs.scan;
       p.job = res.jobs.collect;
@@ -3123,6 +3143,7 @@
       p.tagJob = res.jobs.tag;
       p.stats = res.stats || p.stats;
       p.tags = res.tags || p.tags;
+      p.sources = res.sources || p.sources;
       const banners = $('#photo-banners');
       if (banners) banners.innerHTML = photoBannersHTML();
       const kpis = $('#photo-kpis');
@@ -3164,19 +3185,26 @@
   function openPhotoScanModal() {
     const p = state.photo;
     const leaves = [];
+    const srcLabels = Object.fromEntries((p.sources || []).map((item) => [item.key, item.label]));
+    const prefix = (item) => (p.source ? '' : (srcLabels[item.source] ? `${srcLabels[item.source]} / ` : ''));
     (p.tree || []).forEach((root) => {
       if (root.kind === 'external') return;
       if (root.children && root.children.length) {
-        root.children.forEach((child) => leaves.push({ key: child.key, label: `${root.label} / ${child.label}` }));
+        root.children.forEach((child) => leaves.push({
+          key: child.key, source: child.source || root.source,
+          label: `${prefix(root)}${root.label} / ${child.label}`,
+        }));
       } else {
-        leaves.push({ key: root.key, label: root.label });
+        leaves.push({ key: root.key, source: root.source, label: `${prefix(root)}${root.label}` });
       }
     });
     if (!leaves.length && p.categories.length) {
       p.categories.filter((item) => item.kind !== 'group' && item.kind !== 'external')
-        .forEach((item) => leaves.push({ key: item.key, label: item.label }));
+        .forEach((item) => leaves.push({ key: item.key, source: item.source, label: item.label }));
     }
     const selected = new Set(p.category ? [p.category] : leaves.map((item) => item.key));
+    // Danryoku 的列表页不显示日期，默认勾上详情同步，扫描时就补发布日期和标签。
+    const detailDefault = leaves.some((item) => item.source === 'danryoku' && selected.has(item.key));
     const modal = openModal(`
       ${modalHead('扫描写真套图')}
       <div class="mbody">
@@ -3186,9 +3214,9 @@
           </div>
         </div>
         <div class="field"><label>每个分类页数上限（0 = 全部页）</label><input id="photo-scan-pages" type="number" min="0" value="0"></div>
-        <label class="checkbox-line"><input type="checkbox" id="photo-scan-details"> 同时同步详情与标签（慢，会逐本打开详情页）</label>
+        <label class="checkbox-line"><input type="checkbox" id="photo-scan-details" ${detailDefault ? 'checked' : ''}> 同时同步详情与标签（慢，会逐本打开详情页）</label>
         <label class="checkbox-line"><input type="checkbox" id="photo-scan-auto"> 扫描完成后自动入队采集新套图（最多 50 本）</label>
-        <div class="scan-note" style="margin-top:12px">首次会按 ${leaves.length} 个叶子分类逐页抓列表；如果全部分类都选、页数填 0，会翻完站点全部分页，耗时较长。采集时每本 4 线程下载图片，打包 CBZ 后删除原图。</div>
+        <div class="scan-note" style="margin-top:12px">首次会按 ${leaves.length} 个叶子分类逐页抓列表；如果全部分类都选、页数填 0，会翻完站点全部分页，耗时较长。Danryoku 的列表不显示日期，勾选详情同步会补上发布日期与模特标签。采集时每本 4 线程下载图片，打包 CBZ 后删除原图。</div>
       </div>
       <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="photo-scan-start">开始扫描</button></div>
     `, { wide: true });
@@ -3227,6 +3255,7 @@
         const params = new URLSearchParams({
           category: p.category || '', tag: p.tag || '', q: p.q || '', state: targetState,
           favorite: '0', sort: p.sort || 'published', page: '1', per_page: '1',
+          source: p.source || '',
         });
         const res = await api(`/photos?${params.toString()}`);
         total = res.total || 0;
@@ -3241,7 +3270,7 @@
       const res = await api('/photos/collect', {
         method: 'POST',
         // 0 = 当前筛选全部；分页由后端继续翻页取完。
-        body: { filters: { category: p.category, tag: p.tag, q: p.q, state: targetState, favorite: targetState === 'all' && p.state === 'favorite' }, limit: 0 },
+        body: { filters: { category: p.category, tag: p.tag, q: p.q, state: targetState, favorite: targetState === 'all' && p.state === 'favorite', source: p.source || '' }, limit: 0 },
       });
       toast(res.message || '已加入采集队列', 'ok');
       await refreshPhotoStatus();
@@ -3254,7 +3283,7 @@
     try {
       const res = await api('/photos/tags/sync', {
         method: 'POST',
-        body: { filters: { category: p.category, tag: p.tag, q: p.q, state: p.state === 'favorite' ? 'all' : p.state }, limit: 200 },
+        body: { filters: { category: p.category, tag: p.tag, q: p.q, state: p.state === 'favorite' ? 'all' : p.state, source: p.source || '' }, limit: 200 },
       });
       toast(res.message || '已开始同步标签', 'ok');
       await refreshPhotoStatus();
@@ -3904,7 +3933,7 @@
       <div class="page-head set-head">
         <div class="ph-main">
           <h1>写真设置</h1>
-          <p>写真采集 · 秀人网 · CBZ 输出。只影响写真分区，不碰短剧和欧美影视。</p>
+          <p>写真采集 · 秀人网 + Danryoku · CBZ 输出。只影响写真分区，不碰短剧和欧美影视。</p>
         </div>
         <div class="right">
           <span class="set-dirty hidden" id="set-dirty"><i></i>未保存</span>
@@ -5315,7 +5344,7 @@
       }
       case 'photo-nav-refresh': {
         try {
-          const res = await api('/photos/nav/refresh', { method: 'POST', timeout: 60000 });
+          const res = await api('/photos/nav/refresh', { method: 'POST', body: { source: state.photo.source || '' }, timeout: 60000 });
           toast(res.message || '分类已刷新', 'ok');
           state.photo.category = '';
           await loadPhotoCategories();
@@ -6709,6 +6738,17 @@
       const id = Number(event.target.dataset.photoCheck);
       if (event.target.checked) p.selected.add(id); else p.selected.delete(id);
       syncPhotoSelection();
+    } else if (event.target.id === 'photo-source-filter') {
+      const p = state.photo;
+      p.source = event.target.value;
+      p.category = '';
+      p.tag = '';
+      p.page = 1;
+      p.selected.clear();
+      (async () => {
+        await loadPhotoCategories();
+        await renderPhotosView();
+      })().catch((err) => toast(err.message, 'err'));
     } else if (event.target.id === 'photo-tag-filter') {
       const p = state.photo;
       p.tag = event.target.value;

@@ -1504,33 +1504,42 @@ def _photo_tree(items: list[dict]) -> list[dict]:
 
 
 @router.get("/photos/categories")
-def photo_categories(include_hidden: int = Query(0)):
+def photo_categories(include_hidden: int = Query(0), source: str = Query("")):
     try:
         photos.ensure_nav()
     except Exception:
         pass
     hidden = set() if include_hidden else photos.hidden_categories()
-    items = [item for item in photos.store.categories() if str(item.get("key")) not in hidden]
+    items = [
+        item for item in photos.store.categories(source=source)
+        if str(item.get("key")) not in hidden
+    ]
+    source_items = photos.sources()
+    sites = {str(item["key"]): item for item in source_items}
+    site = str((sites.get(source) or {}).get("base") or (source_items[0].get("base") if source_items else ""))
     return ok(
         items=items,
         tree=_photo_tree(items),
-        tags=photos.store.tags(ttl=60, exclude_categories=hidden),
-        stats=photos.photo_stats(ttl=10),
+        tags=photos.store.tags(ttl=60, source=source, exclude_categories=hidden),
+        stats=photos.photo_stats(ttl=10, source=source),
+        sources=photos.source_summary(),
         hidden=sorted(hidden),
-        source="xiuren",
-        site="https://www.xiurenai.com/",
+        source=source,
+        site=site,
     )
 
 
 @router.get("/photos/status")
-def photo_status():
+def photo_status(source: str = Query("")):
     status = photos.status()
     hidden = photos.hidden_categories()
-    stats = status.get("stats") or photos.photo_stats(ttl=10)
+    stats = status.get("stats") if not source else photos.photo_stats(ttl=10, source=source)
+    stats = stats or photos.photo_stats(ttl=10, source=source)
     return ok(
         jobs=status,
         stats=stats,
-        tags=photos.store.tags(ttl=60, exclude_categories=hidden),
+        tags=photos.store.tags(ttl=60, source=source, exclude_categories=hidden),
+        sources=status.get("sources") or photos.source_summary(),
         categories=int(stats.get("categories") or 0),
         hidden=sorted(hidden),
         root=str(photos.root),
@@ -1538,12 +1547,14 @@ def photo_status():
 
 
 @router.post("/photos/nav/refresh")
-def photo_nav_refresh():
+def photo_nav_refresh(payload: dict | None = Body(None)):
+    source = str((payload or {}).get("source") or "")
     try:
-        items = photos.refresh_nav()
+        items = photos.refresh_nav(source=source)
     except Exception as exc:
         fail(f"刷新写真分类失败：{exc}", 502)
-    return ok(items=items, tree=_photo_tree(items), message=f"已更新 {len(items)} 个分类")
+    return ok(items=items, tree=_photo_tree(items), sources=photos.source_summary(),
+              message=f"已更新 {len(items)} 个分类")
 
 
 @router.post("/photos/scan")
@@ -1579,8 +1590,8 @@ def photo_tags_sync(payload: dict = Body(default={})):
 
 
 @router.get("/photos/tags")
-def photo_tags():
-    return ok(items=photos.store.tags(ttl=10, exclude_categories=photos.hidden_categories()))
+def photo_tags(source: str = Query("")):
+    return ok(items=photos.store.tags(ttl=10, source=source, exclude_categories=photos.hidden_categories()))
 
 
 @router.post("/photos/collect")
@@ -1619,15 +1630,17 @@ def photo_list(
     sort: str = Query("updated"),
     page: int = Query(1),
     per_page: int = Query(36),
+    source: str = Query(""),
 ):
     data = photos.store.list_sets(
         category=category, tag=tag, q=q, state=state,
         favorite=bool(favorite), sort=sort, page=page, per_page=per_page,
-        exclude_categories=list(photos.hidden_categories()),
+        exclude_categories=list(photos.hidden_categories()), source=source,
     )
     cover_names = cover_file_names(COVERS_DIR / "photos")
     data["items"] = [_photo_item(item, cover_names) for item in data["items"]]
-    data["stats"] = photos.photo_stats(ttl=10)
+    data["stats"] = photos.photo_stats(ttl=10, source=source)
+    data["sources"] = photos.source_summary()
     return ok(**data)
 
 

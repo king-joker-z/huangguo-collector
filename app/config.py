@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "1.15.29"
+VERSION = "1.15.30"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -38,6 +38,12 @@ SOURCES = {
     "youzi": {"label": "柚子", "base": YOUZI_BASE},
     "ph": {"label": "欧美站", "base": PH_DEFAULT_BASE},
     "xiuren": {"label": "秀人网", "base": "https://www.xiurenai.com"},
+}
+
+# 写真采集的站点：写真分区不走进剧集的 provider 表，适配器与标签单独登记。
+PHOTO_SOURCES = {
+    "xiuren": {"label": "秀人网", "base": "https://www.xiurenai.com"},
+    "danryoku": {"label": "Danryoku", "base": "https://danryoku.com"},
 }
 
 # 一级模块分区：导航首页按 group 分成不同入口，互不影响。
