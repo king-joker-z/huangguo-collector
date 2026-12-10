@@ -17,6 +17,7 @@ from .actors import ensure_avatars
 from .assets import asset_health
 from .config import (
     COVERS_DIR,
+    DATA_DIR,
     DB_PATH,
     GROUP_ORDER,
     LOG_DIR,
@@ -30,9 +31,10 @@ from .config import (
 from .covers import cover_names as cover_file_names, diagnose_cover, recollect_drama
 from .creators import CreatorManager, skip_short_video
 from .db import now_str
-from .groupctx import reset_group, set_group
+from .groupctx import group_scope
 from .providers import provider_summary
 from .runtime import (
+    apply_download_concurrency,
     covers,
     creators,
     db,
@@ -50,6 +52,7 @@ from .runtime import (
     title_translate,
     translator,
 )
+from .settings import is_sensitive_key
 from .scheduler import format_datetime, next_run_at
 from .scraper import ScrapeError
 from .subtitles import LOCAL_MODEL_CHOICES, LOCAL_MODEL_HINT
@@ -84,17 +87,16 @@ def _ensure_episodes(drama_id: int) -> dict:
         return row
     source = str(row.get("source") or "huangguo")
     site_scraper = scrapers.get(source) or scraper
-    token = set_group(module_group(str(row.get("module") or "")))
-    try:
-        detail = site_scraper.fetch_detail(str(row["site_id"]))
-        ensure_avatars(site_scraper, detail)
-        db.apply_detail(str(row["site_id"]), detail)
-        if not row.get("cover_path"):
-            site_scraper.save_cover(str(row["site_id"]), detail.get("cover_url") or "")
-    except ScrapeError as exc:
-        fail(f"同步详情失败: {exc}", 502)
-    finally:
-        reset_group(token)
+    # I06：分区显式带进 with 块，退出时必恢复，不靠调用方记得 reset。
+    with group_scope(module_group(str(row.get("module") or ""))):
+        try:
+            detail = site_scraper.fetch_detail(str(row["site_id"]))
+            ensure_avatars(site_scraper, detail)
+            db.apply_detail(str(row["site_id"]), detail)
+            if not row.get("cover_path"):
+                site_scraper.save_cover(str(row["site_id"]), detail.get("cover_url") or "")
+        except ScrapeError as exc:
+            fail(f"同步详情失败: {exc}", 502)
     fresh = db.get_drama(drama_id)
     return dict(fresh) if fresh else row
 
@@ -185,23 +187,22 @@ def site_check(source: str = "huangguo", group: str = ""):
     if not str(getattr(site_scraper, "site_base", "") or "").strip():
         fail("欧美站点地址未配置：请到「欧美影视 → 设置」填写站点根地址", 400)
     started = time.perf_counter()
-    token = set_group(group)
-    try:
-        kwargs = {"timeout": 12}
-        site_scraper.http.get_bytes(site_scraper.check_url, **kwargs)
-    except ScrapeError as exc:
-        fail(f"站点连接失败: {exc}", 502)
-    except Exception as exc:
-        fail(f"站点连接失败: {exc}", 502)
-    finally:
-        reset_group(token)
+    with group_scope(group):
+        try:
+            kwargs = {"timeout": 12}
+            site_scraper.http.get_bytes(site_scraper.check_url, **kwargs)
+        except ScrapeError as exc:
+            fail(f"站点连接失败: {exc}", 502)
+        except Exception as exc:
+            fail(f"站点连接失败: {exc}", 502)
     latency = int((time.perf_counter() - started) * 1000)
     return ok(latency_ms=latency, source=source, message=f"站点连接正常 · {latency}ms")
 
 
 @router.get("/stats")
 def stats(group: str = "", groups: int = 1):
-    data = db.stats(ttl=30, group=group, include_groups=bool(groups))
+    # I05：统计最多只缓存 2 秒，写入路径还会主动失效缓存，首页数字不再长期滞后。
+    data = db.stats(ttl=2, group=group, include_groups=bool(groups))
     data["scan"] = scan.status()
     data["tasks"] = downloads.summary(group=group)
     data["subtitles"] = subtitles.status()
@@ -213,7 +214,9 @@ def stats(group: str = "", groups: int = 1):
 @router.get("/overview")
 def overview():
     """导航页轻量概览：分区数量、模块数量、写真总数，不扫分集和任务表。"""
-    data = db.overview(ttl=300)
+    # I05：概览最长只认 60 秒内的快照，过期就地重新计算，不再返回
+    # 24 小时前的旧数据、后台慢慢刷。
+    data = db.overview(ttl=60, stale=60)
     photo_stats = photos.photo_stats(ttl=30)
     data.setdefault("by_group", {})["photo"] = int(photo_stats.get("total") or 0)
     data.setdefault("by_module", {})["xr"] = int(photo_stats.get("total") or 0)
@@ -233,7 +236,7 @@ def activity(group: str = "", include_stats: int = 1, drama_id: int = 0):
         group=group,
     )
     if include_stats:
-        payload["stats"] = db.stats(ttl=10, group=group, include_groups=False)
+        payload["stats"] = db.stats(ttl=2, group=group, include_groups=False)
     return ok(**payload)
 
 
@@ -241,6 +244,13 @@ def activity(group: str = "", include_stats: int = 1, drama_id: int = 0):
 def task_center(group: str = ""):
     """把下载、扫描、补图、字幕和后台维护任务聚合成一个只读视图。"""
     summary = downloads.summary(group=group)
+    # I03：任务中心要能看到重复/排除条目的任务，用不走可见视图的计数覆盖。
+    inclusive_counts = _task_state_counts_inclusive(group)
+    summary["downloading"] = int(inclusive_counts.get("downloading") or 0)
+    summary["queued"] = int(inclusive_counts.get("queued") or 0)
+    summary["done"] = int(inclusive_counts.get("done") or 0)
+    summary["failed"] = int(inclusive_counts.get("failed") or 0)
+    summary["paused_tasks"] = int(inclusive_counts.get("paused") or 0)
     sub = subtitles.status()
     sub_counts = sub.get("counts") or {}
     jobs_rows = jobs.list(limit=30)
@@ -267,12 +277,14 @@ def task_center(group: str = ""):
             "photo_merge_queue": int(photo_jobs.get("merge_queue") or 0),
             "photo_merging": int(photo_stats.get("merging") or 0),
         },
-        downloads=db.list_tasks(limit=30, group=group, sort="auto"),
+        downloads=_list_tasks_inclusive(limit=30, group=group, sort="auto"),
         scan=scan.status(),
         covers=images.status(),
         subtitles=sub,
         jobs=jobs_rows,
         photos=photo_jobs,
+        # C05：数据库备份失败不再只写日志，任务中心可直接看到。
+        backup=(scheduler.status() or {}).get("backup") or {},
     )
 
 
@@ -437,17 +449,15 @@ def scan_drama(drama_id: int):
     row = _drama_or_404(drama_id)
     source = str(row.get("source") or "huangguo")
     site_scraper = scrapers.get(source) or scraper
-    token = set_group(module_group(str(row.get("module") or "")))
-    try:
-        detail = site_scraper.fetch_detail(str(row["site_id"]))
-        ensure_avatars(site_scraper, detail)
-        db.apply_detail(str(row["site_id"]), detail)
-        site_scraper.save_cover(str(row["site_id"]), detail.get("cover_url") or "")
-        scan.auto_download(drama_id)
-    except ScrapeError as exc:
-        fail(f"同步失败: {exc}", 502)
-    finally:
-        reset_group(token)
+    with group_scope(module_group(str(row.get("module") or ""))):
+        try:
+            detail = site_scraper.fetch_detail(str(row["site_id"]))
+            ensure_avatars(site_scraper, detail)
+            db.apply_detail(str(row["site_id"]), detail)
+            site_scraper.save_cover(str(row["site_id"]), detail.get("cover_url") or "")
+            scan.auto_download(drama_id)
+        except ScrapeError as exc:
+            fail(f"同步失败: {exc}", 502)
     data = db.get_drama_detail(drama_id)
     return ok(drama=data, message="详情已更新")
 
@@ -492,6 +502,7 @@ def download_drama(drama_id: int, payload: dict | None = Body(None)):
     result = downloads.enqueue(drama_id, numbers, quality, force=force)
     if result.get("error"):
         fail(str(result["error"]), 409)
+    _invalidate_stats()
     return ok(
         **result,
         message=f"已加入队列 {result['queued']} 集，跳过 {result['skipped']} 集",
@@ -502,6 +513,7 @@ def download_drama(drama_id: int, payload: dict | None = Body(None)):
 @router.post("/dramas/{drama_id}/cancel")
 def cancel_drama(drama_id: int):
     count = downloads.cancel_drama(drama_id)
+    _invalidate_stats()
     return ok(canceled=count, message=f"已取消 {count} 个下载任务")
 
 
@@ -515,6 +527,7 @@ def set_tags(drama_id: int, payload: dict = Body(...)):
         [str(t) for t in payload.get("remove", [])],
         group=group,
     )
+    _invalidate_stats()
     return ok(tags=db.tags_for_drama(drama_id))
 
 
@@ -523,6 +536,7 @@ def favorite(drama_id: int, payload: dict | None = Body(None)):
     row = _drama_or_404(drama_id)
     value = int((payload or {}).get("value", 0 if row["favorite"] else 1))
     db.set_drama_fields(drama_id, favorite=1 if value else 0)
+    _invalidate_stats()
     return ok(favorite=bool(value))
 
 
@@ -530,6 +544,7 @@ def favorite(drama_id: int, payload: dict | None = Body(None)):
 def clear_update(drama_id: int):
     _drama_or_404(drama_id)
     db.clear_update(drama_id)
+    _invalidate_stats()
     return ok(message="已标记更新为已处理")
 
 
@@ -577,45 +592,22 @@ def batch(payload: dict = Body(...)):
         return settings.get("quality", group=group)
 
     if action in ("download", "download_new"):
-        total_queued = total_skipped = 0
-        for drama_id in ids:
-            try:
-                _ensure_episodes(drama_id)
-                if action == "download_new":
-                    result = downloads.enqueue_new(drama_id, quality_for(drama_id), force=force)
-                else:
-                    result = downloads.enqueue_all(drama_id, quality_for(drama_id), force=force)
-                total_queued += result["queued"]
-                total_skipped += result["skipped"]
-            except Exception:
-                continue
-        return ok(queued=total_queued, skipped=total_skipped,
-                  message=f"批量加入 {total_queued} 集，跳过 {total_skipped} 集")
+        # B06：批量下载逐部计失败，汇总数字与实际一致。
+        result = scan.download_batch(
+            ids, action=action,
+            quality=quality if quality in ("hevc", "h264", "720p") else None,
+            force=force,
+        )
+        _invalidate_stats()
+        return ok(**result)
 
     if action == "scan":
-        def worker():
-            for drama_id in ids:
-                try:
-                    row = db.get_drama(drama_id)
-                    if not row:
-                        continue
-                    source = str(row["source"] or "huangguo")
-                    site_scraper = scrapers.get(source) or scraper
-                    token = set_group(module_group(str(row["module"] or "")))
-                    try:
-                        detail = site_scraper.fetch_detail(str(row["site_id"]))
-                        ensure_avatars(site_scraper, detail)
-                        db.apply_detail(str(row["site_id"]), detail)
-                        if not row["cover_path"]:
-                            site_scraper.save_cover(str(row["site_id"]), detail.get("cover_url") or "")
-                        scan.auto_download(drama_id)
-                    finally:
-                        reset_group(token)
-                except Exception:
-                    continue
-
-        threading.Thread(target=worker, name="batch-scan", daemon=True).start()
-        return ok(message=f"已开始同步 {len(ids)} 部剧集")
+        # B06：批量同步详情复用 ScanManager 的任务记录/进度/取消，
+        # 已有任务在跑时拒绝，重复点击不并发跑多份。
+        started, message = scan.start_batch_detail(ids)
+        if not started:
+            fail(message, 409)
+        return ok(scan=scan.status(), message=message)
 
     if action in ("subscribe", "unsubscribe"):
         auto = bool(payload.get("auto_download", True))
@@ -644,8 +636,10 @@ def batch(payload: dict = Body(...)):
                 except Exception:
                     failed += 1
         if action == "unsubscribe":
+            _invalidate_stats()
             return ok(changed=changed, skipped=skipped,
                       message=f"已取消 {changed} 部订阅，跳过 {skipped} 部")
+        _invalidate_stats()
         return ok(
             changed=changed, skipped=skipped, queued=queued, failed=failed,
             quality=quality or "按分区默认", auto_download=auto,
@@ -659,17 +653,20 @@ def batch(payload: dict = Body(...)):
             row = db.get_drama(drama_id)
             drama_group = module_group(str(row["module"] or "")) if row else ""
             db.set_drama_tags(drama_id, add, remove, group=drama_group)
+        _invalidate_stats()
         return ok(message=f"已更新 {len(ids)} 部剧集的标签")
 
     if action == "favorite":
         value = int(payload.get("value", 1))
         for drama_id in ids:
             db.set_drama_fields(drama_id, favorite=1 if value else 0)
+        _invalidate_stats()
         return ok(message="已更新收藏")
 
     if action == "clear_update":
         for drama_id in ids:
             db.clear_update(drama_id)
+        _invalidate_stats()
         return ok(message="已处理更新标记")
 
     fail("未知的批量操作")
@@ -819,8 +816,10 @@ def subscribe(drama_id: int, payload: dict | None = Body(None)):
         db.delete_subscription(drama_id)
     queued = 0
     if enabled and payload.get("download_now"):
-        result = downloads.enqueue_new(drama_id, quality)
-        queued = result["queued"]
+        # B05：单部订阅“立即下载”先补分集再入队，分集为空时明确提示。
+        result = scan.download_subscription_now(drama_id, quality)
+        queued = int(result.get("queued") or 0)
+    _invalidate_stats()
     return ok(
         subscribed=enabled,
         quality=quality,
@@ -834,6 +833,7 @@ def subscribe(drama_id: int, payload: dict | None = Body(None)):
 def unsubscribe(drama_id: int):
     _drama_or_404(drama_id)
     db.delete_subscription(drama_id)
+    _invalidate_stats()
     return ok(message="已取消订阅")
 
 
@@ -842,17 +842,10 @@ def subscriptions_download(payload: dict | None = Body(None)):
     payload = payload or {}
     ids = [int(i) for i in (payload.get("ids") or [])]
     group = str(payload.get("group") or "")
-    rows = db.list_subscriptions(group=group)
-    if ids:
-        rows = [row for row in rows if int(row["id"]) in ids]
-    queued = 0
-    for row in rows:
-        if not row.get("sub_enabled") or not row.get("has_update"):
-            continue
-        drama_group = module_group(str(row.get("module") or ""))
-        quality = row.get("sub_quality") or settings.get("quality", group=drama_group)
-        queued += downloads.enqueue_new(int(row["id"]), quality)["queued"]
-    return ok(queued=queued, message=f"已加入队列 {queued} 集")
+    # B05：分页取全部订阅（不只第一页 50 部），失败计入汇总。
+    result = scan.download_subscriptions(group=group, ids=ids or None)
+    _invalidate_stats()
+    return ok(**result)
 
 
 @router.post("/subscriptions/auto")
@@ -866,6 +859,7 @@ def subscriptions_auto(payload: dict = Body(...)):
     auto = bool(payload.get("auto_download", True))
     quality = str(payload.get("quality") or row["quality"] or "hevc")
     db.set_subscription(drama_id, True, quality, auto)
+    _invalidate_stats()
     return ok(auto_download=auto, quality=quality)
 
 
@@ -974,7 +968,11 @@ def creator_sub_probe(creator_id: int, page: int = Query(1)):
     if adapter is None:
         fail("欧美影视采集器未就绪", 500)
     tab = f"sub:{int(creator_id)}"
-    token = set_group("film")
+    with group_scope("film"):
+        return _creator_sub_probe_body(adapter, creator_id, page, tab)
+
+
+def _creator_sub_probe_body(adapter, creator_id: int, page: int, tab: str):
     try:
         import re
 
@@ -993,8 +991,6 @@ def creator_sub_probe(creator_id: int, page: int = Query(1)):
         pages = adapter.parse_pages(html)
     except ScrapeError as exc:
         fail(str(exc), 502)
-    finally:
-        reset_group(token)
     return ok(
         url=url,
         html_bytes=len(html),
@@ -1030,6 +1026,7 @@ def creator_subs_download(payload: dict = None):
                 skipped_short += 1
                 continue
             queued += downloads.enqueue_new(int(row["id"]), quality)["queued"]
+    _invalidate_stats()
     message = f"已加入队列 {queued} 部"
     if skipped_short:
         message += f"，跳过 {skipped_short} 部低于最短时长"
@@ -1070,12 +1067,14 @@ def create_tag(payload: dict = Body(...)):
     color = str(payload.get("color") or "#e5484d")
     group = str(payload.get("group") or "")
     db.ensure_tag(name, color, "custom", group=group)
+    _invalidate_stats()
     return ok(tags=db.list_tags(group=group))
 
 
 @router.delete("/tags/{tag_id}")
 def delete_tag(tag_id: int, group: str = ""):
     db.delete_tag(tag_id)
+    _invalidate_stats()
     return ok(tags=db.list_tags(group=group))
 
 
@@ -1093,20 +1092,71 @@ def add_excluded_tag(payload: dict = Body(...)):
         db.add_excluded_tag(name)
     except ValueError as exc:
         fail(str(exc))
+    _invalidate_stats()
     return ok(excluded=db.list_excluded_tags(), message=f"已排除标签「{name}」")
 
 
 @router.delete("/excluded-tags")
 def remove_excluded_tag(name: str = Query(...)):
     db.remove_excluded_tag(name)
+    _invalidate_stats()
     return ok(excluded=db.list_excluded_tags(), message=f"已恢复标签「{name}」")
 
 
 # ------------------------------------------------------------------- settings
+def _invalidate_stats() -> None:
+    """写入后失效统计/概览缓存：扫描、下载刚完成时首页数字要立即更新（I05）。"""
+    try:
+        db.invalidate_stats()
+    except Exception:
+        pass
+
+
+def _fs_roots(group: str = "") -> list[Path]:
+    """文件浏览允许的根：当前分区下载根、全局下载根、数据目录（H01）。"""
+    roots: list[Path] = []
+    for candidate in (settings.root_for(group), settings.root_for(""), DATA_DIR):
+        try:
+            resolved = Path(candidate).resolve()
+        except OSError:
+            continue
+        if resolved not in roots:
+            roots.append(resolved)
+    return roots
+
+
+def _fs_within(path: Path, roots: list[Path]) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return any(resolved == root or root in resolved.parents for root in roots)
+
+
+def _fs_resolve(raw: str, group: str = "") -> Path:
+    """把用户给的路径解析进允许的根内；跑出根的直接 403，不静默回退。"""
+    roots = _fs_roots(group)
+    target = Path(raw).expanduser()
+    try:
+        resolved = target.resolve()
+    except OSError:
+        fail("路径无法解析", 400)
+    if not _fs_within(resolved, roots):
+        fail("只能在下载目录与数据目录内操作", 403)
+    return resolved
+
+
 @router.get("/settings")
 def get_settings(group: str = ""):
+    # H01：敏感值（Cookie / 各 API Key / 代理口令）只返回是否已配置，不回显原值。
     return ok(
-        settings=settings.all(group=group),
+        settings=settings.all_redacted(group=group),
+        settings_configured=settings.configured_keys(group=group),
+        download_root_source=settings.download_root_source,
+        download_root_note=(
+            "下载根优先级：界面保存的值 > 环境变量 HUANGGUO_DOWNLOAD_ROOT（初始默认值）> 默认目录。"
+            "界面保存过下载根后，环境变量不再覆盖它。"
+        ),
         modules=list(MODULES.keys()),
         ffmpeg=bool(shutil.which("ffmpeg")),
         group=group,
@@ -1118,32 +1168,57 @@ def check_download_path(payload: dict = Body(...)):
     text = str(payload.get("path") or "").strip()
     if not text:
         fail("路径不能为空")
+    group = str(payload.get("group") or "")
+    roots = _fs_roots(group)
     path = Path(text).expanduser()
     try:
-        path.mkdir(parents=True, exist_ok=True)
-        probe = path / ".huangguo_write_test"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink(missing_ok=True)
-    except OSError as exc:
-        fail(f"目录不可写: {exc}", 400)
+        resolved = path.resolve()
+    except OSError:
+        fail("路径无法解析", 400)
+    if _fs_within(resolved, roots):
+        try:
+            resolved.mkdir(parents=True, exist_ok=True)
+            probe = resolved / ".huangguo_write_test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+        except OSError as exc:
+            fail(f"目录不可写: {exc}", 400)
+        try:
+            free = shutil.disk_usage(str(resolved)).free
+        except OSError:
+            free = 0
+        return ok(path=str(resolved), free=free, message="目录可用")
+    # H01：新下载根可能在现有根之外，允许手动输入路径，但只做只读检查，
+    # 不建目录、不写探针文件，绝不向任意目录写文件。
+    if resolved.exists() and resolved.is_dir():
+        if not os.access(str(resolved), os.W_OK):
+            fail("目录不可写", 400)
+        try:
+            free = shutil.disk_usage(str(resolved)).free
+        except OSError:
+            free = 0
+        return ok(path=str(resolved), free=free, message="目录可用", outside_roots=True)
+    parent = resolved.parent
+    if not parent.exists() or not os.access(str(parent), os.W_OK):
+        fail("目录不存在，且父目录不可写", 400)
     try:
-        free = shutil.disk_usage(str(path)).free
+        free = shutil.disk_usage(str(parent)).free
     except OSError:
         free = 0
-    return ok(path=str(path.resolve()), free=free, message="目录可用")
+    return ok(path=str(resolved), free=free,
+              message="目录可用（父目录可写，保存后将创建）", outside_roots=True)
 
 
 @router.get("/fs/list")
 def fs_list(path: str = "", group: str = ""):
-    home = Path.home()
-    raw = path.strip() if path else str(settings.root_for(group))
-    target = Path(raw).expanduser()
-    try:
-        target = target.resolve()
-    except OSError:
-        target = home
+    # H01：只能浏览下载根 / 数据目录内的目录，不能浏览任意目录。
+    roots = _fs_roots(group)
+    if path.strip():
+        target = _fs_resolve(path.strip(), group)
+    else:
+        target = settings.root_for(group).resolve()
     if not target.exists() or not target.is_dir():
-        target = target.parent if target.parent.exists() else home
+        fail("目录不存在", 404)
     dirs = []
     try:
         with os.scandir(target) as iterator:
@@ -1160,21 +1235,16 @@ def fs_list(path: str = "", group: str = ""):
     except OSError as exc:
         fail(f"无法读取目录: {exc}", 400)
     dirs.sort(key=lambda item: item["name"].lower())
-    drives = []
-    if os.name == "nt":
-        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
-            root = Path(f"{letter}:\\")
-            if root.exists():
-                drives.append(str(root))
-    parent = str(target.parent) if target.parent != target else ""
+    parent = target.parent if _fs_within(target.parent, roots) else Path("")
     return ok(
         current=str(target),
-        parent=parent,
+        parent=str(parent) if str(parent) else "",
         dirs=dirs,
-        drives=drives,
-        home=str(home),
+        drives=[],
+        home="",
         writable=os.access(str(target), os.W_OK),
         separator=os.sep,
+        roots=[str(root) for root in roots],
     )
 
 
@@ -1184,7 +1254,11 @@ def fs_mkdir(payload: dict = Body(...)):
     name = str(payload.get("name") or "").strip()
     if not name or any(ch in name for ch in '\\/:*?"<>|'):
         fail("文件夹名不合法")
+    group = str(payload.get("group") or "")
+    _fs_resolve(str(parent), group)
     target = parent / name
+    if not _fs_within(target, _fs_roots(group)):
+        fail("只能在下载目录与数据目录内创建文件夹", 403)
     try:
         target.mkdir(parents=False, exist_ok=False)
     except FileExistsError:
@@ -1196,18 +1270,139 @@ def fs_mkdir(payload: dict = Body(...)):
 
 @router.put("/settings")
 def update_settings(payload: dict = Body(...), group: str = ""):
-    settings.update(payload, group=group)
-    return ok(settings=settings.all(group=group), message="设置已保存", group=group)
+    payload = dict(payload or {})
+    # H01 脱敏后的回写保护：GET 不再返回敏感值，前端保存时敏感字段是空串；
+    # 空串表示“保持原值”，不要把它存成空而把 Cookie/Key 清掉。
+    # 真想清空敏感值时，显式传 "__CLEAR__"。
+    for key in list(payload):
+        if is_sensitive_key(str(key)):
+            if payload[key] == "":
+                payload.pop(key)
+            elif payload[key] == "__CLEAR__":
+                payload[key] = ""
+    try:
+        settings.update(payload, group=group)
+    except ValueError as exc:
+        fail(str(exc), 400)
+    concurrency_result = None
+    if "concurrency" in payload:
+        # H06：并发改了立即生效（调大立即补 worker；调小空闲时重启 worker 池）。
+        concurrency_result = apply_download_concurrency(downloads, group=group or None)
+    _invalidate_stats()
+    return ok(
+        settings=settings.all_redacted(group=group),
+        settings_configured=settings.configured_keys(group=group),
+        download_root_source=settings.download_root_source,
+        concurrency=concurrency_result,
+        message="设置已保存",
+        group=group,
+    )
 
 
 # ---------------------------------------------------------------------- tasks
+_TASK_ORDERS = {
+    "auto": "t.priority DESC, CASE WHEN t.state IN ('queued','downloading','paused') "
+            "THEN t.id ELSE -t.id END ASC",
+    "new": "t.id DESC",
+    "title": "d.title COLLATE NOCASE ASC, t.ep ASC",
+}
+
+
+def _inclusive_task_where(states: list[str] | None, group: str, q: str):
+    """I03：任务列表不走 visible_dramas 视图，直接连 dramas 表。
+
+    重复条目与标签排除条目的下载任务本身还在跑，但旧查询经视图把它们
+    过滤掉了，用户在任务中心找不到正在占带宽的任务，也取消不了。
+    这里只按分区（drama_modules）过滤，不按“是否可见”过滤。
+    """
+    where: list[str] = []
+    params: list = []
+    if group:
+        modules = modules_in_group(group)
+        if not modules:
+            return None, []
+        placeholders = ",".join("?" for _ in modules)
+        where.append(f"t.drama_id IN (SELECT drama_id FROM drama_modules WHERE module IN ({placeholders}))")
+        params.extend(modules)
+    if states:
+        where.append(f"t.state IN ({','.join('?' for _ in states)})")
+        params.extend(states)
+    q = (q or "").strip()
+    if q:
+        where.append("(d.title LIKE ? OR d.site_id LIKE ?)")
+        like = f"%{q}%"
+        params.extend([like, like])
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    return clause, params
+
+
+def _list_tasks_inclusive(states: list[str] | None = None, limit: int = 300,
+                          group: str = "", offset: int = 0, q: str = "",
+                          sort: str = "auto") -> list[dict]:
+    clause_params = _inclusive_task_where(states, group, q)
+    if clause_params[0] is None:
+        return []
+    clause, params = clause_params
+    order = _TASK_ORDERS.get(str(sort or "auto"), _TASK_ORDERS["auto"])
+    rows = db.query(
+        f"""SELECT t.*, d.title AS drama_title, d.site_id, d.module
+            FROM tasks t JOIN dramas d ON d.id=t.drama_id
+            {clause} ORDER BY {order} LIMIT ? OFFSET ?""",
+        params + [max(1, int(limit)), max(0, int(offset))],
+    )
+    return [dict(row) for row in rows]
+
+
+def _count_tasks_inclusive(states: list[str] | None = None, group: str = "",
+                           q: str = "") -> int:
+    clause_params = _inclusive_task_where(states, group, q)
+    if clause_params[0] is None:
+        return 0
+    clause, params = clause_params
+    row = db.query_one(
+        f"SELECT COUNT(*) AS n FROM tasks t JOIN dramas d ON d.id=t.drama_id {clause}",
+        params,
+    )
+    return int(row["n"] or 0) if row else 0
+
+
+def _task_state_counts_inclusive(group: str = "") -> dict[str, int]:
+    clause_params = _inclusive_task_where(None, group, "")
+    if clause_params[0] is None:
+        return {"all": 0}
+    clause, params = clause_params
+    rows = db.query(
+        f"SELECT t.state AS state, COUNT(*) AS n FROM tasks t "
+        f"JOIN dramas d ON d.id=t.drama_id {clause} GROUP BY t.state",
+        params,
+    )
+    counts = {str(r["state"] or ""): int(r["n"] or 0) for r in rows}
+    counts["all"] = sum(counts.values())
+    return counts
+
+
 @router.get("/tasks")
 def tasks(state: str = "all", limit: int = 300, group: str = "", offset: int = 0,
-          q: str = "", sort: str = "auto", compact: int = 0):
+          q: str = "", sort: str = "auto", compact: int = 0, include_hidden: int = 1):
     states = None if state == "all" else [s for s in state.split(",") if s]
     limit = max(1, min(int(limit or 50), 1000))
     offset = max(0, int(offset or 0))
-    items = db.list_tasks(states, limit, group=group, offset=offset, q=q, sort=sort)
+    if include_hidden:
+        # 默认包含重复/排除条目的任务：正在跑的任务必须看得见、取消得了（I03）。
+        items = _list_tasks_inclusive(states, limit, group=group, offset=offset, q=q, sort=sort)
+        counts = _task_state_counts_inclusive(group)
+        total = _count_tasks_inclusive(states, group=group, q=q)
+        summary = downloads.summary(group=group)
+        summary["downloading"] = int(counts.get("downloading") or 0)
+        summary["queued"] = int(counts.get("queued") or 0)
+        summary["done"] = int(counts.get("done") or 0)
+        summary["failed"] = int(counts.get("failed") or 0)
+        summary["paused_tasks"] = int(counts.get("paused") or 0)
+    else:
+        items = db.list_tasks(states, limit, group=group, offset=offset, q=q, sort=sort)
+        counts = db.task_state_counts(group=group)
+        total = db.count_tasks(states, group=group, q=q)
+        summary = downloads.summary(group=group)
     fail_summary = db.failure_summary(group) if states and "failed" in states else None
     if compact:
         # 内部切 tab 时只取列表；总数由前端用已有 counts 推算，避免每次全表计数。
@@ -1215,9 +1410,9 @@ def tasks(state: str = "all", limit: int = 300, group: str = "", offset: int = 0
                   limit=limit, offset=offset, group=group)
     return ok(
         tasks=items,
-        total=db.count_tasks(states, group=group, q=q),
-        counts=db.task_state_counts(group=group),
-        summary=downloads.summary(group=group),
+        total=total,
+        counts=counts,
+        summary=summary,
         fail_summary=fail_summary,
         limit=limit,
         offset=offset,
@@ -1236,6 +1431,7 @@ def bump_task(task_id: int):
 def pause_task(task_id: int):
     if not downloads.pause_task(task_id):
         fail("任务无法暂停")
+    _invalidate_stats()
     return ok(message="任务已暂停，可稍后恢复")
 
 
@@ -1243,6 +1439,7 @@ def pause_task(task_id: int):
 def resume_task(task_id: int):
     if not downloads.resume_task(task_id):
         fail("任务无法恢复")
+    _invalidate_stats()
     return ok(message="任务已恢复，重新排队")
 
 
@@ -1250,6 +1447,7 @@ def resume_task(task_id: int):
 def cancel_task(task_id: int):
     if not downloads.cancel(task_id):
         fail("任务无法取消")
+    _invalidate_stats()
     return ok(message="已请求取消")
 
 
@@ -1268,18 +1466,77 @@ def resume_downloads():
 @router.post("/tasks/retry-failed")
 def retry_failed_tasks(group: str = ""):
     result = downloads.retry_failed(group=group)
+    _invalidate_stats()
     return ok(**result, message=f"已重新入队 {result['queued']} 个失败任务")
 
 
 @router.post("/tasks/clear")
 def clear_tasks(payload: dict | None = Body(None)):
     payload = payload or {}
-    states = payload.get("states") or ["done", "canceled"]
-    states = [str(s) for s in states]
-    ids = payload.get("ids") or []
+    raw_states = payload.get("states") or ["done", "canceled"]
+    states = [str(s) for s in raw_states]
+    allowed = {"done", "canceled", "failed"}
+    active_states = {"queued", "downloading", "paused"}
+    # H04：进行中的任务（排队/下载/暂停）绝不能被清理接口删掉。
+    blocked = sorted({s for s in states if s in active_states})
+    if blocked:
+        fail(f"不能清理进行中的任务（{', '.join(blocked)}），请先取消或等它们完成", 400)
+    unknown = sorted({s for s in states if s not in allowed})
+    if unknown:
+        fail(f"无效的清理状态：{', '.join(unknown)}，只能清理 done/canceled/failed", 400)
+    valid_states = [s for s in states if s in allowed]
+    raw_ids = payload.get("ids") or []
+    ids: list[int] = []
+    for item in raw_ids:
+        try:
+            ids.append(int(item))
+        except (TypeError, ValueError):
+            continue
     group = str(payload.get("group") or "")
-    db.clear_tasks(states, group=group, ids=ids)
-    return ok(message="已清理任务记录", cleared=len(ids) if ids else None)
+    if ids:
+        # H04：只传 ids、states 为空或全非法时，删除条件不能只剩 ID 列表。
+        if not valid_states:
+            fail("按 ID 清理时必须同时指定可清理的状态（done/canceled/failed），不能只传 ID", 400)
+        rows = db.query(
+            f"SELECT id, state, drama_id FROM tasks WHERE id IN ({','.join('?' for _ in ids)})",
+            ids,
+        )
+        in_group: set[int] | None = None
+        if group:
+            modules = modules_in_group(group)
+            if modules:
+                placeholders = ",".join("?" for _ in modules)
+                in_group = {
+                    int(r["drama_id"]) for r in db.query(
+                        "SELECT drama_id FROM drama_modules "
+                        f"WHERE module IN ({placeholders})",
+                        modules,
+                    )
+                }
+            else:
+                in_group = set()
+        target_ids: list[int] = []
+        active_ids: list[int] = []
+        for row in rows:
+            task_id = int(row["id"])
+            state = str(row["state"] or "")
+            if state in active_states:
+                active_ids.append(task_id)
+                continue
+            if in_group is not None and int(row["drama_id"]) not in in_group:
+                # 传 ids 时也要遵守 group 分区过滤，不跨分区误删。
+                continue
+            if state in valid_states:
+                target_ids.append(task_id)
+        if active_ids:
+            fail(f"以下任务正在下载/排队/暂停，不能删除：{', '.join(str(i) for i in sorted(active_ids))}", 400)
+        if target_ids:
+            db.clear_tasks(valid_states, group="", ids=target_ids)
+        _invalidate_stats()
+        return ok(message="已清理任务记录", cleared=len(target_ids))
+    db.clear_tasks(valid_states, group=group, ids=[])
+    _invalidate_stats()
+    return ok(message="已清理任务记录", cleared=None)
 
 
 @router.get("/history")
@@ -2472,10 +2729,12 @@ def subtitle_config():
     translator = subtitles.translator
     kind = translator.engine_kind(asr)
     return ok(
-        llm_base=conf["base"], llm_model=conf["model"], llm_key=conf["key"],
+        llm_base=conf["base"], llm_model=conf["model"], llm_key="",
+        llm_key_configured=bool(conf["key"]),
         llm_ready=translator.ready(),
         asr_engine=asr["engine"], asr_kind=kind,
-        asr_base=asr["base"], asr_model=asr["model"], asr_key=asr["key"],
+        asr_base=asr["base"], asr_model=asr["model"], asr_key="",
+        asr_key_configured=bool(asr["key"]),
         asr_lang=asr["lang"], asr_ready=translator.asr_ready(),
         asr_local_model=asr["local_model"], asr_hf_mirror=asr["hf_mirror"],
         asr_threads=asr["local_threads"], asr_workers=asr["local_workers"],
@@ -2629,13 +2888,11 @@ def translate_titles(payload: dict | None = Body(None)):
 @router.post("/dramas/{drama_id}/translate")
 def translate_one(drama_id: int):
     row = _drama_or_404(drama_id)
-    token = set_group(module_group(str(row.get("module") or "")))
-    try:
-        value = translator.translate_drama(drama_id, force=True)
-    except Exception as exc:
-        fail(f"翻译失败: {exc}", 502)
-    finally:
-        reset_group(token)
+    with group_scope(module_group(str(row.get("module") or ""))):
+        try:
+            value = translator.translate_drama(drama_id, force=True)
+        except Exception as exc:
+            fail(f"翻译失败: {exc}", 502)
     if not value:
         return ok(title_zh="", message="该标题无需翻译")
     return ok(title_zh=value, drama=db.get_drama_detail(drama_id), message="标题已翻译")
@@ -2645,13 +2902,11 @@ def translate_one(drama_id: int):
 def translate_test(payload: dict | None = Body(None)):
     """设置页「测试翻译源」：走一遍完整链路，告诉用户当前哪个源能出译文。"""
     text = str((payload or {}).get("text") or "Amateur Blonde Video").strip()
-    token = set_group("film")
-    try:
-        value = translator.translate(text)
-    except Exception as exc:
-        return ok(available=False, value="", error=str(exc)[:400])
-    finally:
-        reset_group(token)
+    with group_scope("film"):
+        try:
+            value = translator.translate(text)
+        except Exception as exc:
+            return ok(available=False, value="", error=str(exc)[:400])
     return ok(
         available=bool(value),
         value=value or "",
@@ -2661,9 +2916,9 @@ def translate_test(payload: dict | None = Body(None)):
 
 # -------------------------------------------------------------------- playback
 @router.get("/watch/{drama_id}/{ep}")
-def watch(drama_id: int, ep: int):
+def watch(drama_id: int, ep: int, quality: str = ""):
     try:
-        return hls.manifest_response(drama_id, ep)
+        return hls.manifest_response(drama_id, ep, quality=quality)
     except (ScrapeError, Exception) as exc:
         return Response(status_code=502, content=f"# playback error: {exc}\n",
                         media_type="application/vnd.apple.mpegurl")

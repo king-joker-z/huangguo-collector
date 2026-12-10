@@ -15,7 +15,9 @@ class RedownloadTests(unittest.TestCase):
         self.db = Database(self.root / "test.db")
         self.settings = Settings(self.db)
         self.settings.update({"download_root": str(self.root / "lib")}, group="film")
-        self.settings.update({"download_root": str(self.root / "lib")})
+        # 沙箱 /tmp 是 512M 的 tmpfs，低于默认 3GB 磁盘守卫阈值；本文件测的是重下逻辑，
+        # 不是磁盘守卫，故把阈值置 0（磁盘守卫本身由 test_download_state_fix.py 覆盖）。
+        self.settings.update({"download_root": str(self.root / "lib"), "min_free_gb": 0})
         self.settings.reload()
         self.downloads = DownloadManager(self.db, self.settings, None)
         self.drama_id, _, _ = self.db.upsert_card({

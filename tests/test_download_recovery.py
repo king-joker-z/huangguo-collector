@@ -16,7 +16,9 @@ class WorkerFailureTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.db = Database(self.root / "test.db")
         self.settings = Settings(self.db)
-        self.settings.update({"download_root": str(self.root / "lib")})
+        # 沙箱 /tmp 是 512M 的 tmpfs，低于默认 3GB 磁盘守卫阈值；本文件测的是 worker 兜底，
+        # 不是磁盘守卫，故把阈值置 0（磁盘守卫本身由 test_download_state_fix.py 覆盖）。
+        self.settings.update({"download_root": str(self.root / "lib"), "min_free_gb": 0})
         self.settings.reload()
         self.manager = DownloadManager(self.db, self.settings, {})
         self.drama_id, _, _ = self.db.upsert_card({

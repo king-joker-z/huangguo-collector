@@ -26,7 +26,11 @@ BACKUP_HOUR = 4
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dramas (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    site_id TEXT NOT NULL UNIQUE,
+    -- A01：site_id 只在同一来源内唯一。跨来源同 ID（如黄果 10010 与野果 10010）
+    -- 是两部不同的剧，必须各占一行；以前的全局 UNIQUE 会把后者合并进前者。
+    -- 适配器手工加的前缀（yeguo_ / yz_drama_ 等）保持原样，db 层不再另加前缀，
+    -- 避免出现 yeguo_yeguo_ 之类的双重前缀。
+    site_id TEXT NOT NULL,
     module TEXT NOT NULL,
     modules_json TEXT DEFAULT '[]',
     source TEXT DEFAULT 'huangguo',
@@ -63,7 +67,9 @@ CREATE TABLE IF NOT EXISTS dramas (
     has_update INTEGER DEFAULT 0,
     favorite INTEGER DEFAULT 0,
     notes TEXT DEFAULT '',
-    excluded INTEGER DEFAULT 0
+    excluded INTEGER DEFAULT 0,
+    -- A01：表级约束必须放在全部列定义之后（否则 SQLite 报 no such column）。
+    UNIQUE(source, site_id)
 );
 CREATE INDEX IF NOT EXISTS idx_dramas_module ON dramas(module);
 
@@ -100,6 +106,8 @@ CREATE INDEX IF NOT EXISTS idx_dramas_updated ON dramas(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_dramas_update_updated ON dramas(has_update, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_dramas_favorite ON dramas(favorite);
 CREATE INDEX IF NOT EXISTS idx_dramas_year ON dramas(year);
+CREATE INDEX IF NOT EXISTS idx_dramas_site_id ON dramas(site_id);
+CREATE INDEX IF NOT EXISTS idx_dramas_source_site ON dramas(source, site_id);
 
 CREATE TABLE IF NOT EXISTS episodes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -364,6 +372,44 @@ def ordered_modules(modules: Any) -> list[str]:
     return ordered
 
 
+def dedup_partition_key(row: Any) -> Any:
+    """A05：同名去重的分组键是 (title_key, 年份)，不是只看标题。
+
+    同名不同年份（不同季 / 重拍 / 同名不同作品）不判重复；年份为空的行自成
+    一组，只与同样无年份的行比较——宁可漏合并，不可错合并。
+    返回值是年份（int）或 None（无年份）。
+    """
+    try:
+        year = row["year"]
+    except Exception:
+        year = None
+    if year is None or year == "":
+        return None
+    try:
+        return int(year)
+    except (TypeError, ValueError):
+        return None
+
+
+def _credible_total(old_total: int, new_total: int, episode_count: int = 0) -> int:
+    """A02：新集数可信时取新值（允许收缩），而不是永远取 max。
+
+    - 新值 <= 0：不可信（解析失败 / 字段缺失），保留旧值；
+    - 新值 >= 旧值：取新值；
+    - 新值 < 旧值：站点纠正集数 / 合并季 / 误抓数字被修正时收缩。
+      详情带了完整分集表（episode_count 与新值一致）时最可信；卡片只有
+      总集数字时也允许收缩——卡片总集就是站点当前展示的集数，长期虚高
+      的代价（进度永远不到 100%、幽灵分集反复入队失败）更大。
+      极端误抓（如把推荐位数字当集数）仍可能误缩，靠分集清理只删
+      从未下载过的分集兜底，已下载的分集永远保留。
+    """
+    old_total = int(old_total or 0)
+    new_total = int(new_total or 0)
+    if new_total <= 0:
+        return old_total
+    return new_total
+
+
 class Database:
     def __init__(self, path=DB_PATH) -> None:
         self.lock = threading.RLock()
@@ -380,6 +426,12 @@ class Database:
         self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=60)
         self.conn.row_factory = sqlite3.Row
         self._txn_depth = 0
+        # A06：事务深度是线程局部的（每个线程自己的嵌套层数），事务是否
+        # 正在进行是全局的（任何线程的事务进行中时，别的线程不得提前提交）。
+        self._txn_local = threading.local()
+        self._txn_lock = threading.RLock()
+        self._txn_state_lock = threading.Lock()
+        self._txn_active = 0
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
@@ -398,6 +450,9 @@ class Database:
                     pass
         with self.lock:
             self.conn.executescript(SCHEMA)
+            # A01：旧库 dramas.site_id 是全局 UNIQUE，新库是 (source, site_id)。
+            # 必须在其它初始化逻辑之前迁移，否则后续写入仍会把跨来源同 ID 合并。
+            self._migrate_site_id_unique()
             columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(dramas)")}
             if "modules_json" not in columns:
                 self.conn.execute("ALTER TABLE dramas ADD COLUMN modules_json TEXT DEFAULT '[]'")
@@ -510,6 +565,148 @@ class Database:
             self.resolve_all_duplicates()
         self._load_overview_snapshot()
 
+    # ------------------------------------------------------- A01 迁移：site_id 按来源唯一
+    def _migrate_site_id_unique(self) -> dict:
+        """把旧库 ``dramas.site_id`` 全局 UNIQUE 迁移为 ``UNIQUE(source, site_id)``。
+
+        向后兼容，须在 ``__init__`` 持锁期间调用（此时还没有外层事务）。
+
+        - 已迁移（新 SCHEMA 建的库）：什么都不做。
+        - 旧库：重建 dramas 表（保留全部行与 id；episodes / tasks /
+          subscriptions 按 drama_id 外键关联，id 不变即记录不丢）。
+        - 精确重复 ``(source, site_id)``（旧约束下本不应出现，但手工导入 /
+          约束被绕过时可能出现）：保留第一行，其余行改名
+          ``<site_id>__dup<drama_id>``，绝不静默删行；改名后逐行记日志。
+        - 跨来源同 ``site_id``（如黄果 10010 与野果 10010）：迁移后本来就
+          是合法的两行，原样保留，不改名、不合并。
+        - 适配器前缀（yeguo_ / yz_drama_ 等）是 site_id 的一部分，原样保留，
+          迁移不加、也不剥前缀。
+        返回 ``{"migrated": bool, "renamed": [...], "cross_source_rows": int}``。
+        """
+        self.last_site_id_migration: dict = {
+            "migrated": False, "renamed": [], "cross_source_rows": 0,
+        }
+        row = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='dramas'"
+        ).fetchone()
+        if not row or not row[0]:
+            return self.last_site_id_migration
+        compact = re.sub(r"\s+", "", str(row[0]).lower())
+        if "unique(source,site_id)" in compact:
+            return self.last_site_id_migration
+        cols = list(self.conn.execute("PRAGMA table_info(dramas)").fetchall())
+        if not cols:
+            return self.last_site_id_migration
+        col_names = [str(c["name"]) for c in cols]
+        if "source" not in col_names:
+            self.conn.execute(
+                "ALTER TABLE dramas ADD COLUMN source TEXT DEFAULT 'huangguo'"
+            )
+            self.conn.execute(
+                "UPDATE dramas SET source='huangguo' WHERE source IS NULL OR source=''"
+            )
+            cols = list(self.conn.execute("PRAGMA table_info(dramas)").fetchall())
+            col_names = [str(c["name"]) for c in cols]
+        # 精确重复：同一 (source, site_id) 出现多次时，只改名，不删行。
+        renamed: list[dict] = []
+        dup_groups = list(self.conn.execute(
+            "SELECT source, site_id, GROUP_CONCAT(id) AS ids, COUNT(*) AS n "
+            "FROM dramas GROUP BY source, site_id HAVING COUNT(*)>1"
+        ).fetchall())
+        for group in dup_groups:
+            ids = sorted(int(x) for x in str(group["ids"] or "").split(",") if x.strip())
+            if len(ids) < 2:
+                continue
+            for drama_id in ids[1:]:
+                base = str(group["site_id"] or "")
+                candidate = f"{base}__dup{drama_id}"
+                suffix = 2
+                while self.conn.execute(
+                    "SELECT 1 FROM dramas WHERE source=? AND site_id=?",
+                    (group["source"], candidate),
+                ).fetchone():
+                    candidate = f"{base}__dup{drama_id}_{suffix}"
+                    suffix += 1
+                self.conn.execute(
+                    "UPDATE dramas SET site_id=? WHERE id=?", (candidate, drama_id)
+                )
+                renamed.append({
+                    "drama_id": drama_id, "source": str(group["source"]),
+                    "old_site_id": base, "new_site_id": candidate,
+                })
+                logger.warning(
+                    "A01 迁移：精确重复 (source=%s, site_id=%s) 的剧集 #%s 改名为 %s（保留该行）",
+                    group["source"], base, drama_id, candidate,
+                )
+        cross_row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM ("
+            "SELECT site_id FROM dramas GROUP BY site_id HAVING COUNT(DISTINCT source)>1)"
+        ).fetchone()
+        cross_source_rows = int((cross_row and cross_row["n"]) or 0)
+        # 重建表：列定义取自 PRAGMA（旧库列集合可能少于新 SCHEMA，照抄最稳妥），
+        # 唯一约束改为 (source, site_id)。
+        col_defs: list[str] = []
+        for col in cols:
+            name = str(col["name"])
+            ctype = str(col["type"] or "TEXT")
+            pk = int(col["pk"] or 0)
+            notnull = int(col["notnull"] or 0)
+            dflt = col["dflt_value"]
+            parts = [f'"{name}" {ctype}']
+            if pk and ctype.upper() == "INTEGER":
+                parts.append("PRIMARY KEY AUTOINCREMENT")
+            elif pk:
+                parts.append("PRIMARY KEY")
+            elif notnull:
+                parts.append("NOT NULL")
+            if dflt is not None:
+                parts.append(f"DEFAULT {dflt}")
+            col_defs.append(" ".join(parts))
+        col_defs.append("UNIQUE(source, site_id)")
+        col_list = ", ".join(f'"{name}"' for name in col_names)
+        try:
+            self.conn.execute("PRAGMA foreign_keys=OFF")
+            self.conn.execute("DROP TRIGGER IF EXISTS trg_dramas_modules_ins")
+            self.conn.execute("DROP TRIGGER IF EXISTS trg_dramas_modules_upd")
+            # visible_dramas 视图引用 dramas：不先 DROP 它，DROP TABLE /
+            # RENAME 时 SQLite 会因视图悬空而报错（真实旧库必有此视图，
+            # 只含 SCHEMA 的测试库没有——这是之前全量测试在 collection
+            # 阶段失败的原因）。__init__ 随后会重建该视图。
+            self.conn.execute("DROP VIEW IF EXISTS visible_dramas")
+            self.conn.execute(
+                f"CREATE TABLE dramas_migrated ({', '.join(col_defs)})"
+            )
+            self.conn.execute(
+                f"INSERT INTO dramas_migrated ({col_list}) SELECT {col_list} FROM dramas"
+            )
+            self.conn.execute("DROP TABLE dramas")
+            self.conn.execute("ALTER TABLE dramas_migrated RENAME TO dramas")
+            # 索引 / 触发器 / 视图随旧表一起被删掉，重新执行 SCHEMA 补回
+            # （CREATE TABLE IF NOT EXISTS 不会动已有的表）。
+            self.conn.executescript(SCHEMA)
+            self.conn.execute("PRAGMA foreign_keys=ON")
+            bad_fk = list(self.conn.execute("PRAGMA foreign_key_check").fetchall())
+            if bad_fk:
+                logger.warning("A01 迁移后外键检查发现 %d 条异常：%s", len(bad_fk), bad_fk[:5])
+            self.conn.commit()
+        except sqlite3.DatabaseError:
+            try:
+                self.conn.execute("PRAGMA foreign_keys=ON")
+                self.conn.rollback()
+            except sqlite3.DatabaseError:
+                pass
+            raise
+        self.last_site_id_migration = {
+            "migrated": True, "renamed": renamed,
+            "cross_source_rows": cross_source_rows,
+        }
+        logger.info(
+            "A01 迁移完成：dramas.site_id 已改为 (source, site_id) 唯一；"
+            "精确重复改名 %d 行，跨来源同 site_id 保留 %d 组",
+            len(renamed), cross_source_rows,
+        )
+        return self.last_site_id_migration
+
     # ------------------------------------------------------------------ basic
     def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
         with self.lock:
@@ -517,28 +714,67 @@ class Database:
             self._commit()
             return cur
 
+    def _txn_depth_local(self) -> int:
+        return int(getattr(self._txn_local, "depth", 0) or 0)
+
     def _commit(self) -> None:
-        """批量事务内不逐条提交，退出 transaction() 时一次性提交。"""
-        if not self._txn_depth:
-            self.conn.commit()
+        """批量事务内不逐条提交，退出 transaction() 时一次性提交。
+
+        A06：内部写方法一律走这里，不要直接调 ``conn.commit()``——直接
+        commit 会打穿外层 transaction()，让“每页一个事务”变成逐条提交，
+        页内失败也无法整体回滚。事务进行中（本线程或其它线程）时不提交。
+        """
+        if self._txn_depth_local():
+            return
+        with self._txn_state_lock:
+            if self._txn_active:
+                return
+        self.conn.commit()
 
     @contextmanager
     def transaction(self):
-        """把一批写操作包进一个事务：扫描入库每页几百条 UPDATE 不再逐条提交。"""
-        with self.lock:
-            self._txn_depth += 1
+        """把一批写操作包进一个事务：扫描入库每页几百条 UPDATE 不再逐条提交。
+
+        A06：以前这里全程持有 ``self.lock``，事务期间 API 的读操作也全部
+        排队，表现为扫描时页面卡顿。现在只用一把写者互斥锁
+        （``_txn_lock``）保证同一时间只有一个事务在写；``yield`` 期间不持
+        ``self.lock``，读操作（query / query_one）按条加锁、可以插空执行，
+        不再被整个扫描事务阻塞。其它线程的 ``transaction()`` 会被
+        ``_txn_lock`` 串行化；其它线程的单条 ``execute`` / ``upsert_*``
+        不会提前提交该事务（见 ``_commit`` 的全局事务判断），但仍会与
+        事务共享同一连接、并入同一事务——并发写请走 ``transaction()``。
+        异常从 ``with`` 块里抛出来时整页回滚；调用方自己吞掉单条错误时，
+        只提交成功的那部分——扫描想让“页内失败回滚该页”，就不要在页内
+        吞异常，改用 ``upsert_cards_page(atomic=True)``。
+        """
+        if self._txn_depth_local():
+            # 同线程嵌套：沿用外层事务，不重复加锁 / 提交。
+            self._txn_local.depth = self._txn_depth_local() + 1
+            try:
+                yield
+            finally:
+                self._txn_local.depth = self._txn_depth_local() - 1
+            return
+        with self._txn_lock:
+            with self._txn_state_lock:
+                self._txn_active += 1
+            self._txn_local.depth = 1
             try:
                 yield
             except BaseException:
-                try:
-                    self.conn.rollback()
-                except sqlite3.DatabaseError:
-                    pass
+                with self.lock:
+                    try:
+                        self.conn.rollback()
+                    except sqlite3.DatabaseError:
+                        pass
                 raise
-            finally:
-                self._txn_depth -= 1
-                if not self._txn_depth:
+            else:
+                with self.lock:
                     self.conn.commit()
+            finally:
+                self._txn_local.depth = 0
+                with self._txn_state_lock:
+                    self._txn_active -= 1
 
     def query(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
         with self.lock:
@@ -589,14 +825,44 @@ class Database:
         )
 
     # ----------------------------------------------------------------- dramas
-    def get_drama_by_site_id(self, site_id: str) -> sqlite3.Row | None:
-        return self.query_one("SELECT * FROM dramas WHERE site_id=?", (site_id,))
+    def get_drama_by_site_id(
+        self, site_id: str, source: str | None = None
+    ) -> sqlite3.Row | None:
+        """按 (source, site_id) 取剧集（A01）。
+
+        ``source`` 为空时退回旧行为：按 site_id 取第一行（id 最小），供
+        只知道 site_id 的旧调用方兼容；跨来源同 ID 时请务必传 source，
+        否则可能取到另一个来源的同 ID 剧集。新增调用方请传 source。
+        """
+        if source:
+            return self.query_one(
+                "SELECT * FROM dramas WHERE site_id=? AND source=? ORDER BY id ASC",
+                (str(site_id), str(source)),
+            )
+        return self.query_one(
+            "SELECT * FROM dramas WHERE site_id=? ORDER BY id ASC", (str(site_id),)
+        )
+
+    def get_dramas_by_site_id(self, site_id: str) -> list[sqlite3.Row]:
+        """A01：取全部与该 site_id 同 ID 的剧集（跨来源各一行）。"""
+        return self.query(
+            "SELECT * FROM dramas WHERE site_id=? ORDER BY source, id", (str(site_id),)
+        )
 
     def get_drama(self, drama_id: int) -> sqlite3.Row | None:
         return self.query_one("SELECT * FROM dramas WHERE id=?", (drama_id,))
 
     def upsert_card(self, card: dict) -> tuple[int, bool, bool]:
-        """写入列表卡片。返回 (drama_id, is_new, has_update)。"""
+        """写入列表卡片。返回 (drama_id, is_new, has_update)。
+
+        A01：按 (source, site_id) 查找，跨来源同 ID 各占一行，不合并。
+        A02：新集数可信时取新值（允许收缩），见 ``_credible_total``。
+        A03：空值不覆盖已有元数据（标题 / 封面 / 评分 / 标签 / 简介等）。
+        A04：主模块保持首次入库时的值，不随最后一次扫描改写；新模块只有
+        在属于同一来源时才并入 modules_json，来源本身绝不被改写。
+        A06：内部不再直接 ``conn.commit()``，走 ``_commit()``，外层
+        ``transaction()`` 内不提前提交。
+        """
         site_id = str(card["site_id"])
         source = str(card.get("source") or "huangguo")
         key = title_key(card.get("title") or "")
@@ -604,9 +870,10 @@ class Database:
         ts = now_str()
         with self.lock:
             row = self.conn.execute(
-                "SELECT id,total_ep,detail_scraped_at,module,modules_json,source,title_key "
-                "FROM dramas WHERE site_id=?",
-                (site_id,),
+                "SELECT id,total_ep,detail_scraped_at,module,modules_json,source,title_key,"
+                "title,url,cover_url,score,views,tags_json,badges_json "
+                "FROM dramas WHERE site_id=? AND source=?",
+                (site_id, source),
             ).fetchone()
             if row is None:
                 cur = self.conn.execute(
@@ -635,7 +902,7 @@ class Database:
                         ts,
                     ),
                 )
-                self.conn.commit()
+                self._commit()
                 drama_id = int(cur.lastrowid)
                 # 模块镜像由 trg_dramas_modules_* 触发器维护，这里只管排除标记。
                 self._sync_drama_excluded(drama_id, commit=True)
@@ -646,16 +913,53 @@ class Database:
                 modules = set(json.loads(row["modules_json"] or "[]"))
             except Exception:
                 modules = set()
-            modules.add(card["module"])
+            # A04：只有属于同一来源的模块才并入集合。模块在 MODULES 里登记
+            # 的来源与本条来源不一致时（如把野果模块的卡片写到黄果条目上），
+            # 忽略该模块，不改主模块、不改来源，并记日志。
+            card_module = str(card["module"])
+            module_source = str(MODULES.get(card_module, {}).get("source") or "")
+            if module_source and module_source != str(row["source"] or ""):
+                logger.warning(
+                    "A04：卡片模块 %s（来源 %s）与剧集 #%s 来源 %s 不一致，"
+                    "忽略该模块，不改主模块/来源",
+                    card_module, module_source, row["id"], row["source"],
+                )
+            else:
+                modules.add(card_module)
             ordered = ordered_modules(modules)
-            primary = ordered[0]
+            # A04：主模块保持首次入库时的值（row["module"]），不按固定顺序
+            # 重选、不随最后一次扫描改写；分区设置与下载目录认主模块。
+            primary = str(row["module"] or ordered[0])
             old_total = int(row["total_ep"] or 0)
-            new_total = max(old_total, total)
-            has_update = 1 if old_total > 0 and total > old_total else 0
+            new_total = _credible_total(old_total, total)
+            has_update = 1 if old_total > 0 and total > 0 and total != old_total else 0
             old_key = str(row["title_key"] or "")
             card_creator = str(card.get("creator_key") or "").strip()
+            # A03：空则保留——逐字段取“新值非空则用新值，否则用旧值”。
+            new_title = str(card.get("title") or "").strip()
+            title = new_title or str(row["title"] or "")
+            eff_key = title_key(title) if new_title else old_key
+            new_url = str(card.get("url") or "").strip()
+            url = new_url or str(row["url"] or "")
+            new_cover = str(card.get("cover_url") or "").strip()
+            cover_url = new_cover or str(row["cover_url"] or "")
+            score = card.get("score") if card.get("score") is not None else row["score"]
+            new_views = str(card.get("views") or "").strip()
+            views = new_views or str(row["views"] or "")
+            new_tags = card.get("tags")
+            tags_json = (
+                json_dumps(new_tags)
+                if isinstance(new_tags, list) and new_tags
+                else str(row["tags_json"] or "[]")
+            )
+            new_badges = card.get("badges")
+            badges_json = (
+                json_dumps(new_badges)
+                if isinstance(new_badges, list) and new_badges
+                else str(row["badges_json"] or "[]")
+            )
             self.conn.execute(
-                """UPDATE dramas SET module=?,modules_json=?,source=?,title_key=?,title=?,url=?,cover_url=?,score=?,
+                """UPDATE dramas SET module=?,modules_json=?,title_key=?,title=?,url=?,cover_url=?,score=?,
                    total_ep=?,views=?,tags_json=?,badges_json=?,
                    duration=CASE WHEN (duration IS NULL OR duration=0) THEN ? ELSE duration END,
                    creator_key=CASE WHEN ?<>'' THEN ? ELSE creator_key END,
@@ -666,16 +970,15 @@ class Database:
                 (
                     primary,
                     json_dumps(ordered),
-                    source,
-                    key,
-                    card["title"],
-                    card["url"],
-                    card.get("cover_url", ""),
-                    card.get("score"),
+                    eff_key,
+                    title,
+                    url,
+                    cover_url,
+                    score,
                     new_total,
-                    card.get("views", ""),
-                    json_dumps(card.get("tags", [])),
-                    json_dumps(card.get("badges", [])),
+                    views,
+                    tags_json,
+                    badges_json,
                     int(card.get("duration") or 0),
                     card_creator,
                     card_creator,
@@ -688,32 +991,92 @@ class Database:
             )
             # 模块镜像由 trg_dramas_modules_* 触发器维护。
             self._sync_drama_excluded(int(row["id"]), commit=True)
-            self.resolve_title_group(key)
-            if old_key and old_key != key:
+            self.resolve_title_group(eff_key)
+            if old_key and old_key != eff_key:
                 self.resolve_title_group(old_key)
             return int(row["id"]), False, bool(has_update)
 
-    def apply_detail(self, site_id: str, detail: dict) -> tuple[int, bool]:
-        """写入详情页数据与分集。返回 (drama_id, has_update)。"""
+    def upsert_cards_page(self, cards: list[dict]) -> list[tuple[int, bool, bool]]:
+        """A06：扫描“每页一个事务”的 db 层入口。
+
+        整页卡片包进一个事务：任一卡片写入失败即抛异常、整页回滚，
+        不会留下半页。调用方（scan.py）不要在页内吞掉单条错误再指望
+        回滚——想逐条容错就不要用这个方法，改用逐条 ``upsert_card``。
+        返回每张卡片的 ``upsert_card`` 结果。
+        """
+        results: list[tuple[int, bool, bool]] = []
+        with self.transaction():
+            for card in cards:
+                results.append(self.upsert_card(card))
+        return results
+
+    def apply_detail(self, site_id: str, detail: dict, source: str | None = None) -> tuple[int, bool]:
+        """写入详情页数据与分集。返回 (drama_id, has_update)。
+
+        A01：``source`` 优先取显式参数，其次取 ``detail["source"]``；
+        都没有时退回按 site_id 取第一行（旧调用方兼容，见
+        ``get_drama_by_site_id``）。scan.py 的 ``_detail_one`` 目前只传
+        site_id，跨来源同 ID 的详情在未传 source 时仍可能落到第一行——
+        需要 scan 分队把 ``row["source"]`` 传进来（已在汇报里注明）。
+        A02：总集数允许收缩；分集表完整时清理幽灵分集（只删从未下载过的）。
+        A03：空值不覆盖已有元数据。
+        A06：内部不再直接 ``conn.commit()``。
+        """
         ts = now_str()
+        eff_source = str(source or detail.get("source") or "").strip() or None
         with self.lock:
-            row = self.conn.execute(
-                "SELECT id,total_ep,detail_scraped_at,title_key,title,views,duration FROM dramas WHERE site_id=?",
-                (site_id,),
-            ).fetchone()
+            if eff_source:
+                row = self.conn.execute(
+                    "SELECT id,total_ep,detail_scraped_at,title_key,title,views,duration,"
+                    "description,cover_url,score,author,status_text,premiered,"
+                    "duration_text,category_text,tags_json,year,notes "
+                    "FROM dramas WHERE site_id=? AND source=?",
+                    (str(site_id), eff_source),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    "SELECT id,total_ep,detail_scraped_at,title_key,title,views,duration,"
+                    "description,cover_url,score,author,status_text,premiered,"
+                    "duration_text,category_text,tags_json,year,notes "
+                    "FROM dramas WHERE site_id=? ORDER BY id ASC",
+                    (str(site_id),),
+                ).fetchone()
             if row is None:
                 raise KeyError(f"drama {site_id} not found")
             old_total = int(row["total_ep"] or 0)
             old_key = str(row["title_key"] or "")
-            new_total = max(old_total, int(detail.get("total_ep") or 0))
+            episodes = detail.get("episodes") or []
+            incoming_total = int(detail.get("total_ep") or 0)
+            if not incoming_total and episodes:
+                incoming_total = len(episodes)
+            new_total = _credible_total(old_total, incoming_total, len(episodes))
             incoming_title = str(detail.get("title") or row["title"] or "")
             key = title_key(incoming_title)
-            has_update = old_total > 0 and int(detail.get("total_ep") or 0) > old_total
+            # 集数增或减都是更新（收缩后进度才能到 100%，自动标签才触发）。
+            has_update = old_total > 0 and incoming_total > 0 and incoming_total != old_total
             creator_key = str(detail.get("creator_key") or "").strip()
-            episodes = detail.get("episodes") or []
             detail_duration = int(detail.get("duration") or 0)
             if not detail_duration and episodes:
                 detail_duration = int((episodes[0] or {}).get("duration") or 0)
+            # A03：空则保留。
+            def _keep(new_value: Any, old_value: Any) -> Any:
+                if new_value is None:
+                    return old_value
+                if isinstance(new_value, str) and not new_value.strip():
+                    return old_value
+                return new_value
+
+            new_tags = detail.get("tags")
+            tags_json = (
+                json_dumps(new_tags)
+                if isinstance(new_tags, list) and new_tags
+                else str(row["tags_json"] or "[]")
+            )
+            new_year = detail.get("year")
+            year = new_year if new_year not in (None, 0, "") else row["year"]
+            score = (
+                detail.get("score") if detail.get("score") is not None else row["score"]
+            )
             self.conn.execute(
                 """UPDATE dramas SET title=?,title_key=?,description=?,cover_url=?,score=?,total_ep=?,
                    author=?,status_text=?,views=?,premiered=?,duration_text=?,category_text=?,
@@ -726,20 +1089,20 @@ class Database:
                 (
                     incoming_title,
                     key,
-                    detail.get("description") or "",
-                    detail.get("cover_url") or "",
-                    detail.get("score"),
+                    _keep(detail.get("description"), row["description"]),
+                    _keep(detail.get("cover_url"), row["cover_url"]),
+                    score,
                     new_total,
-                    detail.get("author") or "",
-                    detail.get("status_text") or "",
-                    detail.get("views") or row["views"] or "",
-                    detail.get("premiered") or "",
-                    detail.get("duration_text") or "",
-                    detail.get("category_text") or "",
+                    _keep(detail.get("author"), row["author"]),
+                    _keep(detail.get("status_text"), row["status_text"]),
+                    _keep(detail.get("views"), row["views"]),
+                    _keep(detail.get("premiered"), row["premiered"]),
+                    _keep(detail.get("duration_text"), row["duration_text"]),
+                    _keep(detail.get("category_text"), row["category_text"]),
                     detail_duration,
                     detail_duration,
-                    json_dumps(detail.get("tags") or []),
-                    detail.get("year"),
+                    tags_json,
+                    year,
                     ts,
                     ts,
                     creator_key,
@@ -751,7 +1114,7 @@ class Database:
                 ),
             )
             actors = detail.get("actors")
-            if actors is not None:
+            if actors:
                 self.conn.execute(
                     "UPDATE dramas SET actors_json=? WHERE id=?",
                     (json_dumps(actors), row["id"]),
@@ -776,23 +1139,108 @@ class Database:
                         ep.get("cover_url") or "",
                     ),
                 )
+            # A02：幽灵分集清理。分集表完整（集数与新总集一致）时，删掉
+            # 不在本次详情里的分集行；总集收缩时，删掉超出新总集的分集行。
+            # 只删从未下载过的（state<>'done'），已下载的分集保留并记日志
+            # 与备注，见 prune_ghost_episodes()。
+            if episodes:
+                incoming_eps = {int(ep["ep"]) for ep in episodes if ep.get("ep") is not None}
+                complete = len(incoming_eps) >= new_total > 0
+                self.prune_ghost_episodes(
+                    int(row["id"]), total_ep=new_total,
+                    known_eps=incoming_eps if complete else None,
+                )
+            elif new_total < old_total:
+                self.prune_ghost_episodes(int(row["id"]), total_ep=new_total)
             self._sync_drama_excluded(int(row["id"]), commit=True)
             self.resolve_title_group(key)
             if old_key and old_key != key:
                 self.resolve_title_group(old_key)
             return int(row["id"]), bool(has_update)
 
-    def resolve_title_group(self, key: str) -> None:
-        """同名跨站点去重（仅短剧分区）：集数最多者为主版本，其他来源标记为重复。
+    def prune_ghost_episodes(
+        self, drama_id: int, total_ep: int | None = None,
+        known_eps: set[int] | None = None,
+    ) -> dict:
+        """A02：清理不存在的分集（幽灵分集）。
 
+        只删除从未下载过的分集行（``state<>'done'`` 且无已下载文件）；
+        已下载的分集即使超出新总集也保留，并在日志里说明，同时在
+        dramas.notes 里追加一条备注（去重后只留一条），避免用户以为
+        数据丢了。返回 ``{"deleted": [...], "kept_downloaded": [...]}``。
+        ``known_eps`` 给出时：不在该集合里的分集也视为不存在；
+        否则只清理超出 ``total_ep`` 的分集。
+        """
+        drama = self.get_drama(drama_id)
+        if not drama:
+            return {"deleted": [], "kept_downloaded": []}
+        total = int(total_ep if total_ep is not None else drama["total_ep"] or 0)
+        with self.lock:
+            rows = list(self.conn.execute(
+                "SELECT id,ep,state,file_path FROM episodes WHERE drama_id=?",
+                (int(drama_id),),
+            ).fetchall())
+            deleted: list[int] = []
+            kept: list[int] = []
+            for ep_row in rows:
+                ep_no = int(ep_row["ep"])
+                beyond = total > 0 and ep_no > total
+                unknown = known_eps is not None and ep_no not in known_eps
+                if not (beyond or unknown):
+                    continue
+                if str(ep_row["state"] or "") == "done":
+                    kept.append(ep_no)
+                    continue
+                self.conn.execute("DELETE FROM episodes WHERE id=?", (int(ep_row["id"]),))
+                # 幽灵分集上挂着的排队任务一并清理，避免入队后下载不存在的集。
+                self.conn.execute(
+                    "DELETE FROM tasks WHERE drama_id=? AND ep=? "
+                    "AND state IN ('queued','failed','canceled','paused')",
+                    (int(drama_id), ep_no),
+                )
+                deleted.append(ep_no)
+            if deleted:
+                logger.info(
+                    "A02：剧集 #%s 清理幽灵分集 %s（总集 %s，从未下载）",
+                    drama_id, deleted, total,
+                )
+            if kept:
+                note = (
+                    f"保留已下载幽灵分集 {sorted(kept)}：站点总集数已缩至 {total}，"
+                    "已下载文件未删除"
+                )
+                logger.warning("A02：剧集 #%s %s", drama_id, note)
+                old_notes = str(drama["notes"] or "")
+                if "保留已下载幽灵分集" not in old_notes:
+                    new_notes = f"{old_notes}\n{note}".strip() if old_notes else note
+                    self.conn.execute(
+                        "UPDATE dramas SET notes=? WHERE id=?", (new_notes, int(drama_id))
+                    )
+            if deleted or kept:
+                self._commit()
+            return {"deleted": deleted, "kept_downloaded": kept}
+
+    def resolve_title_group(self, key: str) -> None:
+        """同名跨站点去重（仅短剧分区）。
+
+        A05：去重键是 (title_key, 年份)，不是只看标题——同名不同年份
+        （不同季 / 重拍）不判重复，各自可见。年份为空的行只与同样无年份
+        的行比较。主版本不再只按集数选：手动指定 > 已下载集数 > 已订阅 >
+        总集数 > 先入库；切换主版本时订阅迁移到新主版本（见
+        ``_migrate_subscription_to_preferred``），扫描自动下载不再因
+        “订阅留在隐藏版本上”而跳过主版本。
         欧美影视等非短剧分区不参与去重：同名影片各自展示，
         历史遗留的重复标记会在这一步被清除。
         """
         if not key:
             return
         rows = self.query(
-            "SELECT id,module,modules_json,total_ep,manual_preferred,keep_separate,is_duplicate "
-            "FROM dramas WHERE title_key=? ORDER BY keep_separate DESC, manual_preferred DESC, total_ep DESC, id ASC",
+            "SELECT d.id,d.module,d.modules_json,d.total_ep,d.manual_preferred,"
+            "d.keep_separate,d.is_duplicate,d.year,"
+            "(SELECT COUNT(*) FROM episodes e WHERE e.drama_id=d.id AND e.state='done') AS done_ep,"
+            "(SELECT COUNT(*) FROM subscriptions s WHERE s.drama_id=d.id AND s.enabled=1) AS subscribed_flag "
+            "FROM dramas d WHERE d.title_key=? "
+            "ORDER BY keep_separate DESC, manual_preferred DESC, total_ep DESC, id ASC",
             (key,),
         )
         if not rows:
@@ -807,21 +1255,64 @@ class Database:
             )
         if not eligible:
             return
+        # 按年份分区：不同年份互不去重。
+        partitions: dict[Any, list] = {}
+        for row in eligible:
+            partitions.setdefault(dedup_partition_key(row), []).append(row)
+        for partition_rows in partitions.values():
+            self._resolve_dedup_partition(partition_rows)
+
+    @staticmethod
+    def _dedup_rank(row: Any) -> tuple:
+        """A05 主版本排序键：手动 > 已下载集数 > 已订阅 > 总集数 > 先入库。
+
+        以前只按总集数选主版本，已下载 50 集的版本会被只有 60 集标题的
+        空版本顶掉。已下载集数是用户已投入的成果，最重；已订阅是明确
+        意图，次之；总集数只是站点完整度。订阅排在总集数之前，但排在
+        已下载之后——这样旧主版本被新版本在“已下载”上反超、主版本切换
+        时，订阅才能通过 ``_migrate_subscription_to_preferred`` 跟过去。
+        """
+        return (
+            int(row["manual_preferred"] or 0),
+            int(row["done_ep"] or 0),
+            int(row["subscribed_flag"] or 0),
+            int(row["total_ep"] or 0),
+            -int(row["id"] or 0),
+        )
+
+    def _resolve_dedup_partition(self, eligible: list) -> None:
+        """解析一个 (title_key, 年份) 分区内的主版本与重复标记。"""
+        if len(eligible) == 1:
+            row = eligible[0]
+            self.execute(
+                "UPDATE dramas SET duplicate_of=0,is_duplicate=0 "
+                "WHERE id=? AND (duplicate_of<>0 OR is_duplicate<>0)",
+                (int(row["id"]),),
+            )
+            return
         kept = [row for row in eligible if int(row["keep_separate"] or 0)]
         non_kept = [row for row in eligible if not int(row["keep_separate"] or 0)]
         manual = next((row for row in eligible if int(row["manual_preferred"] or 0)), None)
+        ranked = sorted(non_kept, key=self._dedup_rank, reverse=True)
         # 手动保留的版本可以同时显示；如果保留的是当前主版本，不要再把其他版本
         # 提升为可见；如果保留的是隐藏版本，则原主版本继续显示。
         if manual:
             preferred = manual
         elif any(int(row["is_duplicate"] or 0) == 0 for row in kept):
             preferred = next(row for row in kept if int(row["is_duplicate"] or 0) == 0)
-        elif non_kept:
-            preferred = non_kept[0]
+        elif ranked:
+            preferred = ranked[0]
         elif kept:
-            preferred = kept[0]
+            preferred = sorted(kept, key=self._dedup_rank, reverse=True)[0]
         else:
             preferred = eligible[0]
+        # A05：主版本切换前记下旧主版本，切换后把订阅迁过去。
+        old_preferred = next(
+            (row for row in eligible
+             if int(row["is_duplicate"] or 0) == 0 and not int(row["keep_separate"] or 0)),
+            None,
+        )
+        old_preferred_id = int(old_preferred["id"]) if old_preferred is not None else 0
         visible_ids = {int(row["id"]) for row in kept}
         visible_ids.add(int(preferred["id"]))
         for row in eligible:
@@ -832,12 +1323,68 @@ class Database:
                 "WHERE id=? AND (duplicate_of<>? OR is_duplicate<>?)",
                 (dup_of, is_dup, row["id"], dup_of, is_dup),
             )
+        if old_preferred_id and old_preferred_id != int(preferred["id"]):
+            self._migrate_subscription_to_preferred(old_preferred_id, int(preferred["id"]))
+
+    def _migrate_subscription_to_preferred(self, old_id: int, new_id: int) -> None:
+        """A05：订阅跟随主版本走。
+
+        旧主版本上的订阅移到新主版本；新主版本已有订阅时合并（enabled /
+        auto_download 取并集，quality 优先用新主版本的），旧订阅行删除，
+        避免同一部剧出现两份订阅、自动下载走错版本。下载记录与分集行
+        不迁移（它们按 drama_id + 集号挂接，集号在不同版本间未必一一对应，
+        强行迁移会张冠李戴——见汇报）。
+        """
+        old_sub = self.get_subscription(int(old_id))
+        if not old_sub:
+            return
+        new_sub = self.get_subscription(int(new_id))
+        if new_sub is None:
+            self.execute(
+                "UPDATE subscriptions SET drama_id=?,updated_at=? WHERE drama_id=?",
+                (int(new_id), now_str(), int(old_id)),
+            )
+            logger.info(
+                "A05：订阅从隐藏版本 #%s 迁移到主版本 #%s", old_id, new_id,
+            )
+            return
+        self.execute(
+            "UPDATE subscriptions SET enabled=?,auto_download=?,"
+            "quality=CASE WHEN quality<>'' THEN quality ELSE ? END,updated_at=? "
+            "WHERE drama_id=?",
+            (
+                1 if (int(new_sub["enabled"] or 0) or int(old_sub["enabled"] or 0)) else 0,
+                1 if (int(new_sub["auto_download"] or 0) or int(old_sub["auto_download"] or 0)) else 0,
+                str(old_sub["quality"] or ""),
+                now_str(),
+                int(new_id),
+            ),
+        )
+        self.execute("DELETE FROM subscriptions WHERE drama_id=?", (int(old_id),))
+        logger.info(
+            "A05：订阅从隐藏版本 #%s 合并到已有订阅的主版本 #%s", old_id, new_id,
+        )
+
+    def get_preferred_drama(self, drama_id: int) -> sqlite3.Row | None:
+        """A05：取某剧所在去重组的主版本行（本身是主版本时返回自身）。
+
+        供 scan / downloader 在“订阅在隐藏版本、自动下载跳过主版本”时
+        改道：先对 ``drama_id`` 取主版本，再在主版本上查订阅、入队。
+        无去重组时返回自身。
+        """
+        row = self.get_drama(drama_id)
+        if not row:
+            return None
+        if int(row["is_duplicate"] or 0) and int(row["duplicate_of"] or 0):
+            preferred = self.get_drama(int(row["duplicate_of"]))
+            return preferred or row
+        return row
 
     def resolve_all_duplicates(self) -> None:
         scope_sql, scope_params = dedup_scope_sql("d")
         rows = self.query(
             f"SELECT title_key FROM dramas d WHERE d.title_key<>'' AND {scope_sql} "
-            "GROUP BY title_key HAVING COUNT(*)>1",
+            "GROUP BY title_key, year HAVING COUNT(*)>1",
             scope_params,
         )
         for row in rows:
@@ -853,10 +1400,11 @@ class Database:
                  (SELECT s.quality FROM subscriptions s WHERE s.drama_id=d.id LIMIT 1) AS sub_quality,
                  (SELECT s.auto_download FROM subscriptions s WHERE s.drama_id=d.id LIMIT 1) AS sub_auto
                FROM dramas d
-               WHERE d.title_key<>'' AND {outer_sql} AND d.title_key IN (
-                 SELECT x.title_key FROM dramas x
+               WHERE d.title_key<>'' AND {outer_sql}
+                 AND (d.title_key, COALESCE(d.year, -1)) IN (
+                 SELECT x.title_key, COALESCE(x.year, -1) FROM dramas x
                  WHERE x.title_key<>'' AND {inner_sql}
-                 GROUP BY x.title_key HAVING COUNT(*)>1
+                 GROUP BY x.title_key, COALESCE(x.year, -1) HAVING COUNT(*)>1
                )"""
         params: list[Any] = [*outer_params, *inner_params]
         if scope:
@@ -869,14 +1417,20 @@ class Database:
                 f"({placeholders}))"
             )
             params.extend(modules)
-        sql += " ORDER BY d.title_key, d.is_duplicate, d.manual_preferred DESC, d.total_ep DESC, d.id"
+        sql += " ORDER BY d.title_key, d.year, d.is_duplicate, d.manual_preferred DESC, d.total_ep DESC, d.id"
         rows = self.query(sql, params)
-        groups: dict[str, dict] = {}
+        groups: dict[tuple, dict] = {}
         for row in rows:
             item = self._drama_dict(row)
             item["manual_preferred"] = bool(row["manual_preferred"])
             key = str(row["title_key"])
-            group = groups.setdefault(key, {"key": key, "title": item["title"], "items": []})
+            # A05：同一标题不同年份是两个去重组，字典键用 (title_key, year)。
+            group_key = (key, dedup_partition_key(row))
+            group = groups.setdefault(
+                group_key,
+                {"key": key, "year": dedup_partition_key(row),
+                 "title": item["title"], "items": []},
+            )
             group["items"].append(item)
         out = []
         for group in groups.values():
@@ -915,19 +1469,24 @@ class Database:
             )
             params.extend(modules)
         where_sql = " AND ".join(where)
+        # A05：分组键是 (title_key, 年份)；SQLite GROUP BY 把 NULL 年份视作一组。
         key_rows = self.query(
-            f"""SELECT d.title_key AS title_key, COUNT(*) AS n,
+            f"""SELECT d.title_key AS title_key, d.year AS year, COUNT(*) AS n,
                        MAX(d.manual_preferred) AS manual
                 FROM dramas d WHERE {where_sql}
-                GROUP BY d.title_key HAVING COUNT(*)>1
-                ORDER BY manual DESC, n DESC, d.title_key""",
+                GROUP BY d.title_key, d.year HAVING COUNT(*)>1
+                ORDER BY manual DESC, n DESC, d.title_key, d.year""",
             params,
         )
         total = len(key_rows)
         pages = (total + per_page - 1) // per_page if total else 0
         page = min(page, max(1, pages))
         selected = key_rows[(page - 1) * per_page: page * per_page]
-        keys = [str(r["title_key"]) for r in selected]
+        # 选中的 (title_key, year) 对；year=None 的组用 COALESCE(-1) 匹配。
+        selected_pairs = [
+            (str(r["title_key"]), dedup_partition_key(r)) for r in selected
+        ]
+        keys = [pair[0] for pair in selected_pairs]
         if not keys:
             return {"groups": [], "total": total, "page": page, "pages": pages, "per_page": per_page}
         marks = ",".join("?" for _ in keys)
@@ -940,10 +1499,10 @@ class Database:
                  (SELECT s.auto_download FROM subscriptions s WHERE s.drama_id=d.id LIMIT 1) AS sub_auto
                FROM dramas d
                WHERE d.title_key IN ({marks}) AND {where_sql}
-               ORDER BY d.title_key, d.is_duplicate, d.manual_preferred DESC, d.total_ep DESC, d.id""",
+               ORDER BY d.title_key, d.year, d.is_duplicate, d.manual_preferred DESC, d.total_ep DESC, d.id""",
             [*keys, *params],
         )
-        groups: dict[str, dict] = {}
+        groups: dict[tuple, dict] = {}
         for row in rows:
             item = self._drama_dict(row)
             # 去重页只渲染这些字段，裁掉演员/标签/简介可把响应从几 MB 降到几百 KB。
@@ -956,11 +1515,17 @@ class Database:
                 )
             }
             key = str(row["title_key"])
-            group = groups.setdefault(key, {"key": key, "title": item["title"], "items": []})
+            group_key = (key, dedup_partition_key(row))
+            if group_key not in selected_pairs:
+                continue
+            group = groups.setdefault(
+                group_key,
+                {"key": key, "year": group_key[1], "title": item["title"], "items": []},
+            )
             group["items"].append(item)
         out = []
-        for key in keys:
-            group = groups.get(key)
+        for pair in selected_pairs:
+            group = groups.get(pair)
             if not group or not group["items"]:
                 continue
             visible = [i for i in group["items"] if not i["is_duplicate"]]
@@ -980,16 +1545,20 @@ class Database:
         if not key:
             raise ValueError("该剧没有可合并的同名分组")
         scope_sql, scope_params = dedup_scope_sql("d")
+        # A05：手动指定主版本只作用于同一 (title_key, 年份) 分区，不同年份
+        # 的同名剧互不影响。
+        year = dedup_partition_key(row)
         group = [dict(r) for r in self.query(
-            f"SELECT id,title FROM dramas d WHERE d.title_key=? AND {scope_sql}",
-            (key, *scope_params),
+            f"SELECT id,title FROM dramas d WHERE d.title_key=? "
+            f"AND COALESCE(d.year,-1)=COALESCE(?,-1) AND {scope_sql}",
+            (key, year, *scope_params),
         )]
         if len(group) < 2:
             raise ValueError("该剧没有其他同名版本")
         self.execute(
             "UPDATE dramas SET manual_preferred=CASE WHEN id=? THEN 1 ELSE 0 END "
-            "WHERE title_key=?",
-            (drama_id, key),
+            "WHERE title_key=? AND COALESCE(year,-1)=COALESCE(?,-1)",
+            (drama_id, key, year),
         )
         if merge_metadata:
             other_ids = [int(r["id"]) for r in group if int(r["id"]) != int(drama_id)]
@@ -1033,12 +1602,24 @@ class Database:
         key = str(row["title_key"] or "")
         if not key:
             raise ValueError("该剧没有同名分组")
-        self.execute("UPDATE dramas SET manual_preferred=0 WHERE title_key=?", (key,))
+        # A05：只清同一 (title_key, 年份) 分区的手动指定。
+        self.execute(
+            "UPDATE dramas SET manual_preferred=0 WHERE title_key=? "
+            "AND COALESCE(year,-1)=COALESCE(?,-1)",
+            (key, dedup_partition_key(row)),
+        )
         self.resolve_title_group(key)
         return key
 
-    def mark_detail_error(self, site_id: str) -> None:
-        self.execute("UPDATE dramas SET detail_scraped_at=? WHERE site_id=?", (now_str(), site_id))
+    def mark_detail_error(self, site_id: str, source: str | None = None) -> None:
+        # A01：传了 source 时只标记该来源的同 ID 剧集，不误伤另一来源。
+        if source:
+            self.execute(
+                "UPDATE dramas SET detail_scraped_at=? WHERE site_id=? AND source=?",
+                (now_str(), site_id, str(source)),
+            )
+        else:
+            self.execute("UPDATE dramas SET detail_scraped_at=? WHERE site_id=?", (now_str(), site_id))
 
     def set_drama_fields(self, drama_id: int, **fields: Any) -> None:
         if not fields:
@@ -1100,11 +1681,13 @@ class Database:
         sql += " ORDER BY d.id"
         return [dict(row) for row in self.query(sql, params)]
 
-    def need_detail(self, site_id: str) -> bool:
-        row = self.get_drama_by_site_id(site_id)
+    def need_detail(self, site_id: str, source: str | None = None) -> bool:
+        # B07：只看 detail_scraped_at——站点本身就没有简介的条目，抓过一次
+        # 详情后不再每轮重抓；详情失败不打时间戳，下轮仍重试。
+        row = self.get_drama_by_site_id(site_id, source=source)
         if not row:
             return True
-        return not row["detail_scraped_at"] or not row["description"]
+        return not row["detail_scraped_at"]
 
     # --------------------------------------------------------------- episodes
     def get_episodes(self, drama_id: int) -> list[sqlite3.Row]:
@@ -1144,6 +1727,110 @@ class Database:
         if total > 0 and done >= total:
             self.clear_update(drama_id)
         return {"total_ep": total, "done_ep": done}
+
+    # ------------------------------------------- I04 文件对账：库中已下载 vs 磁盘
+    def episode_file_exists(self, drama_id: int, ep: int) -> bool | None:
+        """I04：单集文件是否还在磁盘上。
+
+        返回 True（存在）/ False（file_path 非空但文件不存在）/
+        None（该集不存在，或 file_path 为空、无法核对——不做判断）。
+        """
+        row = self.get_episode(drama_id, ep)
+        if not row:
+            return None
+        path = str(row["file_path"] or "").strip()
+        if not path:
+            return None
+        try:
+            return os.path.isfile(path) and os.path.getsize(path) > 0
+        except OSError:
+            return False
+
+    def is_episode_downloaded(
+        self, drama_id: int, ep: int, check_file: bool = False
+    ) -> bool:
+        """I04：某集是否算已下载。
+
+        默认只看库状态（快，不碰文件系统，供列表 / 入队热路径用）；
+        ``check_file=True`` 时按需核对 file_path，文件不存在即不算已下载。
+        downloader 的“已下载跳过”判断应在入队前用 ``check_file=True``
+        或先调 ``reconcile_episode_files``，否则删掉的文件永远跳过。
+        """
+        row = self.get_episode(drama_id, ep)
+        if not row or str(row["state"] or "") != "done":
+            return False
+        if not check_file:
+            return True
+        exists = self.episode_file_exists(drama_id, ep)
+        return True if exists is None else bool(exists)
+
+    def reconcile_episode_files(
+        self, drama_id: int | None = None, limit: int = 500
+    ) -> dict:
+        """I04：文件对账——把“库里已下载、磁盘上已没有”的分集打回待下载。
+
+        只核对 ``state='done'`` 且 ``file_path`` 非空的分集；file_path 为空
+        的行无法核对，原样保留（很多历史行就是空路径，误判会把已下载
+        全部打回）。打回的分集：``state='done'`` → ``'pending'``，
+        ``downloaded_at`` 清空，file_path 保留作诊断；其上已完成的下载
+        任务改为 ``failed``（错误写明“本地文件不存在”），
+        ``enqueue_new`` 会放行这类任务行（见 downloader.B04+I04），
+        可以重新入队下载。
+        ``drama_id`` 为空时按 id 顺序抽查前 ``limit`` 部剧（维护任务用，
+        不要在每次列表时全库 stat）；传了 drama_id 时只核对该剧。
+        返回 ``{"checked": n, "missing": [..], "reset": n}``，
+        missing 元素为 ``{"drama_id":.., "ep":.., "file_path":..}``。
+        """
+        if drama_id is not None:
+            drama_ids = [int(drama_id)]
+        else:
+            rows = self.query(
+                "SELECT DISTINCT drama_id FROM episodes WHERE state='done' "
+                "AND file_path<>'' ORDER BY drama_id LIMIT ?",
+                (max(1, int(limit)),),
+            )
+            drama_ids = [int(r["drama_id"]) for r in rows]
+        checked = 0
+        missing: list[dict] = []
+        with self.lock:
+            for did in drama_ids:
+                rows = list(self.conn.execute(
+                    "SELECT id,ep,file_path FROM episodes "
+                    "WHERE drama_id=? AND state='done' AND file_path<>''",
+                    (did,),
+                ).fetchall())
+                for ep_row in rows:
+                    checked += 1
+                    path = str(ep_row["file_path"] or "")
+                    try:
+                        exists = os.path.isfile(path) and os.path.getsize(path) > 0
+                    except OSError:
+                        exists = False
+                    if exists:
+                        continue
+                    ep_no = int(ep_row["ep"])
+                    self.conn.execute(
+                        "UPDATE episodes SET state='pending',downloaded_at=NULL "
+                        "WHERE id=?",
+                        (int(ep_row["id"]),),
+                    )
+                    self.conn.execute(
+                        "UPDATE tasks SET state='failed',"
+                        "error='本地文件不存在（文件对账发现），可重新下载',"
+                        "updated_at=? WHERE drama_id=? AND ep=? AND state='done'",
+                        (now_str(), did, ep_no),
+                    )
+                    missing.append(
+                        {"drama_id": did, "ep": ep_no, "file_path": path}
+                    )
+                    logger.warning(
+                        "I04：文件对账发现剧集 #%s 第 %s 集文件已不存在（%s），"
+                        "已打回待下载", did, ep_no, path,
+                    )
+            if missing:
+                self._commit()
+                self.invalidate_stats()
+        return {"checked": checked, "missing": missing, "reset": len(missing)}
 
     # ------------------------------------------------------------------- tags
     def excluded_tag_names(self) -> list[str]:
@@ -1193,7 +1880,7 @@ class Database:
                 f"UPDATE dramas AS d SET excluded=CASE WHEN {self._EXCLUDED_SQL} THEN 1 ELSE 0 END"
             )
             if commit:
-                self.conn.commit()
+                self._commit()
 
     def _sync_drama_excluded(self, drama_id: int, commit: bool = False) -> None:
         """单条剧集的排除标记重算；须在持有 self.lock 时调用。"""
@@ -1695,7 +2382,7 @@ class Database:
                        VALUES(?,?,?,'queued',?,?)""",
                     (drama_id, ep, quality, ts, ts),
                 )
-                self.conn.commit()
+                self._commit()
                 return int(cur.lastrowid)
             if row["state"] in ("queued", "downloading"):
                 return None
@@ -1706,7 +2393,7 @@ class Database:
                    updated_at=?,started_at=NULL,finished_at=NULL WHERE id=?""",
                 (quality, ts, row["id"]),
             )
-            self.conn.commit()
+            self._commit()
             return int(row["id"])
 
     def get_task(self, task_id: int) -> sqlite3.Row | None:
@@ -1743,10 +2430,32 @@ class Database:
     TASK_ORDERS = {"auto": TASK_ORDER_AUTO, "new": "t.id DESC",
                    "title": "d.title COLLATE NOCASE ASC, t.ep ASC"}
 
-    def _task_filter(self, states: list[str] | None, group: str, q: str):
-        table = self._scope_table(group)
+    def _task_filter(self, states: list[str] | None, group: str, q: str,
+                     include_hidden: bool = True):
+        """任务过滤条件。I03：默认不再走 visible_dramas 视图。
+
+        以前任务列表 / 计数 / 统计都 JOIN visible_dramas，重复条目与
+        标签排除条目的任务被过滤掉，但任务本身还在跑，用户找不到正在
+        占带宽的任务，也无法取消。现在默认 ``include_hidden=True``：
+        只按分区模块（drama_modules）过滤，不按可见性过滤；
+        ``include_hidden=False`` 时恢复旧行为（仅可见条目），供明确
+        只要媒体库可见任务的调用方用。返回 (clause, params)，调用方
+        只需 JOIN dramas，不再 JOIN 作用域视图。
+        """
         where: list[str] = []
         params: list[Any] = []
+        if not include_hidden:
+            where.append("d.is_duplicate=0 AND d.excluded=0")
+        if group:
+            modules = modules_in_group(group)
+            if not modules:
+                where.append("0=1")
+            else:
+                marks = ",".join("?" for _ in modules)
+                where.append(
+                    f"d.id IN (SELECT drama_id FROM drama_modules WHERE module IN ({marks}))"
+                )
+                params.extend(modules)
         if states:
             where.append(f"t.state IN ({','.join('?' for _ in states)})")
             params.extend(states)
@@ -1756,47 +2465,49 @@ class Database:
             like = f"%{q}%"
             params.extend([like, like])
         clause = (" WHERE " + " AND ".join(where)) if where else ""
-        return table, clause, params
+        return clause, params
 
     def list_tasks(self, states: list[str] | None = None, limit: int = 300,
                    group: str = "", offset: int = 0, q: str = "",
-                   sort: str = "auto") -> list[dict]:
-        table, clause, params = self._task_filter(states, group, q)
+                   sort: str = "auto", include_hidden: bool = True) -> list[dict]:
+        clause, params = self._task_filter(states, group, q, include_hidden)
         order = self.TASK_ORDERS.get(str(sort or "auto"), self.TASK_ORDER_AUTO)
-        sql = f"""SELECT t.*, d.title AS drama_title, d.site_id, d.module
+        sql = f"""SELECT t.*, d.title AS drama_title, d.site_id, d.module,
+                         d.is_duplicate, d.excluded
                  FROM tasks t JOIN dramas d ON d.id=t.drama_id
-                 JOIN {table} s ON s.id=d.id
                  {clause} ORDER BY {order} LIMIT ? OFFSET ?"""
         params = params + [max(1, int(limit)), max(0, int(offset))]
         return [dict(r) for r in self.query(sql, params)]
 
     def count_tasks(self, states: list[str] | None = None, group: str = "",
-                    q: str = "") -> int:
-        table, clause, params = self._task_filter(states, group, q)
+                    q: str = "", include_hidden: bool = True) -> int:
+        clause, params = self._task_filter(states, group, q, include_hidden)
         row = self.query_one(
             f"""SELECT COUNT(*) AS n FROM tasks t JOIN dramas d ON d.id=t.drama_id
-                JOIN {table} s ON s.id=d.id {clause}""",
+                {clause}""",
             params,
         )
         return int(row["n"] or 0) if row else 0
 
-    def task_state_counts(self, group: str = "") -> dict[str, int]:
-        table = self._scope_table(group)
+    def task_state_counts(self, group: str = "", include_hidden: bool = True) -> dict[str, int]:
+        clause, params = self._task_filter(None, group, "", include_hidden)
         rows = self.query(
             f"""SELECT t.state AS state, COUNT(*) AS n FROM tasks t
-                JOIN dramas d ON d.id=t.drama_id JOIN {table} s ON s.id=d.id
-                GROUP BY t.state"""
+                JOIN dramas d ON d.id=t.drama_id {clause}
+                GROUP BY t.state""",
+            params,
         )
         counts = {str(r["state"] or ""): int(r["n"] or 0) for r in rows}
         counts["all"] = sum(counts.values())
         return counts
 
-    def failure_summary(self, group: str = "", top: int = 3) -> dict:
+    def failure_summary(self, group: str = "", top: int = 3,
+                        include_hidden: bool = True) -> dict:
         """失败任务按错误末行聚合，避免同一站点错误铺满整个列表。"""
-        table, clause, params = self._task_filter(["failed"], group, "")
+        clause, params = self._task_filter(["failed"], group, "", include_hidden)
         rows = self.query(
             f"""SELECT t.error AS error FROM tasks t
-                JOIN dramas d ON d.id=t.drama_id JOIN {table} s ON s.id=d.id
+                JOIN dramas d ON d.id=t.drama_id
                 {clause}""",
             params,
         )
@@ -1812,17 +2523,30 @@ class Database:
         return {"total": len(rows), "errors": errors}
 
     def active_tasks(self, group: str = "", drama_id: int = 0) -> list[dict]:
-        """当前活跃任务。详情页只传 drama_id，避免每次拉全库 500 条。"""
-        table = self._scope_table(group)
+        """当前活跃任务。详情页只传 drama_id，避免每次拉全库 500 条。
+
+        I03：活跃任务永远不受 visible 过滤——正在跑的任务必须能看到、
+        能取消，哪怕它属于重复 / 被排除的条目。分区仍按模块过滤。
+        """
         where = "t.state IN ('queued','downloading')"
         params: list[Any] = []
+        if group:
+            modules = modules_in_group(group)
+            if not modules:
+                return []
+            marks = ",".join("?" for _ in modules)
+            where += (
+                " AND d.id IN (SELECT drama_id FROM drama_modules "
+                f"WHERE module IN ({marks}))"
+            )
+            params.extend(modules)
         if drama_id:
             where += " AND t.drama_id=?"
             params.append(int(drama_id))
         rows = self.query(
-            f"""SELECT t.*, d.title AS drama_title, d.site_id, d.module
+            f"""SELECT t.*, d.title AS drama_title, d.site_id, d.module,
+                       d.is_duplicate, d.excluded
                 FROM tasks t JOIN dramas d ON d.id=t.drama_id
-                JOIN {table} s ON s.id=d.id
                 WHERE {where}
                 ORDER BY CASE t.state WHEN 'downloading' THEN 0 ELSE 1 END,
                          t.updated_at DESC LIMIT 500""",
@@ -2067,7 +2791,22 @@ class Database:
         )
         return [int(item) for item in result]
 
-    def get_drama_detail(self, drama_id: int) -> dict | None:
+    def get_drama_detail(self, drama_id: int, reconcile_files: bool = False) -> dict | None:
+        """详情页。``reconcile_files=True`` 时先对本剧做文件对账（I04）。
+
+        默认 False：只 stat 本剧的已下载分集本已很便宜，但对账会改写
+        分集状态，而本地改名同步（nfo.sync_local）的流程里 DB 路径在
+        两次同步之间本就是滞后的——改名后、调用方回写路径前，旧路径
+        必然不存在，此时把 done 打回 pending 会让第二次同步直接返回
+        空（test_second_sync_is_idempotent）。所以详情页默认只读库
+        状态、不改写；需要对账的调用方（下载完成检查、自动下载跳过
+        判断、维护任务）显式传 ``reconcile_files=True`` 或先调
+        ``reconcile_episode_files``。每集另附 ``file_missing`` 标记
+        （只看文件在不在，不改状态），详情页可直接展示
+        “文件已删除，可重新下载”。
+        """
+        if reconcile_files:
+            self.reconcile_episode_files(int(drama_id))
         row = self.query_one(
             """SELECT d.*,
                 (SELECT COUNT(*) FROM episodes e WHERE e.drama_id=d.id AND e.state='done') AS done_ep,
@@ -2083,12 +2822,20 @@ class Database:
         data = self._drama_dict(row)
         data["tag_excluded"] = self.is_tag_excluded(drama_id)
         eps = [dict(e) for e in self.get_episodes(drama_id)]
+        missing_count = 0
         for e in eps:
             e["file_name"] = e["file_path"].replace("\\", "/").rsplit("/", 1)[-1] if e["file_path"] else ""
             if e.get("cover_path"):
                 e["thumb"] = f"/covers/episodes/{data.get('site_id')}_{e['ep']}.jpg"
             else:
                 e["thumb"] = ""
+            # file_missing 只看文件在不在，不改状态：即使 state 仍是 done，
+            # 文件不存在也要标出来，前端不要再显示“已下载”。
+            path = str(e.get("file_path") or "")
+            e["file_missing"] = bool(path and not os.path.isfile(path))
+            if e["file_missing"]:
+                missing_count += 1
+        data["missing_files"] = missing_count
         data["episodes"] = eps
         data["tags"] = self.tags_for_drama(drama_id)
         if data.get("is_duplicate") and data.get("duplicate_of"):
@@ -2223,7 +2970,7 @@ class Database:
                     f"CREATE TEMP VIEW {name} AS SELECT * FROM visible_dramas d "
                     f"WHERE d.id IN (SELECT drama_id FROM drama_modules WHERE module IN ({values}))"
                 )
-            self.conn.commit()
+            self._commit()
             self._scope_views.add(name)
         return name
 
@@ -2342,7 +3089,16 @@ class Database:
         except (OSError, ValueError, TypeError):
             pass
 
-    def stats(self, ttl: float = 2.0, group: str = "", include_groups: bool = True) -> dict:
+    def stats(self, ttl: float = 2.0, group: str = "", include_groups: bool = True,
+              reconcile_files: bool = False) -> dict:
+        """统计。``reconcile_files=True`` 时先抽查对账已下载文件（I04，
+        默认 False：统计是热路径，不在每次调用时全库 stat；维护任务 /
+        详情页显式调用时再对账）。
+        """
+        if reconcile_files:
+            # 抽查前 500 部有已下载文件的剧；对账会失效统计缓存，下面按 ttl=0 重算。
+            self.reconcile_episode_files(limit=500)
+            ttl = 0
         # 写真分区只有 photo_* 表，没有剧集；不要为了零行去扫 6 万条 dramas。
         if group == "photo":
             return {
@@ -2441,10 +3197,23 @@ class Database:
         episodes_done = int(episode_row["done"] or 0)
         episodes_total = int(episode_row["total"] or 0)
         storage = int(episode_row["bytes"] or 0)
-        active = int(self.query_one(
-            f"SELECT COUNT(*) n FROM tasks t JOIN {table} d ON d.id=t.drama_id "
-            "WHERE t.state IN ('queued','downloading')"
-        )["n"])
+        # I03：活跃任务数不走 visible_dramas——重复 / 被排除条目的任务
+        # 也在跑，必须计入；分区过滤只按模块（drama_modules），不按可见性。
+        if group:
+            _mods = modules_in_group(group)
+            if _mods:
+                _marks = ",".join("?" for _ in _mods)
+                active = int(self.query_one(
+                    "SELECT COUNT(*) n FROM tasks t WHERE t.state IN ('queued','downloading') "
+                    f"AND t.drama_id IN (SELECT drama_id FROM drama_modules WHERE module IN ({_marks}))",
+                    _mods,
+                )["n"])
+            else:
+                active = 0
+        else:
+            active = int(self.query_one(
+                "SELECT COUNT(*) n FROM tasks t WHERE t.state IN ('queued','downloading')"
+            )["n"])
         subscribed = int(self.query_one(
             f"SELECT COUNT(*) n FROM subscriptions s JOIN {table} d ON d.id=s.drama_id "
             "WHERE s.enabled=1"
@@ -2721,7 +3490,7 @@ class Database:
                 "UPDATE subtitle_jobs SET state='running', started_at=?, message='开始处理…' "
                 "WHERE id=? AND state='queued'", (now_str(), job_id),
             )
-            self.conn.commit()
+            self._commit()
             if cur.rowcount != 1:
                 return None
             return self.get_subtitle_job(job_id)
@@ -2789,6 +3558,7 @@ class Database:
             "running": data.get("running", 0),
             "done": data.get("done", 0),
             "failed": data.get("failed", 0),
+            "partial": data.get("partial", 0),
             "canceled": data.get("canceled", 0),
             "skipped": data.get("skipped", 0),
             "total": sum(data.values()),

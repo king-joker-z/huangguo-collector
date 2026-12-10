@@ -1,10 +1,10 @@
 """后台维护任务：单剧重采等长操作不再阻塞页面请求。"""
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -14,9 +14,15 @@ from .settings import Settings
 
 logger = logging.getLogger(__name__)
 
+# 维护任务只存内存时，满 100 条会按先进先出挤掉运行中的任务，任务中心
+# 里正在跑的任务凭空消失，重启后也全部丢失（I02）。改为存在数据库里：
+# 运行中 / 排队中的任务永不淘汰；超过上限时只删最旧的已完成/已失败记录。
+MAX_JOBS = 100
+_ACTIVE_STATES = ("queued", "running")
+
 
 class JobManager:
-    """轻量内存任务队列：最多保留 100 条，重启即清空。
+    """持久化维护任务队列：记录落库，重启后仍在，运行中的任务不会被淘汰。
 
     只承载“点一下等很久”的维护动作（目前是单剧重采）；下载/字幕/补图
     仍由各自的管理器负责，任务中心会把它们聚合到一起展示。
@@ -27,61 +33,154 @@ class JobManager:
         self.settings = settings
         self.scrapers = scrapers or {}
         self.lock = threading.RLock()
-        self.jobs: OrderedDict[int, dict] = OrderedDict()
-        self.seq = 0
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="maint-job")
+        self._ensure_table()
+        self._mark_interrupted()
+
+    # ------------------------------------------------------------ persistence
+    def _ensure_table(self) -> None:
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS maint_jobs("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, "
+            "title TEXT NOT NULL DEFAULT '', drama_id INTEGER NOT NULL DEFAULT 0, "
+            "state TEXT NOT NULL DEFAULT 'queued', progress INTEGER NOT NULL DEFAULT 0, "
+            "message TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', "
+            "logs TEXT NOT NULL DEFAULT '[]', result TEXT NOT NULL DEFAULT '{}', "
+            "created_at TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL DEFAULT '', "
+            "finished_at TEXT NOT NULL DEFAULT '')"
+        )
+
+    @staticmethod
+    def _row_to_job(row) -> dict:
+        job = dict(row)
+        try:
+            job["logs"] = json.loads(row["logs"] or "[]")
+        except (ValueError, TypeError):
+            job["logs"] = []
+        try:
+            job["result"] = json.loads(row["result"] or "{}")
+        except (ValueError, TypeError):
+            job["result"] = {}
+        return job
+
+    def _mark_interrupted(self) -> None:
+        """上次进程没跑完的任务：状态停在 running 是假象，记成 error 留档，
+        而不是悄悄消失或下次启动被当成还在跑。"""
+        rows = self.db.query(
+            "SELECT id FROM maint_jobs WHERE state IN ('queued','running')"
+        )
+        for row in rows:
+            self.db.execute(
+                "UPDATE maint_jobs SET state='error', error='进程重启前未完成', "
+                "message='进程重启前未完成', finished_at=? WHERE id=?",
+                (now_str(), int(row["id"])),
+            )
+        if rows:
+            logger.warning("维护任务 %d 条在进程重启前未完成，已标记中断", len(rows))
 
     def _new(self, kind: str, title: str, drama_id: int = 0, **extra: Any) -> dict:
         with self.lock:
-            self.seq += 1
-            job = {
-                "id": self.seq,
-                "kind": kind,
-                "title": title,
-                "drama_id": int(drama_id or 0),
-                "state": "queued",
-                "progress": 0,
-                "message": "排队中",
-                "error": "",
-                "logs": [],
-                "result": {},
-                "created_at": now_str(),
-                "started_at": "",
-                "finished_at": "",
+            cursor = self.db.execute(
+                "INSERT INTO maint_jobs(kind,title,drama_id,state,progress,message,"
+                "error,logs,result,created_at,started_at,finished_at) "
+                "VALUES(?,?,?,?,0,'排队中','','[]','{}',?,'','')",
+                (kind, title, int(drama_id or 0), "queued", now_str()),
+            )
+            job_id = int(cursor.lastrowid)
+            job = self.get(job_id) or {
+                "id": job_id, "kind": kind, "title": title,
+                "drama_id": int(drama_id or 0), "state": "queued", "progress": 0,
+                "message": "排队中", "error": "", "logs": [], "result": {},
+                "created_at": now_str(), "started_at": "", "finished_at": "",
             }
             job.update(extra)
-            self.jobs[self.seq] = job
-            while len(self.jobs) > 100:
-                self.jobs.popitem(last=False)
+            self._prune()
             return dict(job)
+
+    def _prune(self) -> None:
+        """只淘汰已完成/已失败的旧记录；运行中与排队中的任务永不淘汰，
+        哪怕总数超过上限——任务中心正在跑的任务不能消失。"""
+        with self.lock:
+            row = self.db.query_one("SELECT COUNT(*) AS n FROM maint_jobs")
+            total = int(row["n"] or 0) if row else 0
+            if total <= MAX_JOBS:
+                return
+            over = total - MAX_JOBS
+            stale = self.db.query(
+                "SELECT id FROM maint_jobs WHERE state IN ('done','error') "
+                "ORDER BY id ASC LIMIT ?",
+                (over,),
+            )
+            if not stale:
+                return
+            ids = [int(r["id"]) for r in stale]
+            placeholders = ",".join("?" for _ in ids)
+            self.db.execute(
+                f"DELETE FROM maint_jobs WHERE id IN ({placeholders})", ids
+            )
 
     def _log(self, job_id: int, message: str, level: str = "info") -> None:
         line = f"{time.strftime('%H:%M:%S')} {message}"
         with self.lock:
-            job = self.jobs.get(job_id)
+            job = self.get(job_id)
             if not job:
                 return
-            job["logs"].append({"at": now_str(), "level": level, "message": message})
-            job["logs"] = job["logs"][-200:]
-            job["message"] = message
+            logs = list(job.get("logs") or [])
+            logs.append({"at": now_str(), "level": level, "message": message})
+            self.db.execute(
+                "UPDATE maint_jobs SET logs=?, message=? WHERE id=?",
+                (json.dumps(logs[-200:], ensure_ascii=False), message, int(job_id)),
+            )
         (logger.warning if level == "error" else logger.info)("维护任务 #%s %s", job_id, line)
 
     def _update(self, job_id: int, **fields: Any) -> None:
+        if not fields:
+            return
+        columns = {
+            "state", "progress", "message", "error", "started_at", "finished_at",
+        }
+        sets: list[str] = []
+        params: list[Any] = []
+        result = fields.pop("result", None)
+        if result is not None:
+            sets.append("result=?")
+            params.append(json.dumps(result, ensure_ascii=False))
+        for key, value in fields.items():
+            if key in columns:
+                sets.append(f"{key}=?")
+                params.append(value)
+        if not sets:
+            return
         with self.lock:
-            job = self.jobs.get(job_id)
-            if job:
-                job.update(fields)
+            params.append(int(job_id))
+            self.db.execute(
+                f"UPDATE maint_jobs SET {', '.join(sets)} WHERE id=?", params
+            )
+            self._prune()
 
     def get(self, job_id: int) -> dict | None:
-        with self.lock:
-            job = self.jobs.get(int(job_id))
-            return dict(job) if job else None
+        row = self.db.query_one("SELECT * FROM maint_jobs WHERE id=?", (int(job_id),))
+        return self._row_to_job(row) if row else None
 
     def list(self, limit: int = 50, kind: str = "") -> list[dict]:
-        with self.lock:
-            rows = [dict(job) for job in reversed(self.jobs.values())
-                    if not kind or job.get("kind") == kind]
-        return rows[: max(1, min(int(limit or 50), 100))]
+        limit = max(1, min(int(limit or 50), 100))
+        if kind:
+            rows = self.db.query(
+                "SELECT * FROM maint_jobs WHERE kind=? ORDER BY id DESC LIMIT ?",
+                (kind, limit),
+            )
+        else:
+            rows = self.db.query(
+                "SELECT * FROM maint_jobs ORDER BY id DESC LIMIT ?", (limit,)
+            )
+        return [self._row_to_job(row) for row in rows]
+
+    def active(self) -> list[dict]:
+        """正在跑/排队的任务：任务中心用它判断“有没有进行中的维护任务”。"""
+        rows = self.db.query(
+            "SELECT * FROM maint_jobs WHERE state IN ('queued','running') ORDER BY id DESC"
+        )
+        return [self._row_to_job(row) for row in rows]
 
     def start_recollect(self, drama_id: int, force: bool = True) -> dict:
         row = self.db.get_drama(drama_id)

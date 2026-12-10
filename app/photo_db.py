@@ -399,6 +399,10 @@ class PhotoStore:
         return out[: int(limit)] if limit else out
 
     def replace_images(self, set_id: int, images: list[dict]) -> None:
+        # F06：详情解析出空图片列表时不替换已有图片记录（调用方同样会守住，
+        # 这里再兜底一次：空列表 == 没有新数据，不是“这套图没有图”）。
+        if not images:
+            return
         self.db.execute("DELETE FROM photo_images WHERE set_id=?", (set_id,))
         for index, image in enumerate(images, 1):
             url = str(image.get("url") or "").strip()

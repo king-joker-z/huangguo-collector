@@ -20,16 +20,17 @@ class ConcurrencySettingsTests(unittest.TestCase):
         self.db.conn.close()
         self.tmp.cleanup()
 
-    def test_group_scoped_concurrency_uses_max(self):
+    def test_group_scoped_concurrency_does_not_raise_global_pool(self):
+        # H06：下载线程池是全局的，只取全局并发设置；某分区调大不抬高全局池。
         self.settings.update({"concurrency": "2"})
         self.settings.update({"concurrency": "10"}, group="duanju")
         self.assertEqual(self.settings.get_max_int("concurrency", 2), 10)
         manager = DownloadManager(self.db, self.settings, None)
-        self.assertEqual(manager.configured_workers, 10)
+        self.assertEqual(manager.configured_workers, 2)
         self.assertEqual(manager.site_limit, 0)
 
     def test_concurrency_is_capped_at_16(self):
-        self.settings.update({"concurrency": "99"}, group="duanju")
+        self.settings.update({"concurrency": "99"})
         manager = DownloadManager(self.db, self.settings, None)
         self.assertEqual(manager.configured_workers, 16)
 

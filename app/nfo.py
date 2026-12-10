@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -60,12 +62,111 @@ def display_title(drama: dict) -> str:
     return str(drama.get("title_zh") or "").strip() or str(drama.get("title") or "").strip()
 
 
-def media_title(drama: dict) -> str:
+def media_title(drama: dict, unique: bool = False) -> str:
+    """展示标题。``unique=True`` 时追加条目唯一标识后缀（G01）。
+
+    默认不加后缀（老路径保持不变）；只有检测到同名冲突、或调用方明确要求
+    隔离时才加 ``[site_id]`` / ``[id]``，新路径只对新下载生效，旧文件不动。
+    """
     title = safe_name(display_title(drama) or "未命名")
     if drama.get("keep_separate"):
         suffix = safe_name(str(drama.get("site_id") or drama.get("source") or "独立版本"))
         title = f"{title} [{suffix}]"
+    elif unique:
+        uid = str(drama.get("site_id") or drama.get("id") or "").strip()
+        if uid:
+            title = f"{title} [{safe_name(uid)}]"
     return title
+
+
+def _drama_uid(drama: dict) -> str:
+    """条目唯一标识：site_id 优先，其次数据库 id（G01 冲突检测用）。"""
+    return str(drama.get("site_id") or drama.get("id") or "").strip()
+
+
+def _folder_uniqueids(folder: Path) -> set[str]:
+    """读目录里 NFO 的 <uniqueid>（剧集 tvshow.nfo / 电影同名 .nfo / 分集 NFO）。
+
+    分集 NFO 的 uniqueid 是 ``{site_id}-{ep}``，归一化时去掉尾部 -数字。
+    读不到/没有 NFO 时返回空集——无法确认归属时不判冲突（不误伤老目录）。
+    """
+    found: set[str] = set()
+    try:
+        names = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".nfo"]
+    except OSError:
+        return found
+    for path in names:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for match in re.finditer(r"<uniqueid[^>]*>([^<]+)</uniqueid>", text):
+            uid = match.group(1).strip()
+            if not uid:
+                continue
+            found.add(uid)
+            base = re.sub(r"-\d+$", "", uid)
+            if base != uid:
+                found.add(base)
+    return found
+
+
+_FOLDER_CONFLICT_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}
+_FOLDER_CONFLICT_TTL = 60.0
+_FOLDER_CONFLICT_LOCK = threading.Lock()
+
+
+def _invalidate_folder_conflict(folder: Path) -> None:
+    """本进程往某目录写了 NFO/海报/改名后，丢弃该目录的冲突判定缓存（G01）。
+
+    冲突判定按（目录，uid）缓存：同一目录、同一条目在短时间内反复查询
+    （如下载前算路径、写 NFO、补图扫描）只做一次文件系统检查；一旦本进程
+    往该目录写了东西，旧判定就失效，下次重新到磁盘上确认。
+    """
+    key = os.path.normcase(os.path.normpath(str(folder)))
+    with _FOLDER_CONFLICT_LOCK:
+        for cached in [k for k in _FOLDER_CONFLICT_CACHE if k[0] == key]:
+            _FOLDER_CONFLICT_CACHE.pop(cached, None)
+
+
+def _folder_has_conflict(folder: Path, uid: str) -> bool:
+    """目录是否已被另一个条目的 NFO 认领（G01）。
+
+    目录不存在、或其中没有任何带 uniqueid 的 NFO 时无法确认归属，返回 False
+    （不误伤老目录）。结果按（目录，uid）缓存 _FOLDER_CONFLICT_TTL 秒，
+    避免整库扫描时每部剧都重复 stat；写 NFO/海报/改名时会主动失效，
+    外部变化则靠 TTL 兜底。
+    """
+    key = (os.path.normcase(os.path.normpath(str(folder))), uid)
+    now = time.monotonic()
+    with _FOLDER_CONFLICT_LOCK:
+        hit = _FOLDER_CONFLICT_CACHE.get(key)
+        if hit is not None and now - hit[0] < _FOLDER_CONFLICT_TTL:
+            return hit[1]
+    conflict = False
+    if folder.is_dir():
+        owners = _folder_uniqueids(folder)
+        conflict = bool(owners) and uid not in owners
+    with _FOLDER_CONFLICT_LOCK:
+        if len(_FOLDER_CONFLICT_CACHE) > 10000:
+            _FOLDER_CONFLICT_CACHE.clear()
+        _FOLDER_CONFLICT_CACHE[key] = (now, conflict)
+    return conflict
+
+
+def _sanitize_template_value(value: str) -> str:
+    """模板占位值清洗（G02）：{site_id} 这类外部来源的值含 ../、斜杠时，
+    拆段后丢弃空段、"."、".."，剩余段用下划线拼起来，绝不形成子目录或逃逸。"""
+    text = str(value or "").replace("\\", "/")
+    parts = [part for part in text.split("/") if part not in ("", ".", "..")]
+    return "_".join(parts)
+
+
+def _sanitize_template(template: str) -> str:
+    """模板字面量清洗（G02）：丢弃绝对路径前缀与 ".."、"." 段，反斜杠当分隔符。"""
+    text = str(template or "").replace("\\", "/")
+    parts = [part for part in text.split("/") if part not in ("", ".", "..")]
+    return "/".join(parts)
 
 
 def folder_actor(drama: dict) -> str:
@@ -85,10 +186,18 @@ def folder_actor(drama: dict) -> str:
     return safe_name(author) if author else ""
 
 
-def show_folder(settings: Settings, drama: dict) -> Path:
+def show_folder(settings: Settings, drama: dict, unique: bool | None = None) -> Path:
+    """剧集/电影落盘目录。
+
+    G01：目录名默认仍是“标题（年份）”（老路径不变）；但如果目标目录已存在
+    且其中 NFO 的 uniqueid 属于另一个条目（同名同年不同来源/重复版本），就
+    自动改用带 ``[site_id]`` 后缀的目录，避免后下载的覆盖先下载的。
+    ``unique=True`` 强制加后缀，``unique=False`` 强制不加。
+    G02：模板字面量与 {site_id} 先清洗，落盘路径最终校验必须在下载根目录内，
+    否则回退默认模板。
+    """
     module_label = MODULES.get(drama.get("module", ""), {}).get("label", drama.get("module", ""))
     group = module_group(str(drama.get("module") or ""))
-    title = media_title(drama)
     year = drama_year(drama)
     default_tpl = "{module}/{title} ({year})"
     template = settings.get("folder_template", group=group) or default_tpl
@@ -103,19 +212,42 @@ def show_folder(settings: Settings, drama: dict) -> Path:
     if "{actor}" in template and not actor:
         # 无演员信息时去掉该段，避免空目录
         template = template.replace("{actor}/", "").replace("/{actor}", "")
-    try:
-        rel = template.format(
-            module=module_label,
-            title=title,
-            year=year or "",
-            site_id=drama.get("site_id", ""),
-            actor=actor,
-        )
-    except (KeyError, ValueError):
-        rel = f"{module_label}/{title} ({year})" if year else f"{module_label}/{title}"
-    rel = re.sub(r"\(\s*\)", "", rel)
-    rel = re.sub(r"[\\/]+", "/", rel)
-    return settings.root_for(group) / rel.strip("/ ")
+    template = _sanitize_template(template) or default_tpl
+
+    def build(title: str) -> Path:
+        try:
+            rel = template.format(
+                module=module_label,
+                title=title,
+                year=year or "",
+                site_id=_sanitize_template_value(drama.get("site_id", "")),
+                actor=actor,
+            )
+        except (KeyError, ValueError):
+            rel = f"{module_label}/{title} ({year})" if year else f"{module_label}/{title}"
+        rel = re.sub(r"\(\s*\)", "", rel)
+        rel = re.sub(r"[\\/]+", "/", rel)
+        # 纵深防御：再丢弃一次 ".." 段，落盘路径必须在下载根目录内。
+        rel = "/".join(part for part in rel.split("/") if part not in ("", ".", ".."))
+        root = settings.root_for(group)
+        candidate = root / rel.strip("/ ") if rel.strip("/ ") else root
+        if not _inside(candidate, root):
+            fallback = f"{module_label}/{title} ({year})" if year else f"{module_label}/{title}"
+            candidate = root / fallback
+        return candidate
+
+    title = media_title(drama)
+    folder = build(title)
+    uid = _drama_uid(drama)
+    if unique is True:
+        folder = build(media_title(drama, unique=True))
+    elif unique is not False and uid and _folder_has_conflict(folder, uid):
+        # 目录已存在且 NFO 证明它属于另一个条目 → 换带唯一后缀的目录。
+        old_folder = folder
+        folder = build(media_title(drama, unique=True))
+        logger.warning("落盘冲突：%s 已属于其它条目，改用带唯一后缀的目录 %s",
+                       old_folder, folder)
+    return folder
 
 
 def is_movie(drama: dict) -> bool:
@@ -144,20 +276,38 @@ def episode_basename(drama: dict, ep: int, width: int = 2) -> str:
 def episode_path(settings: Settings, drama: dict, ep: int) -> Path:
     if is_movie(drama):
         return show_folder(settings, drama) / (movie_basename(drama) + ".mp4")
-    return season_folder(settings, drama) / (episode_basename(drama, ep) + ".mp4")
+    path = season_folder(settings, drama) / (episode_basename(drama, ep) + ".mp4")
+    # G01：目标文件已存在时，用同名分集 NFO 的 uniqueid 确认归属——属于
+    # 另一个条目时改用带 [site_id] 后缀的文件名，绝不覆盖别人的文件。
+    uid = _drama_uid(drama)
+    if uid and path.is_file():
+        nfo_path = path.with_suffix(".nfo")
+        owners: set[str] = set()
+        try:
+            text = nfo_path.read_text(encoding="utf-8", errors="replace")
+            owners = {m.group(1).strip() for m in
+                      re.finditer(r"<uniqueid[^>]*>([^<]+)</uniqueid>", text)}
+        except OSError:
+            owners = set()
+        if owners and f"{uid}-{int(ep)}" not in owners and uid not in owners:
+            unique_base = f"{media_title(drama, unique=True)} - S01E{int(ep):02d}"
+            path = path.parent / (unique_base + ".mp4")
+    return path
 
 
 def episode_nfo_path(settings: Settings, drama: dict, ep: int) -> Path:
     if is_movie(drama):
         # 电影模式：NFO 与视频同名（Emby 电影惯例），不再用 movie.nfo
         return show_folder(settings, drama) / (movie_basename(drama) + ".nfo")
-    return season_folder(settings, drama) / (episode_basename(drama, ep) + ".nfo")
+    # 与 episode_path 同 stem：G01 冲突改名时 NFO 跟着视频走，不错位。
+    return episode_path(settings, drama, ep).with_suffix(".nfo")
 
 
 def episode_thumb_path(settings: Settings, drama: dict, ep: int) -> Path:
     if is_movie(drama):
         return show_folder(settings, drama) / (movie_basename(drama) + "-thumb.jpg")
-    return season_folder(settings, drama) / (episode_basename(drama, ep) + "-thumb.jpg")
+    video = episode_path(settings, drama, ep)
+    return video.with_name(video.stem + "-thumb.jpg")
 
 
 def _poster_source(settings: Settings, drama: dict) -> Path | None:
@@ -311,6 +461,7 @@ def _write_movie_nfo(settings: Settings, drama: dict, folder: Path) -> Path:
     ]
     path = folder / (movie_basename(drama) + ".nfo")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _invalidate_folder_conflict(folder)
     # 旧版本用 movie.nfo 命名：写新文件时顺手清理，避免 Emby 双重识别
     legacy = folder / "movie.nfo"
     if legacy.exists() and legacy != path:
@@ -319,6 +470,27 @@ def _write_movie_nfo(settings: Settings, drama: dict, folder: Path) -> Path:
         except OSError:
             pass
     return path
+
+
+def show_status(drama: dict, total: int) -> str:
+    """剧集状态（G05）：区分已完结/连载，不再“有分集就恒为 Continuing”。
+
+    优先级：站点状态文本里的完结信号 > 连载/更新信号 > 分集已齐（total_ep
+    已知且已到齐）> 默认 Continuing（未知时不断言已完结）。
+    """
+    text = str(drama.get("status_text") or "")
+    if (any(key in text for key in ("完结", "全集", "已完结", "完结了"))
+            or re.search(r"全\d+\s*集", text)):
+        return "Ended"
+    if any(key in text for key in ("更新", "连载", "追更")):
+        return "Continuing"
+    try:
+        total_ep = int(drama.get("total_ep") or 0)
+    except (TypeError, ValueError):
+        total_ep = 0
+    if total_ep > 0 and total and total >= total_ep:
+        return "Ended"
+    return "Continuing"
 
 
 def write_show_nfo(settings: Settings, drama: dict, episodes: list[dict]) -> Path | None:
@@ -339,7 +511,7 @@ def write_show_nfo(settings: Settings, drama: dict, episodes: list[dict]) -> Pat
     # 没有简介时用标题兜底（影视类站点常见）。
     plot_text = str(drama.get("description") or "").strip() or display_title(drama)
     plot = escape(plot_text)
-    status = "Continuing" if "更新" in str(drama.get("status_text") or "") or total else "Ended"
+    status = show_status(drama, total)
     rating = float(drama.get("score") or 0)
     unique = escape(str(drama.get("site_id") or ""))
     actors = _prepare_actors(folder, drama)
@@ -381,6 +553,7 @@ def write_show_nfo(settings: Settings, drama: dict, episodes: list[dict]) -> Pat
     ]
     path = folder / "tvshow.nfo"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _invalidate_folder_conflict(folder)
     return path
 
 
@@ -417,6 +590,7 @@ def write_episode_nfo(settings: Settings, drama: dict, ep: dict) -> Path | None:
     ]
     path = episode_nfo_path(settings, drama, number)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _invalidate_folder_conflict(folder.parent)
     return path
 
 
@@ -484,7 +658,9 @@ def write_art(settings: Settings, drama: dict, force: bool = False) -> None:
                 shutil.copyfile(cover, poster)
             except OSError:
                 pass
-    if not force and not settings.get_bool("write_fanart", True, group=module_group(str(drama.get("module") or ""))):
+    # G05：fanart 开关强制重建时也要尊重——关掉时不重新生成 fanart，
+    # force 只影响 poster（poster 是海报本体，不受 write_fanart 管）。
+    if not settings.get_bool("write_fanart", True, group=module_group(str(drama.get("module") or ""))):
         return
     fanart = folder / "fanart.jpg"
     if fanart.exists() and not force:
@@ -495,6 +671,7 @@ def write_art(settings: Settings, drama: dict, force: bool = False) -> None:
         shutil.copyfile(source, fanart)
     except OSError:
         pass
+    _invalidate_folder_conflict(folder)
 
 
 def prepare_show(settings: Settings, drama: dict, episodes: list[dict]) -> Path:
@@ -612,6 +789,49 @@ def _move_dir(old: Path, new: Path) -> None:
         logger.warning("同步改名失败 %s → %s：%s", old, new, exc)
 
 
+def _episode_nfo_belongs_to(target: Path, drama: dict, ep: int) -> bool:
+    """目标文件同名分集 NFO 的 uniqueid 是否属于当前条目这一集（G04）。
+
+    没有 NFO 或读不到 uniqueid 时返回 False——无法确认归属就当作不属于，
+    宁可跳过也不删文件。
+    """
+    uid = _drama_uid(drama)
+    if not uid:
+        return False
+    try:
+        text = target.with_suffix(".nfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    owners = {m.group(1).strip() for m in
+              re.finditer(r"<uniqueid[^>]*>([^<]+)</uniqueid>", text)}
+    return f"{uid}-{int(ep)}" in owners or uid in owners
+
+
+def find_orphans(settings: Settings, drama: dict, episodes: list[dict]) -> list[dict]:
+    """G03：找出因标题/年份/模板变化而留在旧位置的文件（孤儿文件）。
+
+    以分集 file_path 推导旧目录，与当前 show_folder 对比：旧目录仍存在且
+    里面还有文件时逐个列出。只报告、不删除——由调用方在任务中心提示，
+    用户决定手动清理或迁移。
+    """
+    done = [
+        ep for ep in episodes
+        if ep.get("state") == "done" and str(ep.get("file_path") or "")
+    ]
+    if not done:
+        return []
+    target_folder = show_folder(settings, drama)
+    first = Path(str(done[0]["file_path"]))
+    old_folder = first.parent if is_movie(drama) else first.parent.parent
+    if _same_path(old_folder, target_folder) or not old_folder.is_dir():
+        return []
+    return [
+        {"path": str(path),
+         "reason": f"旧目录 {old_folder} 未随标题/模板迁移至 {target_folder}"}
+        for path in sorted(old_folder.rglob("*")) if path.is_file()
+    ]
+
+
 def relayout_title(settings: Settings, drama: dict, episodes: list[dict]) -> list[dict]:
     """按当前标题（含译名）把已下载的目录与文件改名到位。
 
@@ -641,6 +861,18 @@ def relayout_title(settings: Settings, drama: dict, episodes: list[dict]) -> lis
         logger.warning("同步改名：新目录位于旧目录内部，跳过 id=%s", drama.get("id"))
         return []
     _move_dir(old_folder, target_folder)
+    _invalidate_folder_conflict(old_folder)
+    _invalidate_folder_conflict(target_folder)
+    # G03：目录整体搬完后旧目录若还剩文件（目标已存在同名文件导致跳过），
+    # 这些就是孤儿文件——记下来提示，不静默丢弃。
+    if not _same_path(old_folder, target_folder) and old_folder.is_dir():
+        leftovers = [p for p in old_folder.rglob("*") if p.is_file()]
+        if leftovers:
+            logger.warning(
+                "同步改名：旧目录 %s 仍有 %d 个文件未迁移（目标已存在同名文件）: %s",
+                old_folder, len(leftovers),
+                "、".join(str(p) for p in leftovers[:5]),
+            )
     target_folder.mkdir(parents=True, exist_ok=True)
     updates: list[dict] = []
     for ep, old in sources.items():
@@ -648,23 +880,53 @@ def relayout_title(settings: Settings, drama: dict, episodes: list[dict]) -> lis
             target = episode_path(settings, drama, ep)
             target.parent.mkdir(parents=True, exist_ok=True)
             candidate = target.parent / old.name
-            if candidate.exists() and not _same_path(candidate, target):
-                if target.exists():
-                    candidate.unlink(missing_ok=True)
-                else:
-                    candidate.rename(target)
+            final: Path | None = None
+            if _same_path(candidate, target):
+                final = target
+            elif candidate.exists() and target.exists():
+                # G04：目标已存在时绝不直接删除旧名文件。先确认目标是否属于
+                # 当前条目：同名分集 NFO 的 uniqueid 对得上才算属于当前条目；
+                # 对不上（或没有 NFO 可确认）时跳过这一集并告警，保留旧文件，
+                # 数据库指回旧文件实际所在位置（新目录下的旧名）。
+                belongs = _episode_nfo_belongs_to(target, drama, ep)
+                logger.warning(
+                    "同步改名：目标已存在，保留旧文件 id=%s ep=%s 旧=%s 目标=%s"
+                    "（目标%s属于当前条目）",
+                    drama.get("id"), ep, candidate, target,
+                    "" if belongs else "不",
+                )
+                updates.append({
+                    "ep": ep,
+                    "path": str(candidate),
+                    "size": candidate.stat().st_size,
+                    "warning": f"目标已存在，保留旧文件：{target.name}",
+                })
+                continue
+            elif candidate.exists():
+                candidate.rename(target)
+                final = target
+            elif target.exists():
+                # 文件已在目标位置（之前同步过一半），直接认领。
+                final = target
+            else:
+                logger.warning("同步改名：找不到旧文件 id=%s ep=%s path=%s",
+                               drama.get("id"), ep, old)
+                continue
             old_stem = Path(old.name).stem
             # 缩略图跟着新基名走，避免丢图；NFO 直接删掉由调用方按新名重写
             thumb_old = target.parent / f"{old_stem}-thumb.jpg"
             thumb_new = target.parent / f"{target.stem}-thumb.jpg"
             if thumb_old.exists() and not _same_path(thumb_old, thumb_new) and not thumb_new.exists():
                 thumb_old.rename(thumb_new)
-            (target.parent / f"{old_stem}.nfo").unlink(missing_ok=True)
-            if target.exists():
+            if old_stem != target.stem:
+                # 文件确实改名（或本就已在目标位置）后，旧基名 NFO 作废；
+                # G04 保留旧文件的分支已在上面 continue，不会走到这里删 NFO。
+                (target.parent / f"{old_stem}.nfo").unlink(missing_ok=True)
+            if final is not None and final.exists():
                 updates.append({
                     "ep": ep,
-                    "path": str(target),
-                    "size": target.stat().st_size,
+                    "path": str(final),
+                    "size": final.stat().st_size,
                 })
         except OSError as exc:
             # 视频被播放器占用 / 权限不足时只跳过这一集，不影响其他集

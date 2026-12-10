@@ -1,11 +1,13 @@
-"""字幕流水线：抽出视频内嵌字幕（没有就语音识别）→ 大模型译成中文 → 只留 .zh.srt。
+"""字幕流水线：抽出视频内嵌字幕（没有就语音识别）→ 大模型译成中文 → 只写 .zh.srt。
 
 设计要点：
 - 队列落库（subtitle_jobs），进程重启不丢；失败可重试，可取消，可暂停。
 - 翻译按句批量走 OpenAI 兼容接口，带限流退避、超时重试、长度截断自动拆分、
   回显（模型偷懒照抄原文）检测与单独重翻、跨集译文缓存（subtitle_tm）。
 - 进度写到任务行（stage / done_cues / total_cues / message），前端轮询即可。
-- 每条影片只保留一个字幕文件：``<视频同名>.zh.srt``，抽出来的原字幕都在临时目录，用完删除。
+- 每条影片只写一个字幕文件：``<视频同名>.zh.srt``，其它语言字幕一律不动；
+  抽出来的原字幕都在临时目录，用完删除。
+- 部分句子翻译失败时任务判 partial/failed（不是 done），可重试补翻。
 """
 from __future__ import annotations
 
@@ -1342,6 +1344,12 @@ class SubtitleManager:
         self.threads: list[threading.Thread] = []
         self.currents: set[int] = set()
         self.fail_streak = 0
+        # E01：强制重做的集（(drama_id, ep)）。_process 见到它就跳过“字幕已存在”
+        # 捷径、真正重新生成；处理开始即消费掉，避免之后非强制的同集任务误用。
+        self._force_pairs: set[tuple[int, int]] = set()
+        # E05：大模型/ASR 就绪状态的上一次观测。False→True 跃变时自动把配置类
+        # skipped 任务重排入队；构造时已就绪则不在启动时误触。
+        self._config_ready_seen: bool | None = None
         if autostart:
             self.start()
 
@@ -1362,6 +1370,13 @@ class SubtitleManager:
             return
         self.stop_event.clear()
         self.db.requeue_running_subtitles()
+        self._config_ready_seen = self._any_engine_ready()
+        # E05：启动时配置已就绪，说明用户在停机期间配好了接口——把之前因“未配置”
+        # 落为 skipped 的任务自动恢复入队（无人声的 skipped 不动）。
+        if self._config_ready_seen:
+            recovered = self.retry_config_skipped()
+            if recovered:
+                logger.info("字幕队列启动：配置已就绪，自动恢复 %d 条配置类跳过任务", recovered)
         count = self._worker_count()
         self.threads = [
             threading.Thread(target=self._loop, name=f"subtitles-{i + 1}", daemon=True)
@@ -1382,6 +1397,40 @@ class SubtitleManager:
     def resume(self) -> None:
         self.paused.clear()
         self.paused_reason = ""
+        # E05：手动“继续队列”也是配好配置后的恢复入口：只重排配置类 skipped，
+        # 不重跑已判定无人声的 skipped。
+        recovered = self.retry_config_skipped()
+        if recovered:
+            logger.info("字幕队列继续：恢复 %d 条配置类跳过任务", recovered)
+
+    def _any_engine_ready(self) -> bool:
+        """任一字幕引擎就绪（大模型或语音识别）：E05 自动恢复的判断口径。"""
+        try:
+            return bool(self.translator.ready() or self.translator.asr_ready())
+        except Exception:
+            return False
+
+    def retry_config_skipped(self) -> int:
+        """重排配置类 skipped 任务（E05）。
+
+        只动 state='skipped' 且 error 不是 'nospeech' 的任务；无人声判定
+        （error='nospeech'）的 skipped 不会被重跑。
+        """
+        cur = self.db.execute(
+            """UPDATE subtitle_jobs SET state='queued',stage='',message='配置已就绪，重新排队',
+               error='',updated_at=? WHERE state='skipped' AND error<>'nospeech'""",
+            (now_str(),),
+        )
+        return int(cur.rowcount or 0)
+
+    def _maybe_recover_config_skipped(self) -> None:
+        """队列空闲时检查配置就绪跃变：False→True 时自动恢复配置类 skipped。"""
+        ready = self._any_engine_ready()
+        if ready and self._config_ready_seen is False:
+            recovered = self.retry_config_skipped()
+            if recovered:
+                logger.info("字幕配置已就绪，自动恢复 %d 条配置类跳过任务", recovered)
+        self._config_ready_seen = ready
 
     def status(self) -> dict:
         counts = self.db.subtitle_counts()
@@ -1426,6 +1475,10 @@ class SubtitleManager:
             force=force or not zh_subtitle_path(path).exists(),
         )
         if queued:
+            if force:
+                # E01：记下这集是强制重做，_process 见到它就不走“字幕已存在”捷径。
+                with self.lock:
+                    self._force_pairs.add((int(drama_id), int(ep)))
             logger.info("字幕入队 %s（剧集 %s 第 %s 集%s）", path.name, drama_id, ep,
                         "，强制重做" if force else "")
         return queued
@@ -1448,6 +1501,12 @@ class SubtitleManager:
             seen_paths.add(path)
             items.append((int(row["drama_id"]), int(row["ep"]), path))
         queued = self.db.enqueue_subtitle_jobs(items)
+        if force:
+            # E01：批量强制重做也要让 _process 真正重做，而不是见 .zh.srt 就 done。
+            with self.lock:
+                self._force_pairs.update(
+                    (int(drama_id), int(ep)) for drama_id, ep, _ in items
+                )
         logger.info("字幕批量入队 %s 条（候选 %s 条）", queued, len(items))
         message = f"已加入字幕队列 {queued} 条"
         if not self.translator.ready():
@@ -1470,6 +1529,9 @@ class SubtitleManager:
         rows = [dict(row) for row in self.db.query(sql, params)]
         busy = self.db.subtitle_job_pairs(["queued", "running"])
         nospeech = set() if force else self.db.subtitle_nospeech_pairs()
+        # E04：部分失败（partial）/失败（failed）的集即使已有 .zh.srt 也要能再入队
+        # 补翻——那个文件是不完整的，不能当作“已处理”挡住重试。
+        recoverable = self.db.subtitle_job_pairs(["partial", "failed"])
         dir_files: dict[str, set[str]] = {}
         out = []
         for row in rows:
@@ -1482,7 +1544,8 @@ class SubtitleManager:
             # 是最容易把接口拖到超时的地方（每集两次网络文件系统调用）。
             if names is None or video.name not in names:
                 continue
-            if (video.stem + ".zh.srt") in names:
+            # E01：force 时不跳过已有 .zh.srt 的集；E04：partial/failed 的集同理。
+            if (video.stem + ".zh.srt") in names and not force and pair not in recoverable:
                 continue
             out.append(row)
         return out
@@ -1507,10 +1570,81 @@ class SubtitleManager:
 
     # ------------------------------------------------------------------ 控制
     def cancel(self, job_id: int) -> bool:
+        # E02：已失败/已跳过的任务点取消，不要把失败记录改成已取消（保留原失败原因）；
+        # 已完成/已取消的同样不动。只取消排队中/运行中的任务。
+        row = self.db.get_subtitle_job(int(job_id))
+        if not row:
+            return False
+        if str(row["state"]) in ("done", "canceled", "failed", "skipped"):
+            return False
         return self.db.cancel_subtitle_job(int(job_id))
 
     def retry(self, job_id: int | None = None) -> int:
-        return self.db.retry_subtitle_jobs(job_id)
+        """重试入口（E05）。
+
+        - 指定 job_id：显式重试这一条（任何终态都可重试，包括无人声 skipped，
+          因为这是用户对单条任务的明确操作）；partial/failed 的重跑记为强制，
+          避免 _process 见已有 .zh.srt 就直接 done。
+        - 不指定：批量重试 failed/canceled/partial，以及配置类 skipped；
+          已判定无人声的 skipped（error='nospeech'）不重跑。
+        """
+        if job_id is not None:
+            row = self.db.get_subtitle_job(int(job_id))
+            if not row:
+                return 0
+            if str(row["state"]) in ("queued", "running", "done"):
+                return 0
+            if str(row["state"]) == "partial":
+                # db.retry_subtitle_jobs 只认 failed/canceled/skipped，partial 要自己排队。
+                cur = self.db.execute(
+                    """UPDATE subtitle_jobs SET state='queued',stage='',message='重试排队中',
+                       error='',updated_at=? WHERE id=? AND state='partial'""",
+                    (now_str(), int(job_id)),
+                )
+                count = int(cur.rowcount or 0)
+            else:
+                count = self.db.retry_subtitle_jobs(int(job_id))
+            if count:
+                with self.lock:
+                    self._force_pairs.add((int(row["drama_id"]), int(row["ep"])))
+            return count
+        with self.lock:
+            recoverable = self.db.subtitle_job_pairs(["partial", "failed"])
+            self._force_pairs.update(recoverable)
+        cur = self.db.execute(
+            """UPDATE subtitle_jobs SET state='queued',stage='',message='重试排队中',
+               error='',updated_at=? WHERE state IN ('failed','canceled','partial')
+               OR (state='skipped' AND error<>'nospeech')""",
+            (now_str(),),
+        )
+        return int(cur.rowcount or 0)
+
+    # ------------------------------------------------------- 内嵌中文字幕快查
+    @staticmethod
+    def has_embedded_chinese(video: Path) -> bool:
+        """视频是否自带可抽成文本的中文字幕轨（E04）。
+
+        供下载完成自动入队使用：不要先以“大模型未就绪”整集跳过——自带中文轨
+        的视频即使没配大模型也能直接抽取成 .zh.srt。
+        """
+        video = Path(video)
+        if not video.is_file():
+            return False
+        for stream in list_subtitle_streams(video):
+            if str(stream.get("language") or "").lower() not in (
+                    "zh", "chi", "zho", "chs", "cht"):
+                continue
+            with tempfile.TemporaryDirectory(prefix="sub_probe_zh_") as tmp:
+                target = Path(tmp) / "probe.srt"
+                if not extract_stream(video, int(stream["index"]), target):
+                    continue
+                try:
+                    cues = parse_srt(target.read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    continue
+                if any(is_chinese(cue.text) for cue in cues):
+                    return True
+        return False
 
     # ------------------------------------------------------------------- 主循环
     def _loop(self) -> None:
@@ -1520,6 +1654,8 @@ class SubtitleManager:
                 continue
             job = self.db.claim_next_subtitle_job()
             if not job:
+                # E05：空闲时检查配置就绪跃变，配好后自动恢复配置类 skipped。
+                self._maybe_recover_config_skipped()
                 self.stop_event.wait(3)
                 continue
             with self.lock:
@@ -1527,33 +1663,35 @@ class SubtitleManager:
             try:
                 self._process(dict(job))
             except CanceledError:
-                self.db.update_subtitle_job(int(job["id"]), state="canceled",
-                                            message="已取消", finished_at=now_str())
+                # E02：只在任务仍是活动状态时才落为已取消；已经 done/failed/skipped
+                # 的不要被取消覆盖（例如取消点在失败落库之后）。
+                self._mark_terminal_if_active(
+                    int(job["id"]), "canceled", message="已取消", finished_at=now_str())
             except SubtitleError as exc:
                 if exc.kind == "empty":
                     # 无人声/纯音乐不是失败，标跳过；普通入队不再反复抓它
-                    self.db.update_subtitle_job(
-                        int(job["id"]), state="skipped", stage="",
+                    if self._mark_terminal_if_active(
+                        int(job["id"]), "skipped", stage="",
                         message=str(exc)[:300], error="nospeech", finished_at=now_str(),
-                    )
-                    logger.info("字幕跳过 id=%s：%s", job["id"], exc)
+                    ):
+                        logger.info("字幕跳过 id=%s：%s", job["id"], exc)
                     continue
                 state = "skipped" if exc.kind == "config" and "未配置" in str(exc) else "failed"
-                self.db.update_subtitle_job(
-                    int(job["id"]), state=state, stage="",
+                if self._mark_terminal_if_active(
+                    int(job["id"]), state, stage="",
                     message=str(exc)[:300], error=str(exc)[:500], finished_at=now_str(),
-                )
-                logger.warning("字幕任务失败 id=%s：%s", job["id"], exc)
-                if exc.kind == "config":
-                    self.pause(str(exc)[:80])
-                elif exc.kind == "rate_limit":
+                ):
+                    logger.warning("字幕任务失败 id=%s：%s", job["id"], exc)
+                # E05：配置类失败只落为 skipped，不再暂停整个队列——配好配置后
+                # 这些任务由 resume()/空闲自动恢复重新入队。
+                if exc.kind == "rate_limit":
                     self.fail_streak += 1
                     if self.fail_streak >= 3:
                         self.pause("连续 3 个字幕任务被限流/网络失败，队列已自动暂停，"
                                    "检查接口后可点「继续队列」")
             except Exception as exc:
-                self.db.update_subtitle_job(
-                    int(job["id"]), state="failed", stage="",
+                self._mark_terminal_if_active(
+                    int(job["id"]), "failed", stage="",
                     message=f"异常：{exc}"[:300], error=str(exc)[:500], finished_at=now_str(),
                 )
                 logger.exception("字幕任务异常 id=%s", job["id"])
@@ -1565,11 +1703,53 @@ class SubtitleManager:
                     with self.lock:
                         self.fail_streak = 0
 
+    def _mark_terminal_if_active(self, job_id: int, state: str, **fields) -> bool:
+        """终态落库前复核：任务已是 done/canceled 时不覆盖（E02）。
+
+        取消与失败/完成是竞态：取消点得稍晚，worker 的失败落库不能把“已取消”
+        改回失败；反过来失败已落库，取消也不能把它改成已取消。
+        """
+        row = self.db.get_subtitle_job(int(job_id))
+        if not row:
+            return False
+        if str(row["state"]) in ("done", "canceled"):
+            return False
+        self.db.update_subtitle_job(int(job_id), state=state, **fields)
+        return True
+
     def _canceled(self, job_id: int) -> bool:
         if self.stop_event.is_set():
             return True
         row = self.db.get_subtitle_job(job_id)
         return not row or str(row["state"]) == "canceled"
+
+    @staticmethod
+    def _needs_translation(cues: list[Cue]) -> bool:
+        """这批字幕里有没有需要翻译的句子（E04 内嵌中文快 path 的判断口径）。"""
+        for cue in cues:
+            body = plain_text(cue.text)
+            if has_letters(body) and not is_chinese(body):
+                return True
+        return False
+
+    def _write_zh_srt(self, video: Path, cues: list[Cue], job_id: int) -> Path:
+        """原子写 .zh.srt。
+
+        E02：写文件前、写文件后都检查取消标志；取消后不再写文件，状态也不许
+        再翻成 done（已原子落盘的文件本身是完整可用的，留在磁盘上，不删除）。
+        E03：只写自己的 .zh.srt，绝不动其它语言字幕文件。
+        """
+        if self._canceled(job_id):
+            raise CanceledError()
+        target = zh_subtitle_path(video)
+        temp_out = target.with_suffix(".srt.tmp")
+        temp_out.write_text(format_srt(cues), encoding="utf-8")
+        os.replace(temp_out, target)
+        if self._canceled(job_id):
+            raise CanceledError()
+        if not target.exists() or target.stat().st_size <= 20:
+            raise SubtitleError(f"中文字幕没写成功：{target}", "other")
+        return target
 
     def _process(self, job: dict) -> None:
         job_id = int(job["id"])
@@ -1579,15 +1759,21 @@ class SubtitleManager:
         current = self.db.get_subtitle_job(job_id)
         if current is None or str(current["state"]) == "canceled":
             raise CanceledError()
+        # E01：这集是强制重做（或 partial/failed 重试）时，处理开始即消费掉标记，
+        # 后面不走“字幕已存在”捷径，真正重新生成。
+        with self.lock:
+            force = (drama_id, ep) in self._force_pairs
+            self._force_pairs.discard((drama_id, ep))
         self.db.update_subtitle_job(
             job_id, state="running", stage="probe", message="检查字幕流…",
             started_at=now_str(), error="",
         )
         if not video.is_file():
             raise SubtitleError(f"视频文件不存在：{video}", "other")
-        # 幂等保护：字幕已经在了就别再识别一遍（重复入队/多个入口重复触发都挡住）
+        # 幂等保护：字幕已经在了就别再识别一遍（重复入队/多个入口重复触发都挡住）；
+        # 但强制重做时不走这条捷径（E01）。
         existing = zh_subtitle_path(video)
-        if existing.exists() and existing.stat().st_size > 20:
+        if existing.exists() and existing.stat().st_size > 20 and not force:
             self.db.update_subtitle_job(
                 job_id, state="done", stage="", out_path=str(existing),
                 message="已存在中文字幕，跳过重复处理", finished_at=now_str(),
@@ -1644,6 +1830,26 @@ class SubtitleManager:
             if self._canceled(job_id):
                 raise CanceledError()
 
+            if not self._needs_translation(cues):
+                # E04：内嵌字幕已经是中文，直接抽取写出，不经过大模型/翻译引擎——
+                # 未配大模型时这条路也照样走通，不会被“大模型未就绪”整集跳过。
+                for pos, cue in enumerate(cues, start=1):
+                    cue.index = pos
+                    cue.target = plain_text(cue.text)
+                    cue.status = "skipped"
+                target = self._write_zh_srt(video, cues, job_id)
+                if self._canceled(job_id):
+                    raise CanceledError()
+                self.db.update_subtitle_job(
+                    job_id, state="done", stage="", out_path=str(target),
+                    done_cues=len(cues), total_cues=len(cues),
+                    message=f"完成：内嵌中文字幕，直接抽取 {len(cues)} 句（{source_kind}）",
+                    finished_at=now_str(),
+                )
+                logger.info("字幕完成 %s：内嵌中文字幕直接抽取 %d 句",
+                            video.name, len(cues))
+                return
+
             total = len(cues)
             self.db.update_subtitle_job(
                 job_id, stage="translate", total_cues=total, done_cues=0,
@@ -1673,29 +1879,33 @@ class SubtitleManager:
                 raise CanceledError()
 
             self.db.update_subtitle_job(job_id, stage="write", message="写入中文字幕…")
-            target = zh_subtitle_path(video)
-            temp_out = target.with_suffix(".srt.tmp")
-            temp_out.write_text(format_srt(cues), encoding="utf-8")
-            os.replace(temp_out, target)
+            target = self._write_zh_srt(video, cues, job_id)
             part.unlink(missing_ok=True)
-            if not target.exists() or target.stat().st_size <= 20:
-                raise SubtitleError(f"中文字幕没写成功：{target}", "other")
-            # 只保留中文字幕：清掉同名的其它语言字幕（自己抽的临时文件在 tempdir，已随目录删除）
-            stem = video.with_suffix("")
-            for sibling in stem.parent.glob(stem.name + ".*.srt"):
-                if sibling.name.endswith(".zh.srt") or sibling == target:
-                    continue
-                suffix = sibling.name[len(stem.name):]
-                if re.fullmatch(r"\.[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?\.srt", suffix):
-                    try:
-                        sibling.unlink()
-                    except OSError:
-                        pass
+            # E03：其它语言字幕（.en.srt、.ja.srt、用户自备字幕）一律不动；
+            # 这里只写自己的 .zh.srt，绝不删除、绝不覆盖同名他语文件。
             message = (f"完成：{total} 句（新译 {stats['translated']} · 缓存 {stats['cached']}"
                        f" · 跳过 {stats['skipped']} · 回显 {stats['echo']}"
                        f" · 谷歌 {stats.get('google', 0)} · 大模型 {stats.get('llm', 0)}）")
-            if stats["failed"]:
-                message += f"，{stats['failed']} 句保留原文"
+            failed = int(stats.get("failed") or 0)
+            echo = int(stats.get("echo") or 0)
+            if failed or echo:
+                # E04：部分句子失败时不得判 done——有成功句判 partial（可重试补翻），
+                # 一句都没翻出来判 failed；文件照常落盘（失败句保留原文）。
+                ok = int(stats.get("translated") or 0) + int(stats.get("cached") or 0)
+                state = "partial" if ok > 0 else "failed"
+                message += f"，{failed} 句翻译失败、{echo} 句回显原文未译出"
+                if self._canceled(job_id):
+                    raise CanceledError()
+                self.db.update_subtitle_job(
+                    job_id, state=state, stage="", out_path=str(target),
+                    done_cues=ok, total_cues=total, message=message,
+                    finished_at=now_str(),
+                )
+                logger.warning("字幕%s %s：%s", "部分完成" if state == "partial" else "失败",
+                               video.name, message)
+                return
+            if self._canceled(job_id):
+                raise CanceledError()
             self.db.update_subtitle_job(
                 job_id, state="done", stage="", out_path=str(target), done_cues=total,
                 total_cues=total, message=message, finished_at=now_str(),
