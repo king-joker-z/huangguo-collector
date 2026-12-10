@@ -303,6 +303,7 @@ class DownloadStateFixTests(unittest.TestCase):
                                              include_audio=include_audio)
         return manager, task_id, warning
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "需要 ffmpeg 合成测试视频")
     def test_d04_no_audio_success_is_degraded_not_clean_done(self):
         manager, task_id, warning = self._download_once_with_fixture(
             with_audio=False, include_audio=False)
@@ -312,6 +313,7 @@ class DownloadStateFixTests(unittest.TestCase):
         self.assertIn("无音轨降级", self.db.get_task(task_id)["error"])
         self.assertEqual(manager.summary()["degraded"], 1)
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "需要 ffmpeg 合成测试视频")
     def test_d04_normal_success_has_no_warning(self):
         _, task_id, warning = self._download_once_with_fixture(
             with_audio=True, include_audio=True)
@@ -378,6 +380,7 @@ class DownloadStateFixTests(unittest.TestCase):
         self.assertFalse(own_seg.exists())
         self.assertTrue(foreign_seg.exists())
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "需要 ffmpeg 合成测试视频")
     def test_d06_download_once_keeps_other_tasks_part_file(self):
         from app import nfo
 

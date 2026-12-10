@@ -5,7 +5,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: jokermelove/huangguo-collector:2.0.0
+    image: jokermelove/huangguo-collector:2.0.2
     container_name: huangguo-collector
     restart: unless-stopped
     init: true

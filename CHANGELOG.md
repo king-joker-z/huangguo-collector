@@ -1,5 +1,13 @@
 # 更新日志（CHANGELOG）
 
+## 2.0.2（2026-12-10）—— 构建修复版，功能与 2.0.1 相同
+
+- **2.0.1 构建失败根因**：`test_download_state_fix` 的 3 条用例（D04 两套、D06 一套）要先用 ffmpeg 合成测试视频，GitHub runner 没有 ffmpeg，直接 `FileNotFoundError: 'ffmpeg'`。2.0.1 的 test 任务因此失败，docker 阶段被跳过，2.0.0/2.0.1 镜像都没发出来。现在 test 任务先 `apt-get install ffmpeg`（45a345a），并把这 3 条用例改成缺 ffmpeg 时 skip，本地没装 ffmpeg 也能跑完其余用例。
+- **NFO 路径断言改为跨平台**：两条 G02 用例用 `str(root) + "/"` 判断目录没跑出根目录，Windows 下分隔符是 `\`，本地必失败。改用 `folder == root or root in folder.parents`。
+- **前端版本号补升**：`web/index.html` 的静态资源 `?v=` 和侧栏版本一直停在 1.15.31，浏览器缓存不会刷新、界面显示旧版本；本次统一到 2.0.2。
+- **compose 标签修正**：两个 compose 文件的镜像标签写的是 `2.0.0`，但 2.0.0 从未发布成功（Docker Hub 404）；改为 `2.0.2`。
+- **依赖隔离保留**：`requirements.txt` 与 `Dockerfile.base` 无改动，继续用 `base-py312-ffmpeg-1`，本次只叠 1MB 左右应用层；`Dockerfile` 仍是 `FROM base`。
+
 ## 2.0.1（2026-12-10）—— CI 段错误修复版，无功能改动
 
 - 修复 CI 段错误：SubtitleManager.stop() 现在等待 worker 线程退出，Database.close() 加锁，避免测试收尾关闭正在查询的 sqlite3 连接导致退出码 139。docker.yml #89 因此失败，Docker 步骤被跳过。

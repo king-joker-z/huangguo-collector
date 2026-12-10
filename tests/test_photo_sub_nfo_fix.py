@@ -695,7 +695,7 @@ class NfoFixTests(unittest.TestCase):
         self.settings.reload()
         folder = nfo.show_folder(self.settings, self._drama("x1"))
         root = self.settings.root_for("duanju")
-        self.assertTrue(str(folder).startswith(str(root) + "/"))
+        self.assertTrue(folder == root or root in folder.parents)
         self.assertNotIn("..", folder.parts)
 
     def test_site_id_traversal_is_sanitized(self):
@@ -705,7 +705,7 @@ class NfoFixTests(unittest.TestCase):
         drama = self._drama("a/../../b")
         folder = nfo.show_folder(self.settings, drama)
         root = self.settings.root_for("duanju")
-        self.assertTrue(str(folder).startswith(str(root) + "/"))
+        self.assertTrue(folder == root or root in folder.parents)
         self.assertNotIn("..", folder.parts)
         self.assertIn("a_b", folder.parts)
 
