@@ -41,6 +41,25 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 2.2.0 后端分层：路由按域拆分（审计阶段 3 第一步）
+
+- `api.py` 2971 → 1969 行：写真（21 个路由，含三个修复任务子系统）、字幕（12 个）、任务/下载队列（9 个）与 `/history` 搬到 `app/api_routers/`，`ok/fail` 抽到 `app/api_common.py`。
+- 路径、参数、返回结构、错误文案、线程名不变；子路由通过运行时访问器取管理器，原有 `mock.patch.object(api, "photos")` 测试继续有效。
+- OpenAPI 119 条路径、无重复；全量 471 条测试通过。
+- 本版把 2.0.2 之后积压的 2.0.3（进度止血）、2.1.0（轮询收口 + 任务落库）一起发出；从 2.0.2 升级会一次拿到全部修复。
+- 升级前备份 `data/huangguo.db`；镜像仍基于 `base-py312-ffmpeg-1`，只叠应用层。
+
+## 2.1.0 轮询收口 + 任务状态落库（审计阶段 1 与阶段 2 前半）
+
+- **一个轮询调度器**：全站只留一个 500ms ticker，同名订阅去重、在途不重发、最多 3 个并发、后台 15 秒、失败退避 30 秒。写真页从三路请求（activity 2s + photo 1.2s + queue 1.2s）降到最多一路。
+- **不再有轮询硬上限**：重采/翻译跑多久就轮询多久；连续 3 次失败才提示「进度连接已断开」，给「立即重试」，后台恢复自动继续。以前 `watchJob` 180 次就静默放弃，UI 永久停在「进行中」。
+- **队列整体进度与 ETA**：`/api/tasks` 的 summary 新增 `speed / remaining_bytes / eta_seconds`，下载页显示「整体 12/30 集 · 当前 12.4 MB/s · 预计还要 23 分钟」。
+- **任务状态落库**：新增 `jobs` 表与 `app/job_registry.py`，写真扫描/采集/合并/标签、封面补全、补图、翻译、短剧扫描每 2 秒写一次统一进度快照；容器重建后 `mark_interrupted()` 把它们标成「进程重启前未完成，已中断」，不再凭空消失。
+- **`/api/jobs` 统一任务接口**：返回 `tasks`（快照 + `progress` 契约），`/api/task-center` 新增 `recent`，任务中心多一块「最近任务」。
+- 百分比取整改 floor、下载中封顶 99%；统一进度条补 `role=progressbar`；移动端不再隐藏任务进度条。
+- 全量 471 条测试通过；升级前备份 `data/huangguo.db`，本版只新增 `jobs` 表。镜像需 `docker compose up -d --build`（标签 2.1.0）。
+- 未做（审计阶段 2 后半 / 阶段 3）：`photos.py` 拆 service、`api.py` 拆 routers、`db.py` 拆 repositories、前端改 ES modules。审计要求这几步按周迭代、不要一次改完。
+
 ## 2.0.2 构建修复（功能同 2.0.1）
 
 - 2.0.0 / 2.0.1 的镜像实际没发出来：test 任务里的 3 条用例要调用 ffmpeg，runner 上没装，`FileNotFoundError: 'ffmpeg'` 让 docker 阶段被跳过。现在 CI 先装 ffmpeg，这 3 条用例在缺 ffmpeg 时自动 skip。

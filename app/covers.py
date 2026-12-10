@@ -14,6 +14,7 @@ from PIL import Image
 from . import nfo
 from .config import COVERS_DIR, VERSION, module_group
 from .db import Database, now_str
+from .domain.progress import attach_progress
 from .groupctx import reset_group, set_group
 from .settings import Settings
 
@@ -43,7 +44,7 @@ class CoverBackfillManager:
 
     def status(self) -> dict:
         with self.lock:
-            return dict(self.job)
+            return attach_progress(dict(self.job), unit="集")
 
     def start(self, drama_ids: list[int] | None = None, force: bool = False,
               group: str = "") -> tuple[bool, str]:
@@ -236,7 +237,7 @@ class ImageRepairManager:
 
     def status(self) -> dict:
         with self.lock:
-            return dict(self.job)
+            return attach_progress(dict(self.job), unit="张")
 
     def collect(self, group: str = "", drama_ids: list[int] | None = None,
                 episode_covers: bool = False) -> list[dict]:
@@ -415,8 +416,19 @@ class ImageRepairManager:
 
 
 def recollect_drama(db: Database, settings: Settings, scrapers, drama_id: int,
-                    force: bool = False) -> dict:
-    """单剧重采：详情 + 海报 + 分集封面（站点支持的）+ 已下载剧集的 NFO/art。"""
+                    force: bool = False, progress=None) -> dict:
+    """单剧重采：详情 + 海报 + 分集封面（站点支持的）+ 已下载剧集的 NFO/art。
+
+    ``progress(percent, message)`` 可选：任务中心据此把「5% / 30% / 100%」
+    三步跳变成有阶段文案的进度（P0-5）。
+    """
+    def report(percent: int, message: str) -> None:
+        if callable(progress):
+            try:
+                progress(int(percent), str(message))
+            except Exception:  # 进度上报绝不能影响主流程
+                logger.debug("重采进度上报失败", exc_info=True)
+
     row = db.get_drama(drama_id)
     if not row:
         return {"ok": False, "error": "剧集不存在"}
@@ -430,8 +442,10 @@ def recollect_drama(db: Database, settings: Settings, scrapers, drama_id: int,
         had_cover = not cover_missing(drama)
         logger.info("重采开始 id=%s site=%s source=%s title=%s",
                     drama_id, drama.get("site_id"), source, drama.get("title"))
+        report(20, "拉取详情…")
         detail = provider.fetch_detail(str(drama["site_id"]))
         db.apply_detail(str(drama["site_id"]), detail)
+        report(45, "详情已更新")
         cover = ""
         if detail.get("cover_url"):
             cover = provider.save_cover(str(drama["site_id"]), str(detail["cover_url"])) or ""
@@ -441,18 +455,23 @@ def recollect_drama(db: Database, settings: Settings, scrapers, drama_id: int,
                 logger.warning("重采封面失败 id=%s url=%s", drama_id, detail.get("cover_url"))
         else:
             logger.warning("重采未取到封面地址 id=%s site=%s", drama_id, drama.get("site_id"))
+        report(60, "海报已更新" if cover else "海报未更新")
         eps_saved = eps_failed = 0
         if hasattr(provider, "save_episode_covers"):
+            report(70, "补分集封面…")
             res = provider.save_episode_covers(str(drama["site_id"]), force=force)
             eps_saved = int(res.get("saved") or 0)
             eps_failed = int(res.get("failed") or 0)
+            report(90, f"分集封面 +{eps_saved}，失败 {eps_failed}")
         fresh = db.get_drama_detail(drama_id)
         if fresh and int(fresh.get("done_ep") or 0) > 0:
+            report(95, "写入 NFO / art…")
             try:
                 nfo.write_art(settings, fresh, force=True)
                 nfo.refresh_fanart_thumb(settings, fresh, fresh.get("episodes") or [])
             except Exception:
                 pass
+        report(100, "重采完成")
         title = (fresh or drama).get("title") or ""
         logger.info("重采完成 id=%s title=%s cover=%s eps_saved=%s eps_failed=%s",
                     drama_id, title, bool(cover), eps_saved, eps_failed)

@@ -193,15 +193,24 @@ class JobManager:
     def _run_recollect(self, job_id: int, drama_id: int, force: bool) -> None:
         self._update(job_id, state="running", started_at=now_str(), progress=5)
         self._log(job_id, "开始重采详情、海报与分集封面")
+
+        def progress(percent: int, message: str) -> None:
+            # P0-5：阶段变成可读的文案，前端任务中心能显示进度条而不是三步跳。
+            self._update(job_id, progress=max(5, min(99, int(percent))), message=str(message)[:160])
+            self._log(job_id, str(message))
+
         try:
-            self._update(job_id, progress=30)
-            result = recollect_drama(self.db, self.settings, self.scrapers, drama_id, force=force)
+            result = recollect_drama(
+                self.db, self.settings, self.scrapers, drama_id,
+                force=force, progress=progress,
+            )
             if not result.get("ok"):
                 self._update(job_id, state="error", error=str(result.get("error") or "重采失败"),
                              finished_at=now_str(), progress=100, result=result)
                 self._log(job_id, f"重采失败：{result.get('error')}", "error")
                 return
-            self._update(job_id, state="done", progress=100, result=result, finished_at=now_str())
+            self._update(job_id, state="done", progress=100, result=result, finished_at=now_str(),
+                         message="重采完成")
             self._log(
                 job_id,
                 f"重采完成：海报{'已更新' if result.get('cover') else '未更新'}，"

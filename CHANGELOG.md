@@ -1,5 +1,104 @@
 # 更新日志（CHANGELOG）
 
+## 2.2.0（2026-12-11）—— 后端分层：路由按域拆分
+
+本轮发布把 2.0.2 之后积压的三段一起发出去：2.0.3（进度止血）、2.1.0（轮询收口 +
+任务状态落库）、2.2.0（路由拆分）。从 2.0.2 直接升级会一次拿到全部修复。
+
+- **路由按域拆分（3 个域）**：新增 `app/api_routers/`，写真 21 个路由 +
+  三个修复任务子系统、字幕 12 个路由、任务/下载队列 9 个路由与 `/history`
+  整段搬出 `api.py`（2971 → 1969 行）；`ok/fail` 抽到 `app/api_common.py`。
+  路径、参数、返回结构、错误文案、线程名全部不变；子路由用运行时访问器取
+  `api.photos` / `api.subtitles` / `api.downloads`，测试里的
+  `mock.patch.object` 继续有效。471 条测试全绿，三组路由冒烟通过。
+- **OpenAPI 校验**：`app.openapi()` 119 条路径、无 method+path 重复；
+  `/api/photos/*`、`/api/subtitles*`、`/api/tasks*`、`/api/history`、
+  `/api/task-center` 均回归通过。
+- **版本号单源继续生效**：`app/config.py:VERSION = "2.2.0"`，首页 `?v=` 与侧栏
+  版本由 `/` 动态注入；两个 compose 标签同步到 2.2.0。
+- 升级前备份 `data/huangguo.db`；本版不新增迁移（`jobs` 表在 2.1.0 已建）。
+- 镜像只叠应用层：`Dockerfile` 仍 `FROM base-py312-ffmpeg-1`，依赖隔离不变。
+
+## 2.1.0（2026-12-10）—— 轮询收口 + 任务持久化（审计阶段 1 + 阶段 2 前半）
+
+阶段 0 解决的是「条画错了」，本版解决「谁在刷新、刷新多快、重启后还剩什么」。
+审计里明确要求分两步走、不要一次改完，所以这一版只做前端轮询收口与后端任务注册表，
+后端分层（api/db/photos 拆分）留到 2.2.0，见文末。
+
+- **P1-6 全站只有一套轮询调度器**：`web/app.js` 里新增 `pollSubscribe/pollStop`，
+  一个 500ms ticker 统一管理。同名 key 去重、同一订阅在途不重发、全站最多 3 个在途、
+  页面隐藏统一 15 秒、切回前台立刻补一帧、连续失败 3 次退避 30 秒并只提示一次。
+  写真页原先 activity 2s + photo 1.2s + queue 1.2s 三路请求，现在同一时刻最多一路。
+- **P1-4 五个「启动 + 轮询」合成 `runJob()`**：NFO 重建、本地同步、补图、集封面、
+  Artwork 刷新不再各写一份 `setInterval` + 清理逻辑；写真修复/PDF 修复/CBZ 转换、
+  任务中心、字幕实时、全局活动流全部改成订阅式，字段改名只改一处。
+- **P1-3 去掉轮询硬上限**：`watchJob` 原来最多 180 次（≈3.6 分钟）就静默 return，
+  NAS 上重采大库必撞；`watchTranslateJob` 的 300 次同理。现在不设上限，连续 3 次
+  失败才提示「进度连接已断开」并给「立即重试」按钮（toast 支持操作按钮），后台恢复后
+  自动回到正常间隔，UI 不会永久停在「进行中」。
+- **P1-1 下载队列整体进度与 ETA**：`DownloadManager.summary()` 在原来那条聚合 SQL 里
+  顺带算出 `speed / remaining_bytes / eta_seconds`（下载中按 progress 反推剩余字节，
+  排队任务按已完成任务平均体积估），下载页磁贴下面新增一条整体进度：「整体 12/30 集 ·
+  剩余 18 集 · 当前 12.4 MB/s · 预计还要 23 分钟」。
+- **P1-2 百分比不再制造 100% 假象**：`pct()` 从 `Math.round` 改 `Math.floor`；队列单条
+  任务下载中封顶 99%，100% 只属于终态。
+- **P1-5 统一单位与「多久没更新」**：写真横幅/任务行补 `更新于 12 秒前`，超过 45 秒
+  没动直接写「5 分钟前没更新，上游可能较慢」，不再让用户猜是卡死还是慢。
+- **P2 读屏与小屏**：统一进度条输出 `role=progressbar` + `aria-valuenow`（未知总量时
+  `aria-busy`）；移动端不再隐藏 `.task-bar`，小屏也能看到任务进度。
+- **阶段 2：任务状态落库（`app/job_registry.py` + `jobs` 表）**：写真扫描/采集/合并/标签
+  每 2 秒把统一 `Progress` 快照写进 `jobs` 表（按签名去重、running 节流 1 秒、终态必写）；
+  封面补全、补图、标题翻译、短剧扫描由 `runtime.publish_task_snapshots()` 统一上报。
+  进程重启时 `mark_interrupted()` 把上次没跑完的任务标成 `error` 并写入「进程重启前未完成，
+  已中断」，任务中心因此能看到「上次中断：写真扫描 312/840 页」，而不是任务凭空消失。
+- **`GET /api/jobs` 升级为统一任务接口**：返回旧 `jobs`（维护任务，兼容前端 `/jobs/{id}`）
+  + `tasks`（注册表快照，含 `progress` 契约）；`/api/task-center` 新增 `recent`，任务中心
+  顶部多一块「最近任务」，写真 4 个任务与扫描/封面/补图/翻译共用同一份展示。
+- **启动/停机更干净**：写真注册表线程懒启动（没有任务就不占线程），停机时
+  `photos.shutdown()` / `stop_task_publisher()` 会把最后一次快照写进库再退出。
+- 新增 `tests/test_job_registry.py`（6 条：写读、去重、节流、终态必写、重启标中断、
+  注册表落库与恢复）与 `tests/test_jobs_api.py`（2 条 API 契约：`/api/jobs.tasks`
+  字段集合、`/api/task-center.recent` 与写真状态优先级）。全量 **471 条通过**。
+- 升级前备份 `data/huangguo.db`；本版只新增 `jobs` 表与索引，不改旧表结构。
+- 镜像需重新构建：`docker compose up -d --build`（两个 compose 标签已改到 2.1.0）。
+
+**本版没做的（审计阶段 2 后半 / 阶段 3，单独迭代）**：`photos.py` 拆 5 个 service、
+`api.py` 拆 routers、`db.py` 拆 repositories、前端 7034 行改原生 ES modules。
+审计第 7 节明确「不要先拆 db.py」「不要一次重写前端」，所以这里保留单文件，
+但进度与轮询已经各只有一套实现，拆分时只需要搬代码，不用再改行为。
+
+## 2.0.3（2026-12-10）—— 进度体系止血版（审计阶段 0）
+
+按 `docs/architecture-audit-2026-12.md` 的 P0 清单逐条修，后端新增统一进度契约
+`app/domain/progress.py`，前端只按这一份契约渲染。
+
+- **P0-1 扫描进度两阶段**：`phase=list` 时整体进度是「已翻页 / 已知总页数」，当前分类走
+  `page/pages`（子进度）；总页数未知（有分类从没扫过）时 `total=null`，前端画
+  indeterminate 条纹并显示「已扫 N 页 · 分类 3/8」，不再长时间停在 0/8。`phase=detail`
+  时是「已同步详情 / 本次新增」，不会在 100% 上假死。
+- **P0-2 采集 current 实时更新**：每本进队/每张图完成都刷新「套图 #123 标题」与
+  `i/n 张`；并行采集时 `sets` 里每本都有自己的 `done/total`。
+- **P0-3 标签/采集/合并终态计数**：`done` 只计成功，`failed` 单独计；有失败落 `partial`，
+  全失败落 `error`，停止落 `canceled`。终态显示「成功 970 · 失败 30」，条不会停在 97%
+  然后消失。
+- **P0-4 任务中心状态映射**：`photos.photo_progress_summary()` 按 扫描 > 采集 > 合并 >
+  标签 取第一个在跑的任务；写真页与任务中心共用同一份映射，测试覆盖。任务中心补上
+  之前漏掉的「合并」行。
+- **P0-5 维护任务进度**：`recollect_drama(progress=...)` 按 详情 20 → 45 → 海报 60 →
+  分集 70/90 → NFO 95 → 100 上报，任务中心显示阶段文案与进度条。
+- **P0-6 字幕 ASR 不再画假进度**：`stage=asr` 时 `total_cues=0`（未知），前端画
+  indeterminate 并显示「已识别 N 句 · 音频进度 62%」。
+- **P0-7 终态保留**：写真横幅在终态保留 10 分钟（成功绿/部分黄/失败红），可手动收起；
+  刷新页面后从 `/api/photos/status` 恢复最近一次终态。
+- **P0-8 合并双层进度**：当前这本的页数写 `sub_done/sub_total`，队列级 `done/total`
+  不再被覆盖，显示「第 3/10 本 · 当前 12/40 页」。
+- **版本号单源**：`/` 返回 index.html 时把 `__VERSION__` 替换为 `config.py:VERSION`，
+  静态资源 `?v=` 与侧栏版本不再手工维护（2.0.2 曾因漏改导致浏览器吃旧缓存）。
+- 新增 `tests/test_progress_contract.py`（14 条）：契约规则、扫描两阶段、采集 current、
+  合并子进度、标签 partial、任务中心映射。
+- 升级前照例备份 `data/huangguo.db`；本版只新增只读字段，没有数据库迁移。
+- 镜像需重新构建：`docker compose up -d --build`（两个 compose 标签已改到 2.0.3）。
+
 ## 2.0.2（2026-12-10）—— 构建修复版，功能与 2.0.1 相同
 
 - **2.0.1 构建失败根因**：`test_download_state_fix` 的 3 条用例（D04 两套、D06 一套）要先用 ffmpeg 合成测试视频，GitHub runner 没有 ffmpeg，直接 `FileNotFoundError: 'ffmpeg'`。2.0.1 的 test 任务因此失败，docker 阶段被跳过，2.0.0/2.0.1 镜像都没发出来。现在 test 任务先 `apt-get install ffmpeg`（45a345a），并把这 3 条用例改成缺 ffmpeg 时 skip，本地没装 ffmpeg 也能跑完其余用例。

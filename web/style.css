@@ -257,6 +257,8 @@ body.modal-open { overflow: hidden; }
 .scan-text span { color: var(--muted); font-size: 11px; margin-top: 2px; }
 .scan-progress { flex: 1; height: 5px; border-radius: 20px; background: #252b37; overflow: hidden; }
 .scan-progress span { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--warn), var(--accent)); transition: width .4s; }
+/* 总量未知（如封面补全前几十秒）：条纹来回扫，明确表示「不确定」而不是 3% */
+.scan-progress.indeterminate span { width: 32% !important; animation: progressSlide 1.25s ease-in-out infinite; }
 .scan-counter { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .cover-banner { border-color: rgba(183, 156, 255, .28); background: linear-gradient(90deg, rgba(183, 156, 255, .1), rgba(91, 157, 255, .04)); }
 .cover-banner .scan-pulse { background: var(--purple); }
@@ -956,6 +958,10 @@ body.modal-open { overflow: hidden; }
 .toast.ok { border-color: rgba(61, 220, 151, .45); }
 .toast.err { border-color: rgba(255, 92, 122, .5); }
 .toast.warn { border-color: rgba(255, 196, 0, .5); }
+/* toast 里的操作按钮（进度失联时的「立即重试」） */
+.toast { pointer-events: auto; display: flex; align-items: center; gap: 10px; }
+.toast-act { border: 1px solid currentColor; background: transparent; color: inherit; font-size: 11.5px; padding: 2px 9px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+.toast-act:hover { background: rgba(255, 255, 255, .1); }
 @keyframes toastIn { from { opacity: 0; transform: translateY(8px); } }
 
 /* --------------------------------------------------------------- skeleton */
@@ -1036,7 +1042,8 @@ body.modal-open { overflow: hidden; }
   .detail-actions .btn { flex: 1 1 auto; justify-content: center; }
   .ep-grid { grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); }
   .task { grid-template-columns: 30px minmax(0, 1fr) 66px 28px; }
-  .task-bar, .task-size { display: none; }
+  /* 小屏也保留 4px 的进度条：隐藏它等于手机上完全看不到任务进展（审计 P2）。 */
+  .task-size { display: none; }
   .batchbar { width: calc(100% - 20px); left: 10px; transform: none; flex-wrap: wrap; white-space: normal; }
   .batchbar.show { transform: none; }
   .batchbar .divider { display: none; }
@@ -1126,6 +1133,12 @@ body.modal-open { overflow: hidden; }
 .q-tile.danger { border-color: rgba(255, 92, 122, .4); background: linear-gradient(160deg, rgba(255, 92, 122, .14), var(--bg2)); }
 .q-tile.danger .q-num, .q-tile.danger .q-ico { color: #ff8298; }
 .q-tile.danger .q-sub { color: #ff9db0; }
+
+/* 队列整体进度 + ETA（P1-1）：磁贴下面一条，答「总共还剩多久」。 */
+.q-overall { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 10px; padding: 9px 13px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.q-overall:empty { display: none; }
+.q-overall .jprog { flex: 1; min-width: 220px; }
+.q-overall-meta { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 
 .q-toolbar {
   position: sticky; top: 70px; z-index: 20; display: flex; align-items: center; gap: 9px;
@@ -1399,10 +1412,8 @@ body.modal-open { overflow: hidden; }
 }
 .sub-row.failed .c-msg { color: #ff96a6; }
 .sub-row.running .c-msg { color: var(--muted); }
-.sub-bar { flex: 0 0 140px; height: 4px; border-radius: 3px; background: var(--line); overflow: hidden; }
-.sub-bar i { display: block; height: 100%; border-radius: 3px; background: linear-gradient(90deg, var(--blue), #9fd0ea); transition: width .35s; }
-.sub-row.done .sub-bar i { background: linear-gradient(90deg, var(--ok), #8cf0c2); }
-.sub-row.failed .sub-bar i { background: var(--accent); }
+/* 字幕行：进度条已换成统一的 .progress（P0-6），这里只留序号与时间 */
+.c-sub .jprog { flex: 0 0 160px; }
 .c-pct { color: var(--dim); font-size: 10.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .c-act { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .c-time { color: var(--dim); font-size: 10.5px; white-space: nowrap; }
@@ -1468,7 +1479,7 @@ body.modal-open { overflow: hidden; }
   .mini-search input { width: 150px; }
   .sub-row { grid-template-columns: 80px minmax(0, 1fr); }
   .c-act { grid-column: 2 / -1; justify-content: flex-start; }
-  .sub-bar { flex-basis: 90px; }
+  .c-sub .jprog { flex-basis: 96px; }
   .set-savebar { position: static; }
 }
 
@@ -1579,6 +1590,24 @@ body.modal-open { overflow: hidden; }
 .tc-panel { padding: 0; overflow: hidden; }
 .tc-panel .panel-head { padding: 12px 14px; margin: 0; border-bottom: 1px solid var(--line); }
 .tc-jobs { padding: 8px; display: flex; flex-direction: column; gap: 6px; max-height: 430px; overflow: auto; }
+
+/* 最近任务（统一任务注册表）：一行一个任务，重启后还能看到「上次中断」 */
+.tc-recent-panel { margin-bottom: 14px; }
+.tc-recent-list { padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 2px; max-height: 260px; overflow: auto; }
+.tc-recent-row { display: grid; grid-template-columns: minmax(120px, 1.1fr) 58px minmax(150px, 1.4fr) minmax(0, 1.6fr); align-items: center; gap: 10px; padding: 7px 6px; border-radius: 8px; font-size: 11.5px; }
+.tc-recent-row:hover { background: var(--panel2); }
+.tc-recent-row + .tc-recent-row { border-top: 1px solid rgba(255, 255, 255, .04); }
+.tc-recent-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tc-recent-state { font-size: 10px; padding: 2px 7px; border-radius: 20px; text-align: center; background: var(--panel3); color: var(--muted); }
+.tc-recent-row.ok .tc-recent-state { color: var(--ok); background: rgba(61, 220, 151, .12); }
+.tc-recent-row.warn .tc-recent-state { color: var(--warn); background: rgba(255, 196, 0, .12); }
+.tc-recent-row.bad .tc-recent-state { color: var(--accent); background: rgba(255, 92, 122, .12); }
+.tc-recent-prog .jprog { gap: 6px; }
+.tc-recent-msg { min-width: 0; color: var(--muted); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 860px) {
+  .tc-recent-row { grid-template-columns: minmax(0, 1fr) 52px; row-gap: 5px; }
+  .tc-recent-prog, .tc-recent-msg { grid-column: 1 / -1; }
+}
 .tc-job { border: 1px solid var(--line); border-radius: 9px; background: var(--panel2); overflow: hidden; }
 .tc-job summary { list-style: none; display: flex; align-items: center; gap: 8px; padding: 9px 10px; cursor: pointer; }
 .tc-job summary::-webkit-details-marker { display: none; }
@@ -1602,6 +1631,9 @@ body.modal-open { overflow: hidden; }
 .tc-dl.done .tc-dl-state { color: var(--ok); }
 .tc-dl-title { min-width: 0; display: flex; align-items: baseline; gap: 6px; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tc-dl-title small { color: var(--dim); font-size: 9.5px; flex: none; }
+/* 任务中心每行带一条统一进度条：计数已经在右侧显示，条里不再重复 */
+.tc-dl-title .jprog { flex: 1 1 70px; min-width: 48px; align-self: center; margin-left: 4px; }
+.tc-dl-title .progress .count { display: none; }
 .tc-dl-num { margin-left: auto; color: var(--dim); font-size: 10px; font-variant-numeric: tabular-nums; }
 .tc-empty { padding: 26px 14px; text-align: center; color: var(--dim); font-size: 11.5px; line-height: 1.8; }
 .tc-logpanel { margin-top: 14px; }
@@ -1756,6 +1788,10 @@ body.modal-open { overflow: hidden; }
 }
 .photo-banner.soft { border-color: rgba(125, 182, 217, .2); background: rgba(125, 182, 217, .06); }
 .photo-banner.busy { border-color: rgba(255, 180, 84, .24); background: rgba(255, 180, 84, .06); }
+/* 终态：成功绿、部分/停止黄、失败红（P0-7 保留 10 分钟） */
+.photo-banner.ok { border-color: rgba(72, 199, 142, .26); background: rgba(72, 199, 142, .07); }
+.photo-banner.warn { border-color: rgba(255, 180, 84, .24); background: rgba(255, 180, 84, .06); }
+.photo-banner.bad { border-color: rgba(255, 92, 122, .28); background: rgba(255, 92, 122, .08); }
 .photo-pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 0 rgba(255, 92, 122, .5); animation: photoPulse 1.6s infinite; flex: 0 0 8px; }
 .photo-banner.busy .photo-pulse { background: var(--warn); }
 .photo-banner.soft .photo-pulse { background: var(--blue); }
@@ -1763,9 +1799,27 @@ body.modal-open { overflow: hidden; }
 .photo-banner-text { min-width: 0; display: flex; flex-direction: column; line-height: 1.35; }
 .photo-banner-text b { font-size: 12.5px; }
 .photo-banner-text span { color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 520px; }
-.photo-banner-bar { flex: 1; height: 4px; min-width: 80px; background: rgba(255,255,255,.08); border-radius: 4px; overflow: hidden; }
-.photo-banner-bar span { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .3s; }
-.photo-banner-count { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.photo-banner-text small { color: var(--dim); font-size: 10.5px; }
+.photo-banner .jprog { flex: 1; max-width: 360px; }
+.photo-banner-close {
+  flex: none; width: 22px; height: 22px; line-height: 1; border-radius: 6px;
+  border: 1px solid var(--line); background: transparent; color: var(--muted);
+  cursor: pointer; font-size: 14px; padding: 0;
+}
+.photo-banner-close:hover { color: var(--text); border-color: var(--muted); }
+
+/* 统一进度条：所有长任务共用一套（后端 app/domain/progress.py 的契约）。
+   running 最多 99%，failed 单独显示，总量未知画 indeterminate 条纹。
+   注意：类名用 .jprog，避免和旧工具栏的 .progress/.pbar 撞名。 */
+.jprog { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.jprog .track { position: relative; flex: 1 1 80px; min-width: 56px; height: 5px; border-radius: 99px; background: rgba(255, 255, 255, .08); overflow: hidden; }
+.jprog .track > i { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .35s ease; }
+.jprog .count { flex: none; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.jprog.ok .track > i { background: linear-gradient(90deg, var(--ok), #7fe3b8); }
+.jprog.warn .track > i { background: linear-gradient(90deg, var(--warn), #f0d080); }
+.jprog.bad .track > i { background: linear-gradient(90deg, var(--accent), #ff8f6b); }
+.jprog.indeterminate .track > i { width: 32% !important; animation: progressSlide 1.25s ease-in-out infinite; }
+@keyframes progressSlide { 0% { transform: translateX(-110%); } 100% { transform: translateX(320%); } }
 
 .photo-filterbar {
   background: var(--panel); border: 1px solid var(--line); border-radius: 12px;

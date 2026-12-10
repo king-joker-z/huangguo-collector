@@ -1257,6 +1257,11 @@ class DownloadManager:
         cached = self._summary_cache.get(cache_key)
         if cached and now - cached[0] < 2.0:
             return dict(cached[1])
+        # 队列整体进度与 ETA（审计 P1-1）：以前只有每条任务的百分比，30 集一起下时
+        # 不知道总体还剩多久。这里在原来那一条聚合 SQL 里顺手把字节和速度算出来，
+        # 不多一次查询，也不改变任何写入逻辑。
+        #   remaining_bytes：正在下载的任务按 progress 反推剩余字节
+        #   avg_done_size：已完成任务的平均体积，用来估排队中还没开始的任务
         if group:
             table = self.db.scope_table(group)
             query = f"""SELECT
@@ -1266,7 +1271,11 @@ class DownloadManager:
                  SUM(CASE WHEN t.state='failed' THEN 1 ELSE 0 END) AS failed,
                  SUM(CASE WHEN t.state='paused' THEN 1 ELSE 0 END) AS paused_tasks,
                  SUM(CASE WHEN t.state='waiting_disk' THEN 1 ELSE 0 END) AS waiting_disk,
-                 SUM(CASE WHEN t.state='done' AND t.error LIKE '%无音轨降级%' THEN 1 ELSE 0 END) AS degraded
+                 SUM(CASE WHEN t.state='done' AND t.error LIKE '%无音轨降级%' THEN 1 ELSE 0 END) AS degraded,
+                 SUM(CASE WHEN t.state='downloading' THEN COALESCE(t.speed, 0) ELSE 0 END) AS speed,
+                 SUM(CASE WHEN t.state='downloading' AND t.progress > 0
+                          THEN COALESCE(t.size, 0) * (100.0 - t.progress) / t.progress ELSE 0 END) AS remaining_bytes,
+                 AVG(CASE WHEN t.state='done' AND t.size > 0 THEN t.size END) AS avg_done_size
                FROM tasks t JOIN {table} d ON d.id=t.drama_id"""
         else:
             query = """SELECT
@@ -1276,9 +1285,21 @@ class DownloadManager:
                  SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END) AS failed,
                  SUM(CASE WHEN state='paused' THEN 1 ELSE 0 END) AS paused_tasks,
                  SUM(CASE WHEN state='waiting_disk' THEN 1 ELSE 0 END) AS waiting_disk,
-                 SUM(CASE WHEN state='done' AND error LIKE '%无音轨降级%' THEN 1 ELSE 0 END) AS degraded
+                 SUM(CASE WHEN state='done' AND error LIKE '%无音轨降级%' THEN 1 ELSE 0 END) AS degraded,
+                 SUM(CASE WHEN state='downloading' THEN COALESCE(speed, 0) ELSE 0 END) AS speed,
+                 SUM(CASE WHEN state='downloading' AND progress > 0
+                          THEN COALESCE(size, 0) * (100.0 - progress) / progress ELSE 0 END) AS remaining_bytes,
+                 AVG(CASE WHEN state='done' AND size > 0 THEN size END) AS avg_done_size
                FROM tasks"""
         row = self.db.query_one(query)
+        speed = float(row["speed"] or 0) if row else 0.0
+        remaining = float(row["remaining_bytes"] or 0) if row else 0.0
+        avg_size = float(row["avg_done_size"] or 0) if row else 0.0
+        pending = (int(row["queued"] or 0) + int(row["paused_tasks"] or 0)
+                   + int(row["waiting_disk"] or 0)) if row else 0
+        # 排队的任务还没开始，没有字节数，用已完成任务的平均体积估一个；都没有就只报速度。
+        remaining += pending * avg_size
+        eta = int(remaining / speed) if speed > 0 and remaining > 0 else None
         result = {
             "downloading": int(row["downloading"] or 0) if row else 0,
             "queued": int(row["queued"] or 0) if row else 0,
@@ -1287,6 +1308,9 @@ class DownloadManager:
             "paused_tasks": int(row["paused_tasks"] or 0) if row else 0,
             "waiting_disk": int(row["waiting_disk"] or 0) if row else 0,
             "degraded": int(row["degraded"] or 0) if row else 0,
+            "speed": int(speed),
+            "remaining_bytes": int(remaining),
+            "eta_seconds": eta,
             "paused": self.paused.is_set(),
             "workers": self.worker_count,
             "ffmpeg": self.ffmpeg,

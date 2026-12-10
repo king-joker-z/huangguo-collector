@@ -1816,8 +1816,11 @@ class SubtitleManager:
             if not cues and self.translator.asr_ready():
                 kind = self.translator.engine_kind()
                 label = {"local": "本地 Whisper", "deepseek": "DeepSeek ASR"}.get(kind, "云端 ASR")
+                # P0-6：ASR 没有可靠的「总句数」，total_cues 固定为 0（=未知），
+                # 前端据此画 indeterminate；用「已识别 N 句 + 音频进度」表示还在动。
                 self.db.update_subtitle_job(
-                    job_id, stage="asr", message=f"没有文本字幕，用{label}识别中…",
+                    job_id, stage="asr", done_cues=0, total_cues=0,
+                    message=f"没有文本字幕，用{label}识别中…",
                 )
                 last_tick = [0.0]
 
@@ -1826,8 +1829,12 @@ class SubtitleManager:
                     if now - last_tick[0] < 2 and ratio < 1.0:
                         return
                     last_tick[0] = now
+                    hint = str(text or "").strip()
+                    if ratio and ratio < 1:
+                        hint = f"{hint} · 音频进度 {int(ratio * 100)}%".strip(" ·")
                     self.db.update_subtitle_job(
-                        job_id, stage="asr", done_cues=count, message=str(text)[:160],
+                        job_id, stage="asr", done_cues=count, total_cues=0,
+                        message=(f"{hint}（已识别 {count} 句）" if hint else f"已识别 {count} 句"),
                     )
 
                 cues = self.translator.transcribe(

@@ -143,8 +143,11 @@
       selected: new Set(),
       job: null,
       scan: null,
+      merge: null,
       tagJob: null,
       repair: null,
+      // 收起的终态横幅：`${kind}:${finished_at}`，避免 2 秒轮询又把它刷出来
+      dismissed: new Set(),
       loaded: false,
     },
   };
@@ -171,9 +174,114 @@
     return `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
   }
 
+  // 队列 ETA 用「人话」：90 秒比 1:30 更容易一眼看懂还剩多久。
+  function fmtEta(seconds) {
+    const n = Math.round(Number(seconds) || 0);
+    if (!n) return '';
+    if (n < 60) return `${n} 秒`;
+    if (n < 3600) return `${Math.round(n / 60)} 分钟`;
+    return `${Math.floor(n / 3600)} 小时 ${Math.round((n % 3600) / 60)} 分`;
+  }
+
+  // 「12 秒前更新」：任务卡住还是只是慢，用户需要这个判断依据（审计 P2）。
+  function agoText(stamp) {
+    const at = parseTime(stamp);
+    if (!at) return '';
+    const sec = Math.max(0, Math.round((Date.now() - at) / 1000));
+    if (sec < 60) return `${sec} 秒前`;
+    if (sec < 3600) return `${Math.round(sec / 60)} 分钟前`;
+    if (sec < 86400) return `${Math.floor(sec / 3600)} 小时前`;
+    return `${Math.floor(sec / 86400)} 天前`;
+  }
+
   function pct(done, total) {
     if (!total) return 0;
-    return Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+    // 取整别再 Math.round：99.6% 会被舍成 100%，看上去像「跑完了还在转」（P1-2）。
+    return Math.max(0, Math.min(100, Math.floor((done / total) * 100)));
+  }
+
+  // ---------------------------------------------------------- 统一进度渲染
+  // 只认后端 app/domain/progress.py 的契约：state/percent/indeterminate/done/total/
+  // unit/failed/sub_done/sub_total。旧 job（只有 done/total/current_*）在这里兜底
+  // 换算，页面不再各自算百分比——这正是「running 显示 100%」「总数未知画 3%」
+  // 的根源。
+  const TERMINAL_STATES = new Set(['done', 'error', 'partial', 'canceled']);
+  const STATE_LABEL = { idle: '空闲', queued: '排队', running: '进行中', done: '完成', partial: '部分完成', error: '失败', canceled: '已停止' };
+
+  function parseTime(value) {
+    if (!value) return 0;
+    const stamp = Date.parse(String(value).replace(' ', 'T'));
+    return Number.isFinite(stamp) ? stamp : 0;
+  }
+
+  function jobProgress(job, unit = '') {
+    if (!job) return null;
+    const state = String(job.state || 'idle');
+    if (!state || state === 'idle') return null;
+    if (job.progress && typeof job.progress === 'object' && job.progress.state) return job.progress;
+    let done = Number(job.done || 0);
+    let total = Number(job.total || 0);
+    if (!total) {
+      // 旧字段：只有 current_done/current_total 的任务
+      done = Number(job.current_done || done);
+      total = Number(job.current_total || 0);
+    }
+    const failed = Number(job.failed || 0);
+    const running = state === 'running' || state === 'queued';
+    let percent = null;
+    if (total > 0) {
+      const counted = done + (state === 'partial' || state === 'error' ? failed : 0);
+      percent = Math.max(0, Math.min(running ? 99 : 100, Math.round((counted / total) * 100)));
+    } else if (state === 'done') {
+      percent = 100;
+    }
+    const subTotal = Number(job.sub_total != null ? job.sub_total : (job.current_total || 0)) || 0;
+    return {
+      state,
+      done,
+      total: total || null,
+      failed,
+      unit: job.unit || unit || '',
+      sub_done: subTotal ? Number(job.sub_done != null ? job.sub_done : (job.current_done || 0)) : null,
+      sub_total: subTotal || null,
+      sub_unit: job.sub_unit || '',
+      message: job.current || job.message || '',
+      percent,
+      indeterminate: running && percent === null,
+      terminal: TERMINAL_STATES.has(state),
+      tone: state === 'done' ? 'ok' : state === 'partial' || state === 'canceled' ? 'warn' : state === 'error' ? 'bad' : '',
+    };
+  }
+
+  function progressCount(progress, unit = '') {
+    if (!progress) return '—';
+    const tail = (progress.unit || unit) ? ` ${progress.unit || unit}` : '';
+    const bits = [];
+    if (progress.total) bits.push(`${progress.done} / ${progress.total}${tail}`);
+    else if (progress.done) bits.push(`已处理 ${progress.done}${tail}`);
+    if (progress.failed) bits.push(`失败 ${progress.failed}`);
+    return bits.join(' · ') || '—';
+  }
+
+  function progressSubline(progress) {
+    if (!progress || !progress.sub_total) return '';
+    const tail = progress.sub_unit ? ` ${progress.sub_unit}` : '';
+    return `当前 ${progress.sub_done || 0}/${progress.sub_total}${tail}`;
+  }
+
+  function progressHTML(progress, opts = {}) {
+    if (!progress) return '';
+    const undetermined = !!progress.indeterminate;
+    const width = undetermined ? 30 : Math.max(0, Math.min(100, Number(progress.percent) || 0));
+    const cls = ['jprog', progress.tone || '', undetermined ? 'indeterminate' : ''].filter(Boolean).join(' ');
+    // 读屏软件要能读到进度（P2）：未知总量时不给 valuenow，只标 busy。
+    const aria = undetermined
+      ? 'role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-busy="true"'
+      : `role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${width}"`;
+    return `<div class="${cls}">
+      <div class="track" ${aria}><i style="width:${width}%"></i></div>
+      ${opts.count === false ? '' : `<span class="count">${h(opts.label || progressCount(progress, opts.unit))}</span>`}
+    </div>`;
   }
 
   function shortTime(value) {
@@ -228,18 +336,188 @@
     return `${path}${sep}group=${encodeURIComponent(state.group)}`;
   }
 
-  function toast(message, type = '') {
+  function toast(message, type = '', action = null) {
     const root = $('#toasts');
     const el = document.createElement('div');
     el.className = `toast ${type}`;
     el.textContent = message;
+    if (action && action.label && typeof action.onClick === 'function') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'toast-act';
+      btn.textContent = action.label;
+      btn.addEventListener('click', () => {
+        el.remove();
+        action.onClick();
+      });
+      el.appendChild(btn);
+    }
     root.appendChild(el);
     setTimeout(() => {
       el.style.opacity = '0';
       el.style.transform = 'translateY(6px)';
       el.style.transition = '.25s';
       setTimeout(() => el.remove(), 260);
-    }, 3600);
+    }, action ? 8000 : 3600);
+  }
+
+  // ---------------------------------------------------------------- 轮询调度
+  // 审计 P1-6 / P1-4：以前每个视图自己 setTimeout/setInterval，写真页同时有
+  // activity 2s + photo 1.2s + queue 1.2s，NAS 上就是持续的小请求风暴；五个
+  // 「启动 + 轮询」的 action 还各写了一遍同样的代码。
+  //
+  // 现在全站只有一个 500ms 的调度器：
+  // · 同名订阅（key）去重，不会因为重复进页面叠加请求；
+  // · 同一个订阅在途时不重发（慢接口不会越积越多）；
+  // · 全站同时最多 3 个在途轮询，超出的顺延到下一 tick；
+  // · 页面隐藏时统一降到 15 秒，切回前台立即补一次；
+  // · 连续失败 3 次退避到 30 秒并只提示一次，恢复后自动回到正常间隔。
+  const pollHub = new Map();
+  const POLL_TICK_MS = 500;
+  const POLL_MAX_INFLIGHT = 3;
+  const POLL_HIDDEN_MS = 15000;
+  const POLL_BACKOFF_MS = 30000;
+  const POLL_LOST_AFTER = 3;
+  let pollTicker = null;
+
+  function pollInflightCount() {
+    let count = 0;
+    pollHub.forEach((entry) => { if (entry.inFlight) count += 1; });
+    return count;
+  }
+
+  function pollEnsureTicker() {
+    if (pollTicker) return;
+    pollTicker = setInterval(pollTick, POLL_TICK_MS);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      // 切回前台：把被后台降频拖住的订阅提前，立刻补一帧，不用等 15 秒。
+      const now = Date.now();
+      pollHub.forEach((entry) => {
+        entry.nextAt = Math.min(entry.nextAt, now);
+        entry.lost = false;
+      });
+    });
+  }
+
+  function pollSubscribe(key, every, fn, opts = {}) {
+    const wait = Math.max(POLL_TICK_MS, Number(every) || 2000);
+    const prev = pollHub.get(key);
+    if (prev && prev.inFlight && prev.fn === fn) return prev; // 同一订阅还在跑，别重置节奏
+    pollEnsureTicker();
+    const entry = {
+      key,
+      every: wait,
+      fn,
+      when: opts.when || null,
+      priority: !!opts.priority,
+      onError: opts.onError || null,
+      inFlight: false,
+      fails: 0,
+      lost: false,
+      lastRun: prev ? prev.lastRun : 0,
+      nextAt: Date.now() + (opts.immediate === false ? wait : 0),
+    };
+    pollHub.set(key, entry);
+    return entry;
+  }
+
+  function pollStop(key) {
+    pollHub.delete(key);
+  }
+
+  function pollStopPrefix(prefix) {
+    Array.from(pollHub.keys()).forEach((key) => {
+      if (key.startsWith(prefix)) pollHub.delete(key);
+    });
+  }
+
+  function pollKick(key) {
+    const entry = pollHub.get(key);
+    if (!entry) return;
+    entry.fails = 0;
+    entry.lost = false;
+    entry.nextAt = Date.now();
+  }
+
+  function pollEvery(entry) {
+    if (typeof entry.dynamicEvery === 'function') {
+      const value = Number(entry.dynamicEvery());
+      if (value > 0) return Math.max(POLL_TICK_MS, value);
+    }
+    return entry.every;
+  }
+
+  async function pollRun(entry) {
+    if (entry.inFlight || !pollHub.has(entry.key)) return;
+    if (entry.when && !entry.when()) {
+      entry.nextAt = Date.now() + pollEvery(entry);
+      return;
+    }
+    if (!entry.priority && pollInflightCount() >= POLL_MAX_INFLIGHT) {
+      entry.nextAt = Date.now() + POLL_TICK_MS;
+      return;
+    }
+    entry.inFlight = true;
+    entry.lastRun = Date.now();
+    try {
+      await entry.fn();
+      if (entry.fails >= POLL_LOST_AFTER && entry.onError) entry.onError(null, entry, true);
+      entry.fails = 0;
+      entry.lost = false;
+      entry.nextAt = Date.now() + (document.hidden ? Math.max(POLL_HIDDEN_MS, pollEvery(entry)) : pollEvery(entry));
+    } catch (err) {
+      entry.fails += 1;
+      if (entry.fails >= POLL_LOST_AFTER) {
+        entry.lost = true;
+        entry.nextAt = Date.now() + POLL_BACKOFF_MS;
+        if (entry.onError) {
+          try { entry.onError(err, entry, false); } catch (_) { /* 提示失败不影响轮询 */ }
+        }
+      } else {
+        entry.nextAt = Date.now() + Math.max(pollEvery(entry), 2000) * entry.fails;
+      }
+    } finally {
+      entry.inFlight = false;
+    }
+  }
+
+  function pollTick() {
+    const now = Date.now();
+    pollHub.forEach((entry) => {
+      if (entry.inFlight || entry.nextAt > now) return;
+      // 后台标签页统一 15 秒：nextAt 可能是隐藏前按 1.2 秒排的。
+      if (document.hidden && entry.lastRun && now - entry.lastRun < POLL_HIDDEN_MS) {
+        entry.nextAt = entry.lastRun + POLL_HIDDEN_MS;
+        return;
+      }
+      pollRun(entry);
+    });
+  }
+
+  // 「启动接口 → 轮询状态 → 终态收尾」收敛成一个函数（审计 P1-4）：
+  // 以前 NFO 重建、本地同步、补图、集封面、封面刷新各写一遍，字段改名要改九处。
+  const JOB_ACTIVE_STATES = new Set(['running', 'queued', 'pending', 'waiting']);
+  async function runJob(opts) {
+    const {
+      key, start, status, every = 2000, onUpdate, onDone, onLost,
+    } = opts;
+    if (start) await start();
+    if (!key || typeof status !== 'function') throw new Error('runJob 缺少 key/status');
+    pollSubscribe(key, every, async () => {
+      const snapshot = await status();
+      if (onUpdate) onUpdate(snapshot);
+      if (!snapshot || !JOB_ACTIVE_STATES.has(String(snapshot.state || ''))) {
+        pollStop(key);
+        if (onDone) onDone(snapshot || {});
+      }
+    }, {
+      immediate: true,
+      onError: (err, entry, recovered) => {
+        if (!onLost) return;
+        onLost(err, entry, recovered);
+      },
+    });
   }
 
   function thumbURL(src, width = 360, version = '') {
@@ -658,7 +936,7 @@
     updateSidebarCounts();
   }
 
-  async function refreshActivity() {
+  async function refreshActivity(strict = false) {
     try {
       const detailId = state.route.name === 'drama' && state.detail ? Number(state.detail.id) : 0;
       const data = await api(gurl('/activity?include_stats=0' + (detailId ? `&drama_id=${detailId}` : '')));
@@ -683,7 +961,21 @@
         }
         state.detailActiveCount = activeForDetail.length;
       }
-    } catch (_) {}
+      state.activityFailedAt = 0;
+    } catch (err) {
+      // strict 模式给轮询调度器用：连续失败要退避并提示，不能静默停在上一帧（F4）。
+      state.activityFailedAt = Date.now();
+      if (strict) throw err;
+    }
+  }
+
+  // 旧横幅（扫描/封面/翻译）共用：总量未知时不画 3% 假进度，改成 indeterminate。
+  function setBarFill(fillEl, done, total) {
+    if (!fillEl) return;
+    const bar = fillEl.parentElement;
+    const unknown = !Number(total);
+    if (bar) bar.classList.toggle('indeterminate', unknown);
+    fillEl.style.width = unknown ? '32%' : `${Math.min(99.9, (Number(done) / Number(total)) * 100).toFixed(1)}%`;
   }
 
   function updateCoverBanner(covers) {
@@ -703,8 +995,8 @@
     $('#cover-message').textContent = covers.message || '正在处理…';
     const total = Number(covers.total) || 0;
     const done = Number(covers.done) || 0;
-    $('#cover-counter').textContent = total ? `${done} / ${total} 集` : '';
-    $('#cover-fill').style.width = total ? `${Math.min(100, (done / total) * 100).toFixed(1)}%` : '3%';
+    $('#cover-counter').textContent = total ? `${done} / ${total} 集` : (done ? `已处理 ${done} 集` : '');
+    setBarFill($('#cover-fill'), done, total);
   }
 
   // 批量翻译进度条：任务跑起来时显示 done/total，失败时留在屏幕上给「重试失败项」
@@ -770,8 +1062,8 @@
     $('#translate-message').textContent = job.message || '正在翻译…';
     const total = Number(job.total) || 0;
     const done = Number(job.done) || 0;
-    $('#translate-counter').textContent = total ? `${done} / ${total}` : '';
-    $('#translate-fill').style.width = total ? `${Math.min(100, (done / total) * 100).toFixed(1)}%` : '3%';
+    $('#translate-counter').textContent = total ? `${done} / ${total}` : (done ? `已译 ${done} 部` : '');
+    setBarFill($('#translate-fill'), done, total);
   }
 
   function updateFailureBanner(summary) {
@@ -805,12 +1097,12 @@
     const detailDone = scan.detail_done || 0;
     if (detailTotal) {
       $('#scan-counter').textContent = `${detailDone} / ${detailTotal} 部`;
-      $('#scan-fill').style.width = `${Math.min(100, (detailDone / detailTotal) * 100).toFixed(1)}%`;
+      setBarFill($('#scan-fill'), detailDone, detailTotal);
     } else {
       const pages = scan.pages || 0;
       const done = scan.done_pages || 0;
-      $('#scan-counter').textContent = pages ? `${done} / ${pages} 页` : '';
-      $('#scan-fill').style.width = pages ? `${Math.min(100, (done / pages) * 100).toFixed(1)}%` : '3%';
+      $('#scan-counter').textContent = pages ? `${done} / ${pages} 页` : (done ? `已扫 ${done} 页` : '');
+      setBarFill($('#scan-fill'), done, pages);
     }
   }
 
@@ -1275,13 +1567,16 @@
     }
   }
 
+  // 维护任务（重采等）的轮询。审计 P1-3：以前最多 180 次 × 1.2s 就 return，
+  // 什么也不提示，UI 永久停在「进行中」。现在不设上限，交给调度器：连续 3 次
+  // 请求失败才提示「连接断了」，并给一个立即重试的按钮，后台恢复后自动继续。
   function watchJob(jobId, dramaId = 0) {
-    let tries = 0;
-    const tick = async () => {
-      tries += 1;
-      try {
-        const res = await api(`/jobs/${jobId}`);
-        const job = res.job || {};
+    const key = `job:${jobId}`;
+    runJob({
+      key,
+      every: 1200,
+      status: async () => (await api(`/jobs/${jobId}`)).job || {},
+      onDone: (job) => {
         if (job.state === 'done') {
           toast(job.message || '后台任务完成', 'ok');
           if (dramaId && state.route.name === 'drama' && state.detail && Number(state.detail.id) === Number(dramaId)) {
@@ -1291,19 +1586,19 @@
           refreshActivity();
           if (state.route.name === 'tasks') loadTaskCenter(false);
           if (state.route.name === 'health') loadAssetHealth(true);
-          return;
-        }
-        if (job.state === 'error') {
+        } else if (job.state === 'error') {
           toast(job.error || job.message || '后台任务失败', 'err');
           if (state.route.name === 'tasks') loadTaskCenter(false);
-          return;
         }
-        if (tries < 180) setTimeout(tick, 1200);
-      } catch (_) {
-        if (tries < 180) setTimeout(tick, 2500);
-      }
-    };
-    setTimeout(tick, 600);
+      },
+      onLost: (err, entry, recovered) => {
+        if (recovered) return;
+        toast('进度连接已断开，任务可能仍在后台跑；恢复后会自动继续', 'warn', {
+          label: '立即重试',
+          onClick: () => pollKick(key),
+        });
+      },
+    }).catch((err) => toast(err.message, 'err'));
   }
 
   async function openCoverDiagnose(dramaId) {
@@ -1636,7 +1931,6 @@
   }
 
   // ------------------------------------------------------------ 任务中心
-  let taskTimer = null;
   let taskBusy = false;
   let taskCenter = { summary: {}, jobs: [], downloads: [], logs: [] };
 
@@ -1655,7 +1949,11 @@
       tcTile('已暂停', s.download_paused || 0, s.download_paused ? '可逐条恢复' : '没有暂停', s.download_paused ? 'warn' : '', '#/downloads'),
       tcTile('维护任务', s.jobs_active || 0, s.jobs_active ? '后台执行中' : '空闲', s.jobs_active ? 'blue' : '', '#/tasks'),
       tcTile('采集', s.scan_state === 'running' ? '进行中' : '空闲', s.scan_state === 'running' ? '正在扫描站点' : '等待下次扫描', s.scan_state === 'running' ? 'blue' : '', '#/scans'),
-      tcTile('写真', s.photo_state === 'running' ? '采集中' : s.photo_merge_state === 'running' ? '合并中' : `待采 ${s.photo_pending || 0}`, s.photo_failed ? `失败 ${s.photo_failed}` : (s.photo_merge_queue ? `合并队列 ${s.photo_merge_queue}` : (s.photo_queue ? `下载队列 ${s.photo_queue}` : '合并队列正常')), s.photo_failed ? 'bad' : (s.photo_state === 'running' || s.photo_merge_state === 'running' ? 'blue' : ''), '#/photos'),
+      tcTile('写真',
+        s.photo_state === 'running' ? `${s.photo_label || '任务'}中` : (s.photo_state && s.photo_state !== 'idle' ? (STATE_LABEL[s.photo_state] || '空闲') : `待采 ${s.photo_pending || 0}`),
+        s.photo_failed ? `失败 ${s.photo_failed}` : (s.photo_merge_state === 'running' ? '合并中' : (s.photo_merge_queue ? `合并队列 ${s.photo_merge_queue}` : (s.photo_queue ? `下载队列 ${s.photo_queue}` : '队列正常'))),
+        s.photo_failed ? 'bad' : (s.photo_state === 'running' || s.photo_merge_state === 'running' ? 'blue' : ''),
+        '#/photos'),
       tcTile('字幕', s.subtitles_busy || 0, s.subtitles_failed ? `失败 ${s.subtitles_failed}` : '队列正常', s.subtitles_failed ? 'warn' : '', '#/subtitles'),
     ].join('');
   }
@@ -1664,6 +1962,14 @@
     const tone = job.state === 'error' ? 'bad' : (job.state === 'running' ? 'blue' : (job.state === 'done' ? 'good' : ''));
     const stateText = { queued: '排队', running: '进行中', done: '完成', error: '失败' }[job.state] || job.state;
     const logs = (job.logs || []).map((line) => `<div class="tc-logline ${line.level || 'info'}"><span>${h(line.at || '')}</span>${h(line.message || '')}</div>`).join('');
+    // P0-5：维护任务的 progress 是 0–100 的整数，这里包一层契约渲染，别再用三段跳。
+    const percent = Math.max(0, Math.min(100, Number(job.progress) || 0));
+    const progress = {
+      percent,
+      indeterminate: job.state === 'running' && percent <= 0,
+      tone: job.state === 'error' ? 'bad' : job.state === 'done' ? 'ok' : '',
+      done: percent, total: null, unit: '', failed: 0,
+    };
     return `<details class="tc-job ${tone}" data-job="${job.id}">
       <summary>
         <span class="tc-job-state">${stateText}</span>
@@ -1671,7 +1977,7 @@
         <span class="tc-job-time">${h(String(job.started_at || job.created_at || '').slice(11, 19))}</span>
       </summary>
       <div class="tc-job-body">
-        <div class="tc-job-meta">${job.message ? h(job.message) : ''}${job.error ? `<b class="bad">${h(job.error)}</b>` : ''}</div>
+        <div class="tc-job-meta">${progressHTML(progress, { count: false })}${job.message ? h(job.message) : ''}${job.error ? `<b class="bad">${h(job.error)}</b>` : ''}</div>
         <div class="tc-job-logs">${logs || '<span class="dim">暂无日志</span>'}</div>
         ${job.drama_id ? `<a class="btn sm ghost" href="#/drama/${job.drama_id}">打开剧集</a>` : ''}
       </div>
@@ -1706,20 +2012,23 @@
 
   function photoTaskJobRows(status) {
     const defs = [
-      ['扫描', status.scan],
-      ['采集', status.collect],
-      ['标签', status.tag],
+      ['扫描', 'scan', status.scan, '页'],
+      ['采集', 'collect', status.collect, '本'],
+      ['合并', 'merge', status.merge, '本'],
+      ['标签', 'tag', status.tag, '本'],
     ];
-    const stateText = { running: '进行中', done: '已完成', error: '失败', idle: '空闲' };
-    return defs.map(([label, job]) => {
+    return defs.map(([label, key, job, unit]) => {
+      const progress = jobProgress(job, unit);
       const state = (job && job.state) || 'idle';
-      const total = Number((job && (job.current_total || job.total)) || 0);
-      const done = Number((job && (job.current_done || job.done)) || 0);
       const message = (job && (job.current || job.message)) || '等待任务';
-      return `<div class="tc-dl ${state === 'error' ? 'failed' : (state === 'running' ? 'downloading' : '')}">
-        <span class="tc-dl-state">${h(stateText[state] || state)}</span>
-        <div class="tc-dl-title"><span>${h(label)}</span><small>${h(message)}</small></div>
-        <span class="tc-dl-num">${total ? `${done}/${total}` : '—'}</span>
+      const tone = state === 'error' ? 'failed' : (progress && progress.state === 'running' ? 'downloading' : '');
+      return `<div class="tc-dl ${tone}">
+        <span class="tc-dl-state">${h(STATE_LABEL[state] || state)}</span>
+        <div class="tc-dl-title">
+          <span>${h(label)}</span><small>${h(message)}</small>
+          ${progress ? progressHTML(progress, { unit }) : ''}
+        </div>
+        <span class="tc-dl-num">${progress ? progressCount(progress, unit) : '—'}</span>
       </div>`;
     }).join('');
   }
@@ -1777,14 +2086,12 @@
         </section>
       </div>`;
     await loadPhotoTaskCenter(true);
-    if (taskTimer) clearInterval(taskTimer);
     let photoTaskTick = 0;
-    taskTimer = setInterval(() => {
-      if (document.hidden || state.route.name !== 'tasks' || state.group !== 'photo') return;
+    pollSubscribe('tasks:photo', 2500, async () => {
       photoTaskTick += 1;
       // 状态每 2.5 秒刷新；三个列表较慢，10 秒刷一次，避免 NAS 上四个请求一起打满。
-      loadPhotoTaskCenter(false, photoTaskTick % 4 === 0);
-    }, 2500);
+      await loadPhotoTaskCenter(false, photoTaskTick % 4 === 0);
+    }, { when: () => state.route.name === 'tasks' && state.group === 'photo' && !document.hidden });
   }
 
   async function loadPhotoTaskCenter(initial = false, refreshLists = true) {
@@ -1805,6 +2112,8 @@
       state.photo.stats = status.stats || {};
       state.photo.scan = status.jobs.scan || null;
       state.photo.job = status.jobs.collect || null;
+      // P0-4：任务中心以前漏掉 merge，合并队列在跑时四个状态卡全显示空闲
+      state.photo.merge = status.jobs.merge || null;
       state.photo.tagJob = status.jobs.tag || null;
       state.photo.loaded = true;
       state.stats.photos = state.photo.stats;
@@ -1854,6 +2163,10 @@
         </div>
       </div>
       <div class="tc-summary" id="tc-summary"><div class="skeleton" style="height:90px"></div></div>
+      <section class="panel tc-panel tc-recent-panel">
+        <div class="panel-head"><div class="ph-title"><h2>最近任务</h2><span class="hint" id="tc-recent-meta">统一进度 · 重启后仍能看到「上次中断」</span></div></div>
+        <div class="tc-recent-list" id="tc-recent"><div class="empty-line">读取中…</div></div>
+      </section>
       <div class="tc-grid">
         <section class="panel tc-panel">
           <div class="panel-head"><div class="ph-title"><h2>后台维护</h2><span class="hint" id="tc-jobs-meta">读取中…</span></div></div>
@@ -1878,10 +2191,37 @@
       </section>`;
     bindTaskCenter();
     await loadTaskCenter(true);
-    if (taskTimer) clearInterval(taskTimer);
-    taskTimer = setInterval(() => {
-      if (!document.hidden && state.route.name === 'tasks') loadTaskCenter(false);
-    }, 3000);
+    pollSubscribe('tasks:center', 3000, () => loadTaskCenter(false), {
+      when: () => state.route.name === 'tasks' && !document.hidden,
+    });
+  }
+
+  function tcRecentHTML() {
+    const rows = taskCenter.recent || [];
+    if (!rows.length) {
+      return '<div class="tc-empty">还没有登记过的长任务。扫描、采集、封面补全、翻译跑起来后会出现在这里，重启容器也不会丢。</div>';
+    }
+    return rows.map((row) => {
+      const p = row.progress || {};
+      const state = STATE_LABEL[row.state] || row.state || '';
+      const progress = {
+        state: row.state,
+        percent: p.percent != null ? p.percent : null,
+        indeterminate: !!p.indeterminate,
+        tone: p.tone || '',
+        done: p.done || 0,
+        total: p.total != null ? p.total : null,
+        unit: p.unit || '',
+        failed: p.failed || 0,
+      };
+      const meta = [p.message || '', p.updated_at ? agoText(p.updated_at) : ''].filter(Boolean).join(' · ');
+      return `<div class="tc-recent-row ${p.tone || ''}">
+        <span class="tc-recent-title">${h(row.title || row.key || '')}</span>
+        <span class="tc-recent-state">${h(state)}</span>
+        <span class="tc-recent-prog">${progressHTML(progress, { unit: p.unit || '' })}</span>
+        <span class="tc-recent-msg">${h(meta)}</span>
+      </div>`;
+    }).join('');
   }
 
   function bindTaskCenter() {
@@ -1904,6 +2244,7 @@
         taskCenter = {
           summary: data.summary || {},
           jobs: data.jobs || [],
+          recent: data.recent || [],
           downloads: data.downloads || [],
           logs: taskCenter.logs || [],
         };
@@ -1924,6 +2265,10 @@
         }
         const meta = $('#tc-jobs-meta');
         if (meta) meta.textContent = taskCenter.jobs.length ? `${taskCenter.jobs.length} 条 · 每 3 秒刷新` : '空闲';
+        const recent = $('#tc-recent');
+        if (recent) recent.innerHTML = tcRecentHTML();
+        const recentMeta = $('#tc-recent-meta');
+        if (recentMeta) recentMeta.textContent = taskCenter.recent.length ? `${taskCenter.recent.length} 条 · 统一进度 · 重启后仍可查` : '统一进度 · 重启后仍能看到「上次中断」';
         const dls = $('#tc-dls');
         if (dls) dls.innerHTML = tcDownloadsHTML();
         updateNotifications();
@@ -2045,6 +2390,38 @@
       + tile('all', '≡', Number(c.all) || 0, '全部任务', canceled ? `含 ${canceled} 个已取消` : '队列全部记录');
   }
 
+  // 队列整体进度（P1-1）：完成集数 / 总集数 + 当前总速度 + 预估剩余时间。
+  // 字节数来自后端 summary 的 remaining_bytes（下载中按 progress 反推、
+  // 排队中按已完成任务的平均体积估），拿不到就只显示速度和剩余集数。
+  function queueOverallHTML() {
+    const q = queueState();
+    const s = q.summary || {};
+    const c = q.counts || {};
+    const downloading = Number(c.downloading) || 0;
+    const queued = Number(c.queued) || 0;
+    const paused = Number(c.paused) || 0;
+    const waiting = Number(c.waiting_disk) || 0;
+    const done = Number(c.done) || 0;
+    const failed = Number(c.failed) || 0;
+    const active = downloading + queued + paused + waiting;
+    const total = done + failed + active;
+    if (!total) return '';
+    const percent = Math.min(active ? 99 : 100, Math.round((done / total) * 100));
+    const speed = Number(s.speed) || 0;
+    const eta = Number(s.eta_seconds) || 0;
+    const tone = active ? '' : (failed ? 'warn' : 'ok');
+    const bits = [];
+    if (active) bits.push(`剩余 ${active} 集`);
+    if (failed) bits.push(`失败 ${failed} 集`);
+    if (speed > 0) bits.push(`当前 ${fmtBytes(speed)}/s`);
+    if (eta > 0) bits.push(`预计还要 ${fmtEta(eta)}`);
+    return `<div class="jprog ${tone}">
+        <div class="track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}"><i style="width:${percent}%"></i></div>
+        <span class="count">整体 ${done} / ${total} 集 · ${percent}%</span>
+      </div>
+      <div class="q-overall-meta">${bits.length ? bits.join(' · ') : '队列空闲'}</div>`;
+  }
+
   function queueBulkHTML() {
     const q = queueState();
     const failed = Number((q.counts || {}).failed) || 0;
@@ -2096,6 +2473,8 @@
   function updateQueueTiles() {
     const tiles = $('#q-tiles');
     if (tiles) tiles.innerHTML = queueTilesHTML();
+    const overall = $('#q-overall');
+    if (overall) overall.innerHTML = queueOverallHTML();
     const bulk = $('#q-bulk');
     if (bulk) bulk.innerHTML = queueBulkHTML();
     const alert = $('#q-alert');
@@ -2125,6 +2504,7 @@
         </div>
       </div>
       <div class="q-tiles" id="q-tiles">${queueTilesHTML()}</div>
+      <div class="q-overall" id="q-overall">${queueOverallHTML()}</div>
       <div class="q-toolbar">
         <label class="q-search"><span>⌕</span><input id="q-search" type="search" placeholder="搜索剧名或站点 ID…" value="${h(q.q)}" autocomplete="off"><button class="clr" data-action="q-search-clear" title="清空">×</button></label>
         <select class="select" id="q-sort">
@@ -2235,7 +2615,8 @@
     const st = String(task.state || 'queued');
     const progress = Math.max(0, Math.min(100, Number(task.progress) || 0));
     const speed = Number(task.speed) || 0;
-    const pct = st === 'done' ? 100 : progress;
+    // 下载中一律封顶 99%：后端进度可能已经 99.6，四舍五入成 100% 会让人以为卡死（P1-2）。
+    const pct = st === 'done' ? 100 : Math.min(99, Math.floor(progress));
     const pos = (queueState().page - 1) * queueState().pageSize + index + 1;
     let bar;
     if (st === 'failed') bar = '<span class="q-prog-na">等待重试</span>';
@@ -2749,7 +3130,6 @@
     { key: 'favorite', label: '收藏' },
   ];
   const PHOTO_STATE_LABEL = { new: '待采集', queued: '排队中', downloading: '下载中', merging: '合并中', done: '已合成', failed: '合成失败', partial: '部分合成' };
-  let photoTimer = null;
 
   function photoSynthSwitchHTML(stats = {}) {
     const p = state.photo;
@@ -2779,17 +3159,44 @@
     </div>${photoSynthSwitchHTML(stats)}`;
   }
 
-  function photoJobHTML(label, job, tone = '') {
-    if (!job || job.state !== 'running') return '';
-    const total = Number(job.current_total || job.total || 0);
-    const done = Number(job.current_done || job.done || 0);
+  // P0-7：终态至少保留 10 分钟供前端展示，结果（成功/失败数）不会一闪而过；
+  // 用户可以手动收起，收起后按 finished_at 记住，不会被 2 秒轮询又刷出来。
+  const PHOTO_TERMINAL_KEEP_MS = 10 * 60 * 1000;
+
+  function photoTerminalVisible(key, job) {
+    if (!job || !TERMINAL_STATES.has(String(job.state || ''))) return false;
+    const finished = parseTime(job.finished_at);
+    if (!finished || Date.now() - finished > PHOTO_TERMINAL_KEEP_MS) return false;
+    return !state.photo.dismissed.has(`${key}:${job.finished_at}`);
+  }
+
+  function photoJobHTML(label, job, opts = {}) {
+    if (!job) return '';
+    const options = typeof opts === 'string' ? { tone: opts } : (opts || {});
+    const progress = jobProgress(job, options.unit || '');
+    if (!progress) return '';
+    const key = options.key || '';
+    const terminal = TERMINAL_STATES.has(progress.state);
+    if (terminal && (!key || !photoTerminalVisible(key, job))) return '';
+    const tone = terminal ? (progress.tone || '') : (options.tone || 'busy');
     const message = job.current || job.message || '准备中…';
-    const extra = job.state === 'running' && job.queue ? ` · 队列 ${job.queue}` : '';
-    return `<div class="photo-banner ${tone}">
-      <div class="photo-pulse"></div>
-      <div class="photo-banner-text"><b>${h(label)}</b><span>${h(message)}${extra}</span></div>
-      <div class="photo-banner-bar"><span style="width:${pct(done, total)}%"></span></div>
-      <div class="photo-banner-count">${done} / ${total || '—'}</div>
+    const extra = Number(job.queue || progress.queue || 0) ? ` · 队列 ${job.queue || progress.queue}` : '';
+    const sub = terminal ? '' : progressSubline(progress);
+    // 运行中补一句「最后一次进度更新」：超过 45 秒没动就直说，别让用户猜是不是卡死。
+    const stamp = job.updated_at || progress.updated_at || job.started_at || '';
+    const ago = terminal || !stamp ? '' : agoText(stamp);
+    const stale = !terminal && stamp && Date.now() - parseTime(stamp) > 45000;
+    const subline = terminal ? '' : [sub, ago ? (stale ? `${ago}没更新，上游可能较慢` : `更新于 ${ago}`) : ''].filter(Boolean).join(' · ');
+    const title = terminal ? `${label}${STATE_LABEL[progress.state] || ''}` : label;
+    return `<div class="photo-banner ${tone} ${progress.indeterminate ? 'indeterminate' : ''}">
+      ${terminal ? '' : '<div class="photo-pulse"></div>'}
+      <div class="photo-banner-text">
+        <b>${h(title)}</b>
+        <span>${h(message)}${h(extra)}</span>
+        ${subline ? `<small class="dim">${h(subline)}</small>` : ''}
+      </div>
+      ${progressHTML(progress, { unit: options.unit || '' })}
+      ${terminal ? `<button class="photo-banner-close" data-action="photo-banner-close" data-key="${h(key)}" data-stamp="${h(job.finished_at || '')}" title="收起">×</button>` : ''}
     </div>`;
   }
 
@@ -2808,7 +3215,7 @@
       current_done: job.scanned || 0,
       current_total: job.total || 0,
       current: bits.join(' · '),
-    }, 'soft');
+    }, { tone: 'soft', unit: '本' });
   }
 
   function photoPdfRepairBannerHTML() {
@@ -2828,7 +3235,7 @@
       current_done: repairing ? (job.repaired || 0) : (job.scanned || 0),
       current_total: repairing ? fixTotal : (job.total || 0),
       current: bits.join(' · '),
-    }, 'soft');
+    }, { tone: 'soft', unit: '本' });
   }
 
   function photoCbzBannerHTML() {
@@ -2844,16 +3251,16 @@
       current_done: job.scanned || 0,
       current_total: job.total || 0,
       current: bits.join(' · '),
-    }, 'soft');
+    }, { tone: 'soft', unit: '本' });
   }
 
   function photoBannersHTML() {
     const p = state.photo;
     return [
-      photoJobHTML('正在扫描写真分类', p.scan),
-      photoJobHTML('正在下载套图', p.job, 'busy'),
-      photoJobHTML('正在合并 CBZ', p.merge, 'soft'),
-      photoJobHTML('正在同步写真标签', p.tagJob, 'soft'),
+      photoJobHTML('写真扫描', p.scan, { key: 'scan', unit: '页', tone: 'busy' }),
+      photoJobHTML('套图采集', p.job, { key: 'collect', unit: '本', tone: 'busy' }),
+      photoJobHTML('CBZ 合并', p.merge, { key: 'merge', unit: '本', tone: 'soft' }),
+      photoJobHTML('标签同步', p.tagJob, { key: 'tag', unit: '本', tone: 'soft' }),
       photoRepairBannerHTML(),
       photoPdfRepairBannerHTML(),
       photoCbzBannerHTML(),
@@ -3158,17 +3565,19 @@
     } catch (_) {}
   }
 
+  // 写真页只需要订阅一条状态流：有任务 1.2 秒、空闲 5 秒，交给调度器按 when 判断
+  // 路由（离开页面自动停摆，不再靠 setTimeout 自己续命）。
   function startPhotoPolling() {
-    if (photoTimer) clearTimeout(photoTimer);
-    photoPollTick();
-  }
-
-  async function photoPollTick() {
-    if (state.route.name !== 'photos') return;
-    if (!document.hidden) await refreshPhotoStatus();
-    const p = state.photo || {};
-    const busy = [p.scan, p.job, p.merge, p.tagJob].some((job) => job && job.state === 'running');
-    photoTimer = setTimeout(photoPollTick, document.hidden ? 15000 : (busy ? 1200 : 5000));
+    const busy = () => {
+      const p = state.photo || {};
+      return [p.scan, p.job, p.merge, p.tagJob].some((job) => job && job.state === 'running');
+    };
+    const entry = pollSubscribe('photo:status', 1200, refreshPhotoStatus, {
+      when: () => state.route.name === 'photos',
+      immediate: true,
+    });
+    // 空闲时不必 1.2 秒一次：每次跑完根据任务状态改间隔。
+    entry.dynamicEvery = () => (busy() ? 1200 : 5000);
   }
 
   async function photoScanStart(payload, close = null) {
@@ -3351,31 +3760,25 @@
     if (el) el.innerHTML = photoBannersHTML();
   }
 
-  // 修复是后台任务：所有进度都来自这一个轮询，页面上用 photo-banner 的进度条显示。
-  // 只有一份定时器，重复进入页面不会叠加请求。
+  // 修复是后台任务：进度交给全站调度器，重复进入页面不会叠加请求（同名订阅去重）。
   function startPhotoRepairPolling() {
-    if (state.photo.repairTimer) return;
-    const tick = async () => {
-      let job;
-      try {
-        job = await api('/photos/title-repair/status');
-      } catch (err) {
-        state.photo.repairTimer = null;
-        return;
-      }
+    pollSubscribe('photo:repair', 1200, async () => {
+      const job = await api('/photos/title-repair/status');
       state.photo.repair = job;
       markRepairProgress(job);
       updatePhotoBanners();
       if (!job || job.state !== 'running') {
-        state.photo.repairTimer = null;
+        pollStop('photo:repair');
         toast((job && job.message) || '修复结束', job && job.state === 'error' ? 'err' : 'ok');
         await refreshPhotoStatus();
         if (state.route.name === 'photos') await renderPhotosView();
-        return;
       }
-      state.photo.repairTimer = setTimeout(tick, 1200);
-    };
-    state.photo.repairTimer = setTimeout(tick, 700);
+    }, {
+      onLost: () => {
+        pollStop('photo:repair');
+        toast('修复进度连接断开，可稍后回来看结果', 'warn');
+      },
+    });
   }
 
   // 进入页面时对齐一次：任务可能是在别的页面启动的，也可能早就跑完了。
@@ -3420,25 +3823,20 @@
   }
 
   function startPhotoPdfRepairPolling() {
-    if (state.photo.pdfRepairTimer) return;
-    const tick = async () => {
-      let job;
-      try {
-        job = await api('/photos/pdf-repair/status');
-      } catch (err) {
-        state.photo.pdfRepairTimer = null;
-        return;
-      }
+    pollSubscribe('photo:pdf-repair', 1500, async () => {
+      const job = await api('/photos/pdf-repair/status');
       state.photo.pdfRepair = job;
       updatePhotoBanners();
       if (!job || job.state !== 'running') {
-        state.photo.pdfRepairTimer = null;
+        pollStop('photo:pdf-repair');
         toast((job && job.message) || '扫描结束', job && job.state === 'error' ? 'err' : 'ok');
-        return;
       }
-      state.photo.pdfRepairTimer = setTimeout(tick, 1500);
-    };
-    state.photo.pdfRepairTimer = setTimeout(tick, 800);
+    }, {
+      onLost: () => {
+        pollStop('photo:pdf-repair');
+        toast('PDF 修复进度连接断开，可稍后回来看结果', 'warn');
+      },
+    });
   }
 
   async function syncPhotoPdfRepair() {
@@ -3480,26 +3878,21 @@
   }
 
   function startPhotoCbzPolling() {
-    if (state.photo.cbzTimer) return;
-    const tick = async () => {
-      let job;
-      try {
-        job = await api('/photos/cbz/status');
-      } catch (err) {
-        state.photo.cbzTimer = null;
-        return;
-      }
+    pollSubscribe('photo:cbz', 1200, async () => {
+      const job = await api('/photos/cbz/status');
       state.photo.cbz = job;
       updatePhotoBanners();
       if (!job || job.state !== 'running') {
-        state.photo.cbzTimer = null;
+        pollStop('photo:cbz');
         toast((job && job.message) || '转换结束', job && job.state === 'error' ? 'err' : 'ok');
         if (job && job.state === 'done') renderPhotosView();
-        return;
       }
-      state.photo.cbzTimer = setTimeout(tick, 1200);
-    };
-    state.photo.cbzTimer = setTimeout(tick, 800);
+    }, {
+      onLost: () => {
+        pollStop('photo:cbz');
+        toast('CBZ 转换进度连接断开，可稍后回来看结果', 'warn');
+      },
+    });
   }
 
   async function syncPhotoCbz() {
@@ -4434,7 +4827,6 @@
   });
 
   // 字幕队列：状态卡 + 筛选/搜索/分页 + 日志，停留期间每 2 秒刷新
-  let subtitleTimer = null;
   const subUI = { state: 'all', q: '', page: 1, size: 30, total: 0, logSig: '', rowsSig: '', wired: false };
   const SUB_STATE_LABEL = {
     queued: '排队', running: '翻译中', done: '完成', failed: '失败',
@@ -4514,7 +4906,6 @@
     const label = SUB_STATE_LABEL[job.state] || job.state;
     const total = Number(job.total_cues || 0);
     const done = Number(job.done_cues || 0);
-    const p = total ? Math.min(100, Math.round((done / total) * 100)) : (job.state === 'done' ? 100 : 0);
     const title = job.drama_title || `#${job.drama_id}`;
     const msg = String(job.error || job.message || job.stage || '');
     const actions = [];
@@ -4524,10 +4915,27 @@
     if (['failed', 'canceled', 'skipped'].includes(job.state)) {
       actions.push(`<button class="btn sm" data-action="subtitle-retry-one" data-id="${job.id}">重试</button>`);
     }
-    const progress = (job.state === 'running' || total)
-      ? `<div class="sub-bar"><i style="width:${p}%"></i></div>
-         <span class="c-pct">${done}/${total || '?'}${total ? ` · ${p}%` : ''}</span>`
-      : `<span class="c-pct">${job.state === 'queued' ? '等待调度' : ''}</span>`;
+    // P0-6：ASR 阶段还没有总句数，画 indeterminate + 「已识别 N 句」，
+    // 不再拿 done/total=0 算出一个假的 0% 或直接写 3%。
+    let bar = job.progress;
+    if (!bar) {
+      const running = job.state === 'running' || job.state === 'queued';
+      bar = {
+        state: job.state, done, total: total || null, unit: '句', failed: 0,
+        percent: total ? Math.min(running ? 99 : 100, Math.round((done / total) * 100)) : (job.state === 'done' ? 100 : null),
+        indeterminate: running && !total,
+        tone: job.state === 'done' ? 'ok' : job.state === 'failed' ? 'bad' : '',
+        sub_total: null,
+      };
+    }
+    const showBar = job.state === 'running' || job.state === 'queued' || total > 0;
+    const asr = String(job.stage || '') === 'asr';
+    const barHTML = showBar
+      ? progressHTML(bar, { unit: '句', label: asr ? `已识别 ${done} 句` : '' })
+      : '';
+    const progress = showBar
+      ? `${barHTML}${job.state === 'queued' ? '<span class="c-pct">等待调度</span>' : ''}`
+      : '';
     return `<div class="sub-row ${job.state}">
       <div class="c-state">
         <span class="st ${job.state}">${h(label)}</span>
@@ -4610,34 +5018,19 @@
     }
   }
 
+  // 字幕页的实时刷新：调度器负责去重、在途不重发、后台 15 秒；这里只管「是否开着」。
   function ensureSubtitleTimer() {
-    if (subtitleTimer) return;
-    // 链式调度而不是固定 setInterval：后台标签页 15 秒一次，前台 2 秒一次；
-    // 上一次请求没回来之前不会叠加下一轮，避免 NAS 上请求越积越多。
-    const schedule = () => {
-      if (subtitleTimer || !$('#subtitle-board')) return;
-      subtitleTimer = setTimeout(tick, document.hidden ? 15000 : 2000);
-    };
-    const tick = async () => {
-      subtitleTimer = null;
-      if (!$('#subtitle-board')) return;
+    pollSubscribe('subtitles', 2000, async () => {
       const live = $('#sub-live');
-      if (!document.hidden && live && live.checked) {
-        try {
-          await Promise.all([loadSubtitleBoard(true), loadSubtitleLog(false)]);
-        } catch (_) {
-          // 下一轮再试
-        }
-      }
-      schedule();
-    };
-    schedule();
+      if (!$('#subtitle-board') || !live || !live.checked) return;
+      await Promise.all([loadSubtitleBoard(true), loadSubtitleLog(false)]);
+    }, { when: () => !!$('#subtitle-board') && !document.hidden });
   }
 
   async function loadSubtitleBoard(silent = false) {
     const board = $('#subtitle-board');
     if (!board) {
-      if (subtitleTimer) { clearInterval(subtitleTimer); subtitleTimer = null; }
+      pollStop('subtitles');
       return;
     }
     wireSubtitleUI();
@@ -5295,16 +5688,24 @@
   }
 
   // ------------------------------------------------------------------ actions
-  // 批量翻译在后台线程跑：轮询期间把进度推给顶部横幅，结束后由横幅弹出结果
-  async function watchTranslateJob() {
-    for (let i = 0; i < 300; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      let job = null;
-      try { job = (await api(gurl('/translate'))).translate; } catch (_) { return; }
-      if (!job) return;
-      updateTranslateBanner(job);
-      if (job.state !== 'running') return;
-    }
+  // 批量翻译在后台线程跑：交给自己调度器轮询（以前是 300 次 for 循环，超时就悄悄
+  // 不更新了）。终态由横幅展示 + 失败项可重试。
+  function watchTranslateJob() {
+    const key = 'translate';
+    runJob({
+      key,
+      every: 1000,
+      status: async () => (await api(gurl('/translate'))).translate || {},
+      onUpdate: (job) => updateTranslateBanner(job),
+      onDone: (job) => {
+        updateTranslateBanner(job);
+        if (job.state === 'done') loadStats();
+      },
+      onLost: () => toast('翻译进度连接已断开，横幅可能停在上一帧；可刷新查看结果', 'warn', {
+        label: '立即重试',
+        onClick: () => pollKick(key),
+      }),
+    }).catch(() => { /* 启动失败时由调用方 toast */ });
   }
 
   async function handleAction(el) {
@@ -5371,6 +5772,15 @@
       case 'photo-collect-selected': await photoCollectSelected(); break;
       case 'photo-collect-filter': await photoCollectFilter(); break;
       case 'photo-collect-undone': await photoCollectFilter('undone'); break;
+      case 'photo-banner-close': {
+        // P0-7：终态横幅可以手动收起，收起后按 finished_at 记住
+        const key = el.dataset.key || '';
+        const stamp = el.dataset.stamp || '';
+        if (key) state.photo.dismissed.add(`${key}:${stamp}`);
+        if (state.route.name === 'tasks' && state.group === 'photo') await loadPhotoTaskCenter(false, false);
+        else updatePhotoBanners();
+        break;
+      }
       case 'photo-tag-sync': await photoSyncTags(); break;
       case 'photo-title-repair': await photoRepairTitles(); break;
       case 'photo-pdf-repair': await photoRepairPdfs(); break;
@@ -5964,17 +6374,17 @@
         try {
           const res = await api(gurl('/nfo/rebuild'), { method: 'POST', body: { group: state.group } });
           toast(res.message || '重建已开始', 'ok');
-          const poll = setInterval(async () => {
-            try {
-              const st = (await api(gurl('/nfo/rebuild'))).rebuild;
-              if (status) status.textContent = st.message || '';
-              if (st.state !== 'running') {
-                clearInterval(poll);
-                el.disabled = false;
-                toast(st.message || '重建完成', st.state === 'error' ? 'err' : 'ok');
-              }
-            } catch (_) { clearInterval(poll); el.disabled = false; }
-          }, 2000);
+          await runJob({
+            key: `nfo:${state.group}`,
+            every: 2000,
+            status: async () => (await api(gurl('/nfo/rebuild'))).rebuild,
+            onUpdate: (st) => { if (status) status.textContent = st.message || ''; },
+            onDone: (st) => {
+              el.disabled = false;
+              toast(st.message || '重建完成', st.state === 'error' ? 'err' : 'ok');
+            },
+            onLost: () => { el.disabled = false; toast('重建进度连接断开，可稍后回来查看结果', 'warn'); },
+          });
         } catch (err) {
           if (status) status.textContent = err.message;
           toast(err.message, 'err');
@@ -5993,17 +6403,17 @@
           } else {
             const res = await api(gurl('/local/sync'), { method: 'POST', body: { group: state.group } });
             toast(res.message || '同步已开始', 'ok');
-            const poll = setInterval(async () => {
-              try {
-                const st = (await api(gurl('/local/sync'))).local;
-                if (status) status.textContent = st.message || '';
-                if (st.state !== 'running') {
-                  clearInterval(poll);
-                  el.disabled = false;
-                  toast(st.message || '同步完成', st.state === 'error' ? 'err' : 'ok');
-                }
-              } catch (_) { clearInterval(poll); el.disabled = false; }
-            }, 2000);
+            await runJob({
+              key: `local-sync:${state.group}`,
+              every: 2000,
+              status: async () => (await api(gurl('/local/sync'))).local,
+              onUpdate: (st) => { if (status) status.textContent = st.message || ''; },
+              onDone: (st) => {
+                el.disabled = false;
+                toast(st.message || '同步完成', st.state === 'error' ? 'err' : 'ok');
+              },
+              onLost: () => { el.disabled = false; toast('同步进度连接断开，可稍后回来查看结果', 'warn'); },
+            });
             break;
           }
           el.disabled = false;
@@ -6025,19 +6435,19 @@
           } else {
             const res = await api(gurl('/images/repair'), { method: 'POST', body: { group: state.group } });
             toast(res.message || '补图已开始', 'ok');
-            const poll = setInterval(async () => {
-              try {
-                const st = (await api(gurl('/images/repair'))).images;
-                if (status) status.textContent = st.message || '';
-                if (st.state !== 'running') {
-                  clearInterval(poll);
-                  el.disabled = false;
-                  const errs = (st.errors || []).slice(0, 3).join('；');
-                  toast(st.message || '补全完成', st.state === 'error' || st.failed ? 'err' : 'ok');
-                  if (errs && status) status.textContent = `${st.message || ''}（${errs}）`;
-                }
-              } catch (_) { clearInterval(poll); el.disabled = false; }
-            }, 2000);
+            await runJob({
+              key: `image-repair:${state.group}`,
+              every: 2000,
+              status: async () => (await api(gurl('/images/repair'))).images,
+              onUpdate: (st) => { if (status) status.textContent = st.message || ''; },
+              onDone: (st) => {
+                el.disabled = false;
+                const errs = (st.errors || []).slice(0, 3).join('；');
+                toast(st.message || '补全完成', st.state === 'error' || st.failed ? 'err' : 'ok');
+                if (errs && status) status.textContent = `${st.message || ''}（${errs}）`;
+              },
+              onLost: () => { el.disabled = false; toast('补图进度连接断开，可稍后回来查看结果', 'warn'); },
+            });
             break;
           }
           el.disabled = false;
@@ -6060,17 +6470,17 @@
           } else {
             const res = await api(gurl('/images/repair'), { method: 'POST', body: { group: state.group, episodes: true } });
             toast(res.message || '集封面补全已开始', 'ok');
-            const poll = setInterval(async () => {
-              try {
-                const st = (await api(gurl('/images/repair'))).images;
-                if (status) status.textContent = st.message || '';
-                if (st.state !== 'running') {
-                  clearInterval(poll);
-                  el.disabled = false;
-                  toast(st.message || '集封面补全完成', st.state === 'error' || st.failed ? 'err' : 'ok');
-                }
-              } catch (_) { clearInterval(poll); el.disabled = false; }
-            }, 2500);
+            await runJob({
+              key: `episode-covers:${state.group}`,
+              every: 2500,
+              status: async () => (await api(gurl('/images/repair'))).images,
+              onUpdate: (st) => { if (status) status.textContent = st.message || ''; },
+              onDone: (st) => {
+                el.disabled = false;
+                toast(st.message || '集封面补全完成', st.state === 'error' || st.failed ? 'err' : 'ok');
+              },
+              onLost: () => { el.disabled = false; toast('集封面进度连接断开，可稍后回来查看结果', 'warn'); },
+            });
             break;
           }
           el.disabled = false;
@@ -6261,17 +6671,17 @@
         try {
           const res = await api(gurl('/art/refresh'), { method: 'POST', body: { group: state.group } });
           toast(res.message || '刷新已开始', 'ok');
-          const poll = setInterval(async () => {
-            try {
-              const st = (await api(gurl('/art/refresh'))).art;
-              if (status) status.textContent = st.message || '';
-              if (st.state !== 'running') {
-                clearInterval(poll);
-                el.disabled = false;
-                toast(st.message || '刷新完成', st.state === 'error' ? 'err' : 'ok');
-              }
-            } catch (_) { clearInterval(poll); el.disabled = false; }
-          }, 2000);
+          await runJob({
+            key: `art-refresh:${state.group}`,
+            every: 2000,
+            status: async () => (await api(gurl('/art/refresh'))).art,
+            onUpdate: (st) => { if (status) status.textContent = st.message || ''; },
+            onDone: (st) => {
+              el.disabled = false;
+              toast(st.message || '刷新完成', st.state === 'error' ? 'err' : 'ok');
+            },
+            onLost: () => { el.disabled = false; toast('刷新进度连接断开，可稍后回来查看结果', 'warn'); },
+          });
         } catch (err) {
           if (status) status.textContent = err.message;
           toast(err.message, 'err');
@@ -6905,13 +7315,10 @@
   async function render(opts = {}) {
     updateDocumentTitle();
     updateHeader();
-    if (state.route.name !== 'photos' && photoTimer) {
-      clearTimeout(photoTimer);
-      photoTimer = null;
-    }
-    if (state.route.name !== 'tasks' && taskTimer) {
-      clearInterval(taskTimer);
-      taskTimer = null;
+    // 路由相关的轮询由调度器的 when 条件自己停摆，不再靠 clearTimeout 逐个收尾。
+    // 离开写真页时把修复/CBZ 这类「页面专属」订阅停掉，避免空转。
+    if (state.route.name !== 'photos') {
+      pollStopPrefix('photo:');
     }
     const r = state.route;
     // 分区独立：写真只允许套图、任务、定时和设置；短剧/影视也不能串到写真页面。
@@ -6991,43 +7398,34 @@
     updateNotifications();
     renderSidebar();
     await render();
-    pollLoop();
+    // 全局活动流的订阅放在 boot 之后：首屏渲染不需要和它抢请求（调度器最多 3 个在途）。
+    pollSubscribe('activity', 2000, () => refreshActivity(true), {
+      priority: true,
+      when: () => !document.hidden,
+      onLost: (err, entry, recovered) => {
+        if (recovered || document.hidden) return;
+        // F4：以前这里静默 catch，后端 500 时页面继续显示上一帧「进行中」。
+        toast('状态刷新连续失败，页面可能停在旧数据；已自动退避重试', 'warn', {
+          label: '立即重试',
+          onClick: () => pollKick('activity'),
+        });
+      },
+      dynamicEvery: () => {
+        const activity = state.activity || {};
+        const tasks = activity.summary || {};
+        const busy = !!(tasks.downloading || tasks.queued)
+          || ((activity.scan || {}).state === 'running')
+          || ((activity.covers || {}).state === 'running')
+          || ((activity.translate || {}).state === 'running')
+          || (((state.photo || {}).merge || {}).state === 'running');
+        return busy ? 2000 : 8000;
+      },
+    });
+    pollKick('activity');
   }
 
-  // 轮询节奏：有任务时 2s，空闲 8s，后台 15s；上一轮没回来就跳过，减少无谓刷屏
-  let pollBusy = false;
-  async function pollLoop() {
-    if (!pollBusy) {
-      pollBusy = true;
-      try {
-        if (!document.hidden) await refreshActivity();
-      } catch (_) {
-      } finally {
-        pollBusy = false;
-      }
-    }
-    const activity = state.activity || {};
-    const tasks = activity.summary || {};
-    const busy = !!(tasks.downloading || tasks.queued)
-      || ((activity.scan || {}).state === 'running')
-      || ((activity.covers || {}).state === 'running')
-      || ((activity.translate || {}).state === 'running')
-      || ((state.photo || {}).merge || {}).state === 'running';
-    const delay = document.hidden ? 15000 : (busy ? 2000 : 8000);
-    setTimeout(pollLoop, delay);
-  }
-
-  // 从后台切回前台时立即刷新一次，不再等最长 15 秒的下一轮轮询。
-  document.addEventListener('visibilitychange', async () => {
-    if (document.hidden || pollBusy) return;
-    pollBusy = true;
-    try {
-      await refreshActivity();
-    } catch (_) {
-    } finally {
-      pollBusy = false;
-    }
-  });
+  // 全局活动流不再自己 setTimeout 递归：2s/8s/后台 15s 由调度器的 dynamicEvery 决定，
+  // 切回前台时 visibilitychange 已经会让所有订阅立刻补一帧。
 
   boot();
 })();

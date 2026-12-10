@@ -16,6 +16,7 @@ import requests
 
 from .config import USER_AGENT, module_group
 from .db import Database, now_str
+from .domain.progress import attach_progress
 from .groupctx import reset_group, set_group
 from .settings import Settings
 
@@ -629,7 +630,8 @@ class TitleTranslateManager:
 
     def status(self) -> dict:
         with self.lock:
-            return dict(self.job)
+            job = dict(self.job)
+        return attach_progress(job, unit="部")
 
     def start(self, drama_ids: list[int] | None = None, force: bool = False,
               group: str = "", creator_keys: list[str] | None = None

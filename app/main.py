@@ -11,7 +11,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
@@ -150,7 +150,15 @@ app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
 
 @app.get("/")
 def index():
-    return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-store"})
+    """首页：把 `__VERSION__` 换成 config.py 的版本号再返回。
+
+    以前 `?v=2.0.2` 和侧栏版本是手工维护的，升级时经常忘改一处，
+    浏览器就一直拿旧 app.js（2.0.2 更新日志里记录过这个问题）。
+    现在静态资源缓存键只有一个来源：`app/config.py:VERSION`。
+    """
+    html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    html = html.replace("__VERSION__", VERSION)
+    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/favicon.ico")

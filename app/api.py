@@ -4,21 +4,32 @@ from __future__ import annotations
 import os
 import logging
 import shutil
-import sqlite3
 import threading
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, Body, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi import APIRouter, Body, Query, Request
+from fastapi.responses import JSONResponse, Response
 
 from . import covers, nfo
 from .actors import ensure_avatars
+from .api_common import fail, ok
+from .api_routers.photos import router as photos_router
+from .api_routers.subtitles import router as subtitles_router
+from .api_routers.tasks import router as tasks_router
+from .api_routers.tasks import (  # noqa: F401  测试与 task_center 直接调用
+    _count_tasks_inclusive,
+    _inclusive_task_where,
+    _list_tasks_inclusive,
+    _task_state_counts_inclusive,
+    clear_tasks,
+    history,
+    tasks,
+)
 from .assets import asset_health
 from .config import (
     COVERS_DIR,
     DATA_DIR,
-    DB_PATH,
     GROUP_ORDER,
     LOG_DIR,
     MODULE_GROUPS,
@@ -28,10 +39,11 @@ from .config import (
     module_media_type,
     modules_in_group,
 )
-from .covers import cover_names as cover_file_names, diagnose_cover, recollect_drama
+from .covers import diagnose_cover, recollect_drama
 from .creators import CreatorManager, skip_short_video
 from .db import now_str
 from .groupctx import group_scope
+from .photos import photo_progress_summary
 from .providers import provider_summary
 from .runtime import (
     apply_download_concurrency,
@@ -55,21 +67,17 @@ from .runtime import (
 from .settings import is_sensitive_key
 from .scheduler import format_datetime, next_run_at
 from .scraper import ScrapeError
-from .subtitles import LOCAL_MODEL_CHOICES, LOCAL_MODEL_HINT
 
 router = APIRouter(prefix="/api")
+# 按域拆出去的路由（第一阶段先拆写真）：路径与注册顺序保持不变，
+# /photos/status 之类静态路由仍然排在 /photos/{set_id} 前面。
+router.include_router(photos_router)
+router.include_router(subtitles_router)
+router.include_router(tasks_router)
 logger = logging.getLogger(__name__)
 
 # 粗略码率（bps），用于下载前估算空间
 QUALITY_MBPS = {"hevc": 2.36, "h264": 8.30, "720p": 2.20}
-
-
-def ok(**kwargs):
-    return {"ok": True, **kwargs}
-
-
-def fail(message: str, status: int = 400):
-    raise HTTPException(status_code=status, detail=message)
 
 
 def _drama_or_404(drama_id: int) -> dict:
@@ -257,6 +265,7 @@ def task_center(group: str = ""):
     active_jobs = [j for j in jobs_rows if j.get("state") in ("queued", "running")]
     photo_jobs = photos.status()
     photo_stats = photos.photo_stats(ttl=10)
+    photo_phase = photo_progress_summary(photo_jobs)
     return ok(
         group=group,
         summary={
@@ -269,12 +278,11 @@ def task_center(group: str = ""):
             "subtitles_failed": int(sub_counts.get("failed") or 0),
             "subtitles_busy": int(sub_counts.get("running") or 0) + int(sub_counts.get("queued") or 0),
             "jobs_active": len(active_jobs),
-            "photo_state": (photo_jobs.get("collect") or {}).get("state") or "idle",
-            "photo_merge_state": (photo_jobs.get("merge") or {}).get("state") or "idle",
+            # P0-4：状态映射统一由 photos.photo_progress_summary 给出（扫描优先），
+            # 不再只看 collect 一个任务。
+            **photo_phase,
             "photo_pending": int(photo_stats.get("pending") or 0),
             "photo_failed": int(photo_stats.get("failed") or 0),
-            "photo_queue": int(photo_jobs.get("queue") or 0),
-            "photo_merge_queue": int(photo_jobs.get("merge_queue") or 0),
             "photo_merging": int(photo_stats.get("merging") or 0),
         },
         downloads=_list_tasks_inclusive(limit=30, group=group, sort="auto"),
@@ -283,6 +291,9 @@ def task_center(group: str = ""):
         subtitles=sub,
         jobs=jobs_rows,
         photos=photo_jobs,
+        # 阶段 2：统一任务注册表。写真 4 个任务 + 扫描/封面/补图/翻译的最近快照，
+        # 进程重启后这里仍能看到「上次中断」，前端只读这一份就能画「最近任务」。
+        recent=photos.registry.list(limit=12),
         # C05：数据库备份失败不再只写日志，任务中心可直接看到。
         backup=(scheduler.status() or {}).get("backup") or {},
     )
@@ -330,8 +341,17 @@ def recollect_job(drama_id: int, payload: dict | None = Body(None)):
 
 
 @router.get("/jobs")
-def jobs_list(limit: int = Query(50), kind: str = Query("")):
-    return ok(jobs=jobs.list(limit=limit, kind=kind))
+def jobs_list(limit: int = Query(50), kind: str = Query(""), group: str = Query("")):
+    """维护任务 + 统一任务注册表。
+
+    ``jobs`` 是旧的维护任务列表（前端 ``/jobs/{id}`` 还在用）；``tasks`` 是阶段 2
+    的统一视图：写真扫描/采集/合并/标签等长任务的最近一次快照，每条自带
+    ``progress`` 契约，重启后依然能看到「上次中断」。
+    """
+    return ok(
+        jobs=jobs.list(limit=limit, kind=kind),
+        tasks=photos.registry.list(group=group, kind=kind, limit=limit),
+    )
 
 
 @router.get("/jobs/{job_id}")
@@ -1299,259 +1319,6 @@ def update_settings(payload: dict = Body(...), group: str = ""):
     )
 
 
-# ---------------------------------------------------------------------- tasks
-_TASK_ORDERS = {
-    "auto": "t.priority DESC, CASE WHEN t.state IN ('queued','downloading','paused') "
-            "THEN t.id ELSE -t.id END ASC",
-    "new": "t.id DESC",
-    "title": "d.title COLLATE NOCASE ASC, t.ep ASC",
-}
-
-
-def _inclusive_task_where(states: list[str] | None, group: str, q: str):
-    """I03：任务列表不走 visible_dramas 视图，直接连 dramas 表。
-
-    重复条目与标签排除条目的下载任务本身还在跑，但旧查询经视图把它们
-    过滤掉了，用户在任务中心找不到正在占带宽的任务，也取消不了。
-    这里只按分区（drama_modules）过滤，不按“是否可见”过滤。
-    """
-    where: list[str] = []
-    params: list = []
-    if group:
-        modules = modules_in_group(group)
-        if not modules:
-            return None, []
-        placeholders = ",".join("?" for _ in modules)
-        where.append(f"t.drama_id IN (SELECT drama_id FROM drama_modules WHERE module IN ({placeholders}))")
-        params.extend(modules)
-    if states:
-        where.append(f"t.state IN ({','.join('?' for _ in states)})")
-        params.extend(states)
-    q = (q or "").strip()
-    if q:
-        where.append("(d.title LIKE ? OR d.site_id LIKE ?)")
-        like = f"%{q}%"
-        params.extend([like, like])
-    clause = (" WHERE " + " AND ".join(where)) if where else ""
-    return clause, params
-
-
-def _list_tasks_inclusive(states: list[str] | None = None, limit: int = 300,
-                          group: str = "", offset: int = 0, q: str = "",
-                          sort: str = "auto") -> list[dict]:
-    clause_params = _inclusive_task_where(states, group, q)
-    if clause_params[0] is None:
-        return []
-    clause, params = clause_params
-    order = _TASK_ORDERS.get(str(sort or "auto"), _TASK_ORDERS["auto"])
-    rows = db.query(
-        f"""SELECT t.*, d.title AS drama_title, d.site_id, d.module
-            FROM tasks t JOIN dramas d ON d.id=t.drama_id
-            {clause} ORDER BY {order} LIMIT ? OFFSET ?""",
-        params + [max(1, int(limit)), max(0, int(offset))],
-    )
-    return [dict(row) for row in rows]
-
-
-def _count_tasks_inclusive(states: list[str] | None = None, group: str = "",
-                           q: str = "") -> int:
-    clause_params = _inclusive_task_where(states, group, q)
-    if clause_params[0] is None:
-        return 0
-    clause, params = clause_params
-    row = db.query_one(
-        f"SELECT COUNT(*) AS n FROM tasks t JOIN dramas d ON d.id=t.drama_id {clause}",
-        params,
-    )
-    return int(row["n"] or 0) if row else 0
-
-
-def _task_state_counts_inclusive(group: str = "") -> dict[str, int]:
-    clause_params = _inclusive_task_where(None, group, "")
-    if clause_params[0] is None:
-        return {"all": 0}
-    clause, params = clause_params
-    rows = db.query(
-        f"SELECT t.state AS state, COUNT(*) AS n FROM tasks t "
-        f"JOIN dramas d ON d.id=t.drama_id {clause} GROUP BY t.state",
-        params,
-    )
-    counts = {str(r["state"] or ""): int(r["n"] or 0) for r in rows}
-    counts["all"] = sum(counts.values())
-    return counts
-
-
-@router.get("/tasks")
-def tasks(state: str = "all", limit: int = 300, group: str = "", offset: int = 0,
-          q: str = "", sort: str = "auto", compact: int = 0, include_hidden: int = 1):
-    states = None if state == "all" else [s for s in state.split(",") if s]
-    limit = max(1, min(int(limit or 50), 1000))
-    offset = max(0, int(offset or 0))
-    if include_hidden:
-        # 默认包含重复/排除条目的任务：正在跑的任务必须看得见、取消得了（I03）。
-        items = _list_tasks_inclusive(states, limit, group=group, offset=offset, q=q, sort=sort)
-        counts = _task_state_counts_inclusive(group)
-        total = _count_tasks_inclusive(states, group=group, q=q)
-        summary = downloads.summary(group=group)
-        summary["downloading"] = int(counts.get("downloading") or 0)
-        summary["queued"] = int(counts.get("queued") or 0)
-        summary["done"] = int(counts.get("done") or 0)
-        summary["failed"] = int(counts.get("failed") or 0)
-        summary["paused_tasks"] = int(counts.get("paused") or 0)
-    else:
-        items = db.list_tasks(states, limit, group=group, offset=offset, q=q, sort=sort)
-        counts = db.task_state_counts(group=group)
-        total = db.count_tasks(states, group=group, q=q)
-        summary = downloads.summary(group=group)
-    fail_summary = db.failure_summary(group) if states and "failed" in states else None
-    if compact:
-        # 内部切 tab 时只取列表；总数由前端用已有 counts 推算，避免每次全表计数。
-        return ok(tasks=items, total=None, counts=None, summary=None, fail_summary=fail_summary,
-                  limit=limit, offset=offset, group=group)
-    return ok(
-        tasks=items,
-        total=total,
-        counts=counts,
-        summary=summary,
-        fail_summary=fail_summary,
-        limit=limit,
-        offset=offset,
-        group=group,
-    )
-
-
-@router.post("/tasks/{task_id}/bump")
-def bump_task(task_id: int):
-    if not downloads.bump(task_id):
-        fail("只有排队中的任务可以置顶")
-    return ok(message="已置顶，下一集先下它")
-
-
-@router.post("/tasks/{task_id}/pause")
-def pause_task(task_id: int):
-    if not downloads.pause_task(task_id):
-        fail("任务无法暂停")
-    _invalidate_stats()
-    return ok(message="任务已暂停，可稍后恢复")
-
-
-@router.post("/tasks/{task_id}/resume")
-def resume_task(task_id: int):
-    if not downloads.resume_task(task_id):
-        fail("任务无法恢复")
-    _invalidate_stats()
-    return ok(message="任务已恢复，重新排队")
-
-
-@router.post("/tasks/{task_id}/cancel")
-def cancel_task(task_id: int):
-    if not downloads.cancel(task_id):
-        fail("任务无法取消")
-    _invalidate_stats()
-    return ok(message="已请求取消")
-
-
-@router.post("/downloads/pause")
-def pause_downloads():
-    downloads.pause()
-    return ok(paused=True, message="下载队列已暂停，当前正在下载的分集会继续完成")
-
-
-@router.post("/downloads/resume")
-def resume_downloads():
-    downloads.resume()
-    return ok(paused=False, message="下载队列已继续")
-
-
-@router.post("/tasks/retry-failed")
-def retry_failed_tasks(group: str = ""):
-    result = downloads.retry_failed(group=group)
-    _invalidate_stats()
-    return ok(**result, message=f"已重新入队 {result['queued']} 个失败任务")
-
-
-@router.post("/tasks/clear")
-def clear_tasks(payload: dict | None = Body(None)):
-    payload = payload or {}
-    raw_states = payload.get("states") or ["done", "canceled"]
-    states = [str(s) for s in raw_states]
-    allowed = {"done", "canceled", "failed"}
-    active_states = {"queued", "downloading", "paused"}
-    # H04：进行中的任务（排队/下载/暂停）绝不能被清理接口删掉。
-    blocked = sorted({s for s in states if s in active_states})
-    if blocked:
-        fail(f"不能清理进行中的任务（{', '.join(blocked)}），请先取消或等它们完成", 400)
-    unknown = sorted({s for s in states if s not in allowed})
-    if unknown:
-        fail(f"无效的清理状态：{', '.join(unknown)}，只能清理 done/canceled/failed", 400)
-    valid_states = [s for s in states if s in allowed]
-    raw_ids = payload.get("ids") or []
-    ids: list[int] = []
-    for item in raw_ids:
-        try:
-            ids.append(int(item))
-        except (TypeError, ValueError):
-            continue
-    group = str(payload.get("group") or "")
-    if ids:
-        # H04：只传 ids、states 为空或全非法时，删除条件不能只剩 ID 列表。
-        if not valid_states:
-            fail("按 ID 清理时必须同时指定可清理的状态（done/canceled/failed），不能只传 ID", 400)
-        rows = db.query(
-            f"SELECT id, state, drama_id FROM tasks WHERE id IN ({','.join('?' for _ in ids)})",
-            ids,
-        )
-        in_group: set[int] | None = None
-        if group:
-            modules = modules_in_group(group)
-            if modules:
-                placeholders = ",".join("?" for _ in modules)
-                in_group = {
-                    int(r["drama_id"]) for r in db.query(
-                        "SELECT drama_id FROM drama_modules "
-                        f"WHERE module IN ({placeholders})",
-                        modules,
-                    )
-                }
-            else:
-                in_group = set()
-        target_ids: list[int] = []
-        active_ids: list[int] = []
-        for row in rows:
-            task_id = int(row["id"])
-            state = str(row["state"] or "")
-            if state in active_states:
-                active_ids.append(task_id)
-                continue
-            if in_group is not None and int(row["drama_id"]) not in in_group:
-                # 传 ids 时也要遵守 group 分区过滤，不跨分区误删。
-                continue
-            if state in valid_states:
-                target_ids.append(task_id)
-        if active_ids:
-            fail(f"以下任务正在下载/排队/暂停，不能删除：{', '.join(str(i) for i in sorted(active_ids))}", 400)
-        if target_ids:
-            db.clear_tasks(valid_states, group="", ids=target_ids)
-        _invalidate_stats()
-        return ok(message="已清理任务记录", cleared=len(target_ids))
-    db.clear_tasks(valid_states, group=group, ids=[])
-    _invalidate_stats()
-    return ok(message="已清理任务记录", cleared=None)
-
-
-@router.get("/history")
-def history(group: str = "", limit: int = 40, offset: int = 0, q: str = ""):
-    limit = max(1, min(int(limit or 40), 500))
-    offset = max(0, int(offset or 0))
-    return ok(
-        items=db.recent_activity(limit, group=group, offset=offset, q=q),
-        total=db.recent_activity_count(group=group, q=q),
-        limit=limit,
-        offset=offset,
-        group=group,
-    )
-
-
 # ----------------------------------------------------------------------- scan
 @router.get("/scans")
 def scan_history(limit: int = 60, group: str = ""):
@@ -1726,533 +1493,6 @@ def run_schedule(schedule_id: int):
 @router.get("/covers")
 def cover_status():
     return ok(covers=covers.status())
-
-
-# --------------------------------------------------------------------- photos
-def _photo_item(item: dict, cover_names: set[str] | None = None) -> dict:
-    """写真条目补上可访问的封面 / PDF 地址。
-
-    ``cover_names`` 是封面目录的文件名集合：列表页传进来，一页 36 张只列一次目录。
-    """
-    data = dict(item)
-    data["tags"] = item.get("tags") or []
-    cover_path = Path(str(item.get("cover_path") or ""))
-    if cover_names is not None:
-        has_cover = cover_path.name in cover_names
-    else:
-        has_cover = cover_path.is_file()
-    data["cover"] = f"/covers/photos/{item['id']}.jpg" if has_cover else str(item.get("cover_url") or "")
-    pdf_path = Path(str(item.get("pdf_path") or ""))
-    data["pdf_url"] = f"/api/photos/{item['id']}/pdf" if pdf_path.is_file() else ""
-    data["pdf_ready"] = bool(data["pdf_url"])
-    return data
-
-
-def _photo_tree(items: list[dict]) -> list[dict]:
-    roots = [dict(item) for item in items if not item.get("parent_key")]
-    by_parent: dict[str, list[dict]] = {}
-    for item in items:
-        parent = str(item.get("parent_key") or "")
-        if parent:
-            by_parent.setdefault(parent, []).append(dict(item))
-    for root in roots:
-        root["children"] = by_parent.get(str(root.get("key")), [])
-    return roots
-
-
-@router.get("/photos/categories")
-def photo_categories(include_hidden: int = Query(0), source: str = Query("")):
-    try:
-        photos.ensure_nav()
-    except Exception:
-        pass
-    hidden = set() if include_hidden else photos.hidden_categories()
-    items = [
-        item for item in photos.store.categories(source=source)
-        if str(item.get("key")) not in hidden
-    ]
-    source_items = photos.sources()
-    sites = {str(item["key"]): item for item in source_items}
-    site = str((sites.get(source) or {}).get("base") or (source_items[0].get("base") if source_items else ""))
-    return ok(
-        items=items,
-        tree=_photo_tree(items),
-        tags=photos.store.tags(ttl=60, source=source, exclude_categories=hidden),
-        stats=photos.photo_stats(ttl=10, source=source),
-        sources=photos.source_summary(),
-        hidden=sorted(hidden),
-        source=source,
-        site=site,
-    )
-
-
-@router.get("/photos/status")
-def photo_status(source: str = Query("")):
-    status = photos.status()
-    hidden = photos.hidden_categories()
-    stats = status.get("stats") if not source else photos.photo_stats(ttl=10, source=source)
-    stats = stats or photos.photo_stats(ttl=10, source=source)
-    return ok(
-        jobs=status,
-        stats=stats,
-        tags=photos.store.tags(ttl=60, source=source, exclude_categories=hidden),
-        sources=status.get("sources") or photos.source_summary(),
-        categories=int(stats.get("categories") or 0),
-        hidden=sorted(hidden),
-        root=str(photos.root),
-    )
-
-
-@router.post("/photos/nav/refresh")
-def photo_nav_refresh(payload: dict | None = Body(None)):
-    source = str((payload or {}).get("source") or "")
-    try:
-        items = photos.refresh_nav(source=source)
-    except Exception as exc:
-        fail(f"刷新写真分类失败：{exc}", 502)
-    return ok(items=items, tree=_photo_tree(items), sources=photos.source_summary(),
-              message=f"已更新 {len(items)} 个分类")
-
-
-@router.post("/photos/scan")
-def photo_scan(payload: dict = Body(default={})):
-    categories = [str(c) for c in (payload.get("categories") or []) if str(c).strip()]
-    started, message = photos.start_scan(
-        categories=categories,
-        pages=int(payload.get("pages") or 0),
-        details=bool(payload.get("details", False)),
-        auto_collect=bool(payload.get("auto_collect", False)),
-        incremental=bool(payload.get("incremental", False)),
-    )
-    if not started:
-        fail(message, 409)
-    return ok(message=message, jobs=photos.status())
-
-
-@router.post("/photos/scan/stop")
-def photo_scan_stop():
-    photos.stop_scan()
-    return ok(message="已请求停止写真扫描")
-
-
-@router.post("/photos/tags/sync")
-def photo_tags_sync(payload: dict = Body(default={})):
-    started, message = photos.start_sync_tags(
-        filters=payload.get("filters") or {},
-        limit=int(payload.get("limit") or 0),
-    )
-    if not started:
-        fail(message, 409)
-    return ok(message=message, jobs=photos.status())
-
-
-@router.get("/photos/tags")
-def photo_tags(source: str = Query("")):
-    return ok(items=photos.store.tags(ttl=10, source=source, exclude_categories=photos.hidden_categories()))
-
-
-@router.post("/photos/collect")
-def photo_collect(payload: dict = Body(default={})):
-    ids = payload.get("ids") or []
-    if not ids:
-        # 显式传 0 表示“当前筛选全部”，不能再被 or 吞成默认 30。
-        raw_limit = payload.get("limit")
-        if raw_limit is None:
-            limit = settings.get_int("photo_batch_limit", 30, group="photo") or 30
-        else:
-            limit = max(0, int(raw_limit or 0))
-        started, message = photos.start_collect(
-            filters=payload.get("filters") or {"state": "pending"}, limit=limit,
-        )
-    else:
-        started, message = photos.start_collect(ids=ids, force=bool(payload.get("force")))
-    if not started:
-        fail(message, 409)
-    return ok(message=message, jobs=photos.status())
-
-
-@router.post("/photos/collect/stop")
-def photo_collect_stop():
-    photos.stop_collect()
-    return ok(message="已停止写真队列，当前这一本会完成")
-
-
-@router.get("/photos")
-def photo_list(
-    category: str = Query(""),
-    tag: str = Query(""),
-    q: str = Query(""),
-    state: str = Query("all"),
-    favorite: int = Query(0),
-    sort: str = Query("updated"),
-    page: int = Query(1),
-    per_page: int = Query(36),
-    source: str = Query(""),
-):
-    data = photos.store.list_sets(
-        category=category, tag=tag, q=q, state=state,
-        favorite=bool(favorite), sort=sort, page=page, per_page=per_page,
-        exclude_categories=list(photos.hidden_categories()), source=source,
-    )
-    cover_names = cover_file_names(COVERS_DIR / "photos")
-    data["items"] = [_photo_item(item, cover_names) for item in data["items"]]
-    data["stats"] = photos.photo_stats(ttl=10, source=source)
-    data["sources"] = photos.source_summary()
-    return ok(**data)
-
-
-_photo_title_job: dict = {"state": "idle"}
-_photo_title_lock = threading.Lock()
-_PHOTO_JOB_FIELDS = (
-    "state", "started_at", "finished_at", "total", "scanned", "suspect", "repaired",
-    "renamed", "fetch_used", "fetch_skipped", "needs_fetch", "unresolved", "errors",
-    "message", "samples", "updated_at", "elapsed",
-)
-
-
-def _photo_job_update(**fields) -> None:
-    with _photo_title_lock:
-        _photo_title_job.update(fields)
-
-
-def _photo_job_snapshot() -> dict:
-    with _photo_title_lock:
-        return {key: _photo_title_job.get(key) for key in _PHOTO_JOB_FIELDS}
-
-
-def _photo_title_repair(*, apply: bool, limit: int = 0, ids: set[int] | None = None,
-                        include_tags: bool = False,
-                        include_categories: bool = False,
-                        fetch: bool = False,
-                        fetch_limit: int = 100,
-                        check_files: bool = True,
-                        progress=None) -> dict:
-    """写真标题乱码修复。单独开一条连接：写库时机和主连接无关，避免长事务互锁。"""
-    from .repair_photo_titles import run as run_repair
-
-    conn = sqlite3.connect(str(DB_PATH), timeout=30)
-    try:
-        conn.execute("PRAGMA busy_timeout=30000")
-        return run_repair(
-            conn, apply=apply, limit=limit, ids=ids,
-            include_tags=include_tags, include_categories=include_categories,
-            fetch=fetch, fetch_limit=fetch_limit,
-            check_files=check_files, progress=progress,
-        )
-    finally:
-        conn.close()
-
-
-def _photo_title_repair_worker(params: dict) -> None:
-    def on_progress(stats: dict) -> None:
-        started = _photo_title_job.get("_started_ts")
-        _photo_job_update(
-            scanned=stats.get("scanned"), total=stats.get("total"),
-            repaired=stats.get("repaired"), renamed=stats.get("renamed"),
-            suspect=stats.get("suspect"), fetch_used=stats.get("fetch_used"),
-            updated_at=time.time(),
-            elapsed=round(time.time() - started, 1) if started else None,
-        )
-
-    try:
-        logger.info("写真标题乱码修复开始：%s", params)
-        stats = _photo_title_repair(apply=True, check_files=True,
-                                    progress=on_progress, **params)
-    except Exception as exc:  # noqa: BLE001 - 后台线程必须把异常落到日志和状态里
-        logger.exception("写真标题乱码修复失败")
-        _photo_job_update(state="error", finished_at=now_str(), updated_at=time.time(),
-                          message=f"修复失败：{type(exc).__name__}: {exc}")
-        return
-
-    parts = []
-    if stats["repaired"]:
-        parts.append(f"修复 {stats['repaired']} 条")
-    if stats["renamed"]:
-        parts.append(f"改名 {stats['renamed']} 个")
-    if stats["fetch_used"]:
-        parts.append(f"回源 {stats['fetch_used']} 条")
-    if stats["errors"]:
-        parts.append(f"{stats['errors']} 条写库失败")
-    if stats["fetch_skipped"]:
-        parts.append(f"还有 {stats['fetch_skipped']} 条待回源，可再点一次")
-    message = "，".join(parts) or "没有可修复的乱码"
-    logger.info("写真标题乱码修复完成：%s | %s", message,
-                {k: stats[k] for k in ("scanned", "suspect", "repaired", "renamed",
-                                       "fetch_used", "fetch_skipped", "errors")})
-    _photo_job_update(
-        state="done", finished_at=now_str(), message=message,
-        total=stats.get("total"), scanned=stats.get("scanned"),
-        suspect=stats.get("suspect"), repaired=stats.get("repaired"),
-        renamed=stats.get("renamed"), fetch_used=stats.get("fetch_used"),
-        fetch_skipped=stats.get("fetch_skipped"),
-        needs_fetch=stats.get("needs_fetch"), unresolved=stats.get("unresolved"),
-        errors=stats.get("errors"), samples=stats.get("samples")[:6],
-        updated_at=time.time(),
-        elapsed=round(time.time() - _photo_title_job.get("_started_ts", time.time()), 1),
-    )
-
-
-@router.get("/photos/title-repair")
-def photo_title_repair_preview(limit: int = Query(0)):
-    """预览乱码标题（只读、不碰文件系统）。
-
-    必须注册在 /photos/{set_id} 之前，否则会被当成 set_id。
-    """
-    return ok(**_photo_title_repair(apply=False, limit=limit, check_files=False))
-
-
-@router.get("/photos/title-repair/status")
-def photo_title_repair_status():
-    return ok(**_photo_job_snapshot())
-
-
-@router.post("/photos/title-repair")
-def photo_title_repair_apply(payload: dict | None = Body(None)):
-    payload = payload or {}
-    with _photo_title_lock:
-        if _photo_title_job.get("state") == "running":
-            fail("正在修复中，等这一轮结束再点", 409)
-        _photo_title_job.clear()
-        _photo_title_job.update(
-            state="running", started_at=now_str(), finished_at=None,
-            scanned=0, total=0, repaired=0, renamed=0,
-            fetch_used=0, fetch_skipped=0, errors=0, message="",
-            _started_ts=time.time(), updated_at=time.time(), elapsed=0,
-        )
-    params = {
-        "limit": int(payload.get("limit") or 0),
-        "ids": {int(i) for i in (payload.get("ids") or [])},
-        "include_tags": bool(payload.get("tags")),
-        "include_categories": bool(payload.get("categories")),
-        "fetch": bool(payload.get("fetch")),
-        "fetch_limit": int(payload.get("fetch_limit") or 100),
-    }
-    threading.Thread(target=_photo_title_repair_worker, args=(params,),
-                     name="photo-title-repair", daemon=True).start()
-    snapshot = _photo_job_snapshot()
-    snapshot["message"] = "已开始修复，进度会自动刷新"
-    return ok(**snapshot)
-
-
-_photo_pdf_job: dict = {"state": "idle"}
-_photo_pdf_lock = threading.Lock()
-_PDF_JOB_FIELDS = (
-    "state", "started_at", "finished_at", "phase", "total", "scanned", "bad_files",
-    "bad_pages", "dim_files", "dim_pages", "repaired", "rotated_files", "rotated_pages",
-    "errors", "message", "samples", "updated_at", "elapsed",
-)
-
-
-def _photo_pdf_update(**fields) -> None:
-    with _photo_pdf_lock:
-        _photo_pdf_job.update(fields)
-
-
-def _photo_pdf_snapshot() -> dict:
-    with _photo_pdf_lock:
-        return {key: _photo_pdf_job.get(key) for key in _PDF_JOB_FIELDS}
-
-
-def _photo_pdf_repair_worker(params: dict) -> None:
-    from .repair_photo_pdf import run as run_pdf_repair
-
-    def on_progress(stats: dict) -> None:
-        started = _photo_pdf_job.get("_started_ts")
-        _photo_pdf_update(
-            phase=stats.get("phase"), scanned=stats.get("scanned"), total=stats.get("total"),
-            bad_files=stats.get("bad_files"), bad_pages=stats.get("bad_pages"),
-            dim_files=stats.get("dim_files"), dim_pages=stats.get("dim_pages"),
-            repaired=stats.get("repaired"), rotated_files=stats.get("rotated_files"),
-            rotated_pages=stats.get("rotated_pages"), errors=stats.get("errors"),
-            updated_at=time.time(),
-            elapsed=round(time.time() - started, 1) if started else None,
-        )
-
-    try:
-        logger.info("写真 PDF 叠图修复开始：%s", params)
-        stats = run_pdf_repair(root=str(photos.root), apply=True,
-                               limit=int(params.get("limit") or 0),
-                               workers=int(params.get("workers") or 4),
-                               progress=on_progress)
-    except Exception as exc:  # noqa: BLE001 - 后台线程必须把异常落到日志和状态里
-        logger.exception("写真 PDF 叠图修复失败")
-        _photo_pdf_update(state="error", finished_at=now_str(), updated_at=time.time(),
-                          message=f"修复失败：{type(exc).__name__}: {exc}")
-        return
-    logger.info("写真 PDF 叠图修复完成：%s", stats.get("message"))
-    _photo_pdf_update(
-        state="done", finished_at=now_str(), message=stats.get("message") or "扫描完成",
-        total=stats.get("total"), scanned=stats.get("scanned"),
-        bad_files=stats.get("bad_files"), bad_pages=stats.get("bad_pages"),
-        dim_files=stats.get("dim_files"), dim_pages=stats.get("dim_pages"),
-        repaired=stats.get("repaired"), rotated_files=stats.get("rotated_files"),
-        rotated_pages=stats.get("rotated_pages"), errors=stats.get("errors"),
-        samples=stats.get("samples", [])[:6], updated_at=time.time(),
-        elapsed=round(time.time() - _photo_pdf_job.get("_started_ts", time.time()), 1),
-    )
-
-
-@router.get("/photos/pdf-repair/status")
-def photo_pdf_repair_status():
-    return ok(**_photo_pdf_snapshot())
-
-
-@router.post("/photos/pdf-repair")
-def photo_pdf_repair_apply(payload: dict | None = Body(None)):
-    payload = payload or {}
-    with _photo_pdf_lock:
-        if _photo_pdf_job.get("state") == "running":
-            fail("正在扫描修复中，等这一轮结束再点", 409)
-        _photo_pdf_job.clear()
-        _photo_pdf_job.update(
-            state="running", phase="scan", started_at=now_str(), finished_at=None,
-            total=0, scanned=0, bad_files=0, bad_pages=0, dim_files=0, dim_pages=0,
-            repaired=0, rotated_files=0, rotated_pages=0, errors=0, message="准备扫描…",
-            samples=[], _started_ts=time.time(), updated_at=time.time(), elapsed=0,
-        )
-    params = {"limit": int(payload.get("limit") or 0), "workers": int(payload.get("workers") or 4)}
-    threading.Thread(target=_photo_pdf_repair_worker, args=(params,),
-                     name="photo-pdf-repair", daemon=True).start()
-    snapshot = _photo_pdf_snapshot()
-    snapshot["message"] = "已开始扫描，进度会自动刷新"
-    return ok(**snapshot)
-
-
-# --------------------------------------------------------------- PDF → CBZ
-_cbz_job: dict = {"state": "idle"}
-_cbz_lock = threading.Lock()
-_CBZ_FIELDS = (
-    "state", "started_at", "finished_at", "total", "scanned", "converted", "skipped",
-    "failed", "pages", "bytes", "message", "errors", "updated_at", "elapsed",
-)
-
-
-def _cbz_update(**fields) -> None:
-    with _cbz_lock:
-        _cbz_job.update(fields)
-
-
-def _cbz_snapshot() -> dict:
-    with _cbz_lock:
-        return {key: _cbz_job.get(key) for key in _CBZ_FIELDS}
-
-
-def _cbz_worker(params: dict) -> None:
-    from .convert_photo_cbz import run as run_cbz
-
-    def on_progress(stats: dict) -> None:
-        started = _cbz_job.get("_started_ts")
-        _cbz_update(
-            scanned=stats.get("scanned"), total=stats.get("total"),
-            converted=stats.get("converted"), skipped=stats.get("skipped"),
-            failed=stats.get("failed"), pages=stats.get("pages"), bytes=stats.get("bytes"),
-            errors=stats.get("errors") or [], updated_at=time.time(),
-            elapsed=round(time.time() - started, 1) if started else None,
-        )
-
-    try:
-        logger.info("写真 PDF→CBZ 开始：%s", params)
-        stats = run_cbz(root=str(photos.root), apply=True,
-                        limit=int(params.get("limit") or 0),
-                        workers=int(params.get("workers") or 4),
-                        progress=on_progress)
-        relinked = photos.store.relink_cbz_paths()
-        logger.info("写真 PDF→CBZ 完成：%s · 回写记录 %d 条", stats.get("message"), relinked)
-    except Exception as exc:  # noqa: BLE001 - 后台线程必须把异常落到状态里
-        logger.exception("写真 PDF→CBZ 失败")
-        _cbz_update(state="error", finished_at=now_str(), updated_at=time.time(),
-                    message=f"转换失败：{type(exc).__name__}: {exc}")
-        return
-    message = stats.get("message") or "转换完成"
-    if relinked:
-        message += f"；已更新 {relinked} 条记录指向 CBZ"
-    _cbz_update(
-        state="done", finished_at=now_str(), message=message,
-        total=stats.get("total"), scanned=stats.get("scanned"),
-        converted=stats.get("converted"), skipped=stats.get("skipped"),
-        failed=stats.get("failed"), pages=stats.get("pages"), bytes=stats.get("bytes"),
-        errors=stats.get("errors") or [], updated_at=time.time(),
-        elapsed=round(time.time() - _cbz_job.get("_started_ts", time.time()), 1),
-    )
-
-
-@router.get("/photos/cbz/status")
-def photo_cbz_status():
-    return ok(**_cbz_snapshot())
-
-
-@router.post("/photos/cbz/convert")
-def photo_cbz_convert(payload: dict | None = Body(None)):
-    payload = payload or {}
-    with _cbz_lock:
-        if _cbz_job.get("state") == "running":
-            fail("正在转换中，等这一轮结束再点", 409)
-        _cbz_job.clear()
-        _cbz_job.update(
-            state="running", started_at=now_str(), finished_at=None,
-            total=0, scanned=0, converted=0, skipped=0, failed=0, pages=0, bytes=0,
-            message="准备转换…", errors=[], _started_ts=time.time(),
-            updated_at=time.time(), elapsed=0,
-        )
-    params = {"limit": int(payload.get("limit") or 0), "workers": int(payload.get("workers") or 4)}
-    threading.Thread(target=_cbz_worker, args=(params,), name="pdf-to-cbz", daemon=True).start()
-    snapshot = _cbz_snapshot()
-    snapshot["message"] = "已开始转换，进度会自动刷新"
-    return ok(**snapshot)
-
-
-@router.post("/photos/{set_id}/favorite")
-def photo_favorite(set_id: int, payload: dict = Body(default={})):
-    row = photos.store.get_set(set_id)
-    if not row:
-        fail("写真套图不存在", 404)
-    value = payload.get("favorite")
-    favorite = (1 if not row.get("favorite") else 0) if value is None else (1 if value else 0)
-    photos.store.update_set(set_id, favorite=favorite)
-    return ok(favorite=bool(favorite), message="已收藏" if favorite else "已取消收藏")
-
-
-@router.post("/photos/{set_id}/collect")
-def photo_collect_one(set_id: int, payload: dict = Body(default={})):
-    if not photos.store.get_set(set_id):
-        fail("写真套图不存在", 404)
-    started, message = photos.start_collect(ids=[set_id], force=bool(payload.get("force")))
-    if not started:
-        fail(message, 409)
-    return ok(message=message, jobs=photos.status())
-
-
-@router.get("/photos/{set_id}")
-def photo_detail(set_id: int):
-    row = photos.store.get_set(set_id)
-    if not row:
-        fail("写真套图不存在", 404)
-    data = _photo_item(row)
-    data["images"] = [
-        {
-            "idx": int(image.get("idx") or 0),
-            "url": image.get("url") or "",
-            "bytes": int(image.get("bytes") or 0),
-            "content_type": image.get("content_type") or "",
-        }
-        for image in (row.get("images") or [])
-    ]
-    return ok(item=data)
-
-
-@router.get("/photos/{set_id}/pdf")
-def photo_pdf(set_id: int):
-    row = photos.store.get_set(set_id)
-    if not row:
-        fail("写真套图不存在", 404)
-    path = Path(str(row.get("pdf_path") or ""))
-    if not path.is_file():
-        fail("这本写真还没有生成文件", 404)
-    title = row.get('title') or path.stem
-    if path.suffix.lower() == ".cbz":
-        return FileResponse(path, media_type="application/vnd.comicbook+zip",
-                            filename=f"{title}.cbz")
-    return FileResponse(path, media_type="application/pdf", filename=f"{title}.pdf")
 
 
 # --------------------------------------------------------------- nfo rebuild
@@ -2644,212 +1884,6 @@ def image_repair_start(payload: dict | None = Body(None)):
     if not started:
         fail(message, 409)
     return ok(images=images.status(), message=message)
-
-
-# ------------------------------------------------------- subtitles (字幕翻译)
-@router.get("/subtitles")
-def subtitle_status(group: str = Query(""), state: str = Query(""), q: str = Query(""),
-                    limit: int = Query(50), offset: int = Query(0)):
-    status = subtitles.status()
-    return ok(
-        subtitles=status,
-        jobs=db.subtitle_jobs_page(state=state, q=q, limit=limit, offset=offset),
-        total=db.subtitle_jobs_count(state=state, q=q),
-        # 计数走纯 SQL。以前这里取 len(pending_episodes())，每次都把全部已下载集
-        # 查出来再逐集做两次文件系统检查，几千集时这个 2 秒轮询会直接超时。
-        pending=db.subtitle_pending_count(group=group),
-        group=group,
-    )
-
-
-@router.post("/subtitles/clear")
-def subtitle_clear(payload: dict | None = Body(None)):
-    payload = payload or {}
-    states = [str(s) for s in (payload.get("states") or ["done", "canceled", "skipped"])]
-    count = db.clear_subtitle_jobs(states)
-    return ok(count=count, message=f"已清掉 {count} 条记录", subtitles=subtitles.status())
-
-
-@router.get("/subtitles/pending")
-def subtitle_pending(group: str = Query(""), drama_id: int = Query(0)):
-    rows = subtitles.pending_episodes(drama_ids=[drama_id] if drama_id else None, group=group)
-    return ok(count=len(rows), items=rows[:300])
-
-
-@router.post("/subtitles/queue")
-def subtitle_queue(payload: dict | None = Body(None)):
-    payload = payload or {}
-    group = str(payload.get("group") or "")
-    drama_id = int(payload.get("drama_id") or 0)
-    ids = [int(i) for i in (payload.get("ids") or [])]
-    if drama_id:
-        ids = [drama_id]
-    queued, message = subtitles.enqueue(
-        drama_ids=ids or None, group=group,
-        force=bool(payload.get("force")), limit=int(payload.get("limit") or 0),
-    )
-    if not queued:
-        fail(message, 409)
-    return ok(queued=queued, message=message, subtitles=subtitles.status())
-
-
-@router.post("/subtitles/{job_id}/cancel")
-def subtitle_cancel(job_id: int):
-    if not subtitles.cancel(job_id):
-        fail("任务不存在或已结束", 409)
-    return ok(message="已取消", subtitles=subtitles.status())
-
-
-@router.post("/subtitles/retry")
-def subtitle_retry(payload: dict | None = Body(None)):
-    payload = payload or {}
-    job_id = int(payload.get("job_id") or 0)
-    count = subtitles.retry(job_id or None)
-    subtitles.resume()
-    return ok(count=count, message=f"重新排队 {count} 条", subtitles=subtitles.status())
-
-
-@router.post("/subtitles/pause")
-def subtitle_pause():
-    reason = subtitles.pause("手动暂停")
-    return ok(message=reason, subtitles=subtitles.status())
-
-
-@router.post("/subtitles/resume")
-def subtitle_resume():
-    subtitles.resume()
-    return ok(message="已继续", subtitles=subtitles.status())
-
-
-@router.get("/subtitles/config")
-def subtitle_config():
-    """字幕模块自己的配置（跨分区生效，独立的字幕页用）。"""
-    conf = subtitles.translator.config()
-    asr = subtitles.translator.asr_config()
-    translator = subtitles.translator
-    kind = translator.engine_kind(asr)
-    return ok(
-        llm_base=conf["base"], llm_model=conf["model"], llm_key="",
-        llm_key_configured=bool(conf["key"]),
-        llm_ready=translator.ready(),
-        asr_engine=asr["engine"], asr_kind=kind,
-        asr_base=asr["base"], asr_model=asr["model"], asr_key="",
-        asr_key_configured=bool(asr["key"]),
-        asr_lang=asr["lang"], asr_ready=translator.asr_ready(),
-        asr_local_model=asr["local_model"], asr_hf_mirror=asr["hf_mirror"],
-        asr_threads=asr["local_threads"], asr_workers=asr["local_workers"],
-        local_installed=translator.local_installed(),
-        local_model_present=translator.local_model_present(asr["local_model"]),
-        local_models=list(LOCAL_MODEL_CHOICES), local_model_hint=LOCAL_MODEL_HINT,
-        batch_lines=str(settings.get_effective("sub_batch_lines")),
-        batch_chars=str(settings.get_effective("sub_batch_chars")),
-        workers=str(settings.get_effective("sub_workers")),
-        trans_engine=translator.trans_conf()["engine"],
-        trans_review=translator.trans_conf()["review"],
-        trans_workers=str(translator.trans_conf()["workers"]),
-        google_available=translator.google_available(),
-        glossary=str(settings.get_effective("sub_glossary") or ""),
-        auto=str(settings.get_effective("sub_auto") or "1"),
-    )
-
-
-@router.post("/subtitles/test-asr")
-def subtitle_test_asr(payload: dict | None = Body(None)):
-    """实测语音识别：拿库里已下载视频的一小段真跑一遍，返回引擎/耗时/识别文本。"""
-    payload = payload or {}
-    translator = subtitles.translator
-    kind = translator.engine_kind()
-    info = {"engine": kind, "ok": False}
-    if not translator.asr_ready():
-        info["error"] = ("本地引擎未安装（缺 faster-whisper）" if kind == "local"
-                         else "未配置语音识别地址/Key")
-        return ok(**info)
-    video = ""
-    if str(payload.get("video") or "").strip():
-        video = str(payload["video"])
-    else:
-        group = str(payload.get("group") or "")
-        rows = subtitles.pending_episodes(group=group)
-        for row in rows:
-            path = Path(str(row["file_path"]))
-            if path.is_file():
-                video = str(path)
-                break
-        if not video:
-            rows = subtitles.db.query(
-                "SELECT e.file_path FROM episodes e WHERE e.state='done' AND e.file_path<>'' "
-                "ORDER BY e.id DESC LIMIT 20")
-            for row in rows:
-                path = Path(str(row["file_path"]))
-                if path.is_file():
-                    video = str(path)
-                    break
-    if not video:
-        info["error"] = "库里还没有已下载的视频可用来试识别"
-        return ok(**info)
-    try:
-        result = translator.probe_asr(Path(video), seconds=20.0, start=15.0)
-    except Exception as exc:
-        info.update(error=str(exc)[:400], video=video)
-        return ok(**info)
-    info.update(result, video=video)
-    return ok(**info)
-
-
-@router.post("/subtitles/test")
-def subtitle_test():
-    """实测大模型：把地址/模型/HTTP 状态都摊开，失败时能直接看出卡在哪一步。"""
-    translator = subtitles.translator
-    conf = translator.config()
-    info = {
-        "base": conf["base"], "model": conf["model"],
-        "key_set": bool(conf["key"]), "asr": translator.asr_ready(),
-    }
-    if not conf["base"] or not conf["key"]:
-        info.update(ok=False, error="未配置大模型地址或 API Key")
-        return ok(**info)
-    url = conf["base"] if conf["base"].endswith("/chat/completions") else f"{conf['base']}/chat/completions"
-    info["url"] = url
-    try:
-        text, finish = translator._chat([
-            {"role": "system", "content": "把用户这句话翻译成简体中文，只输出译文。"},
-            {"role": "user", "content": "Good morning, detective."},
-        ], 120)
-    except Exception as exc:
-        info.update(ok=False, error=str(exc)[:400], finish="")
-        return ok(**info)
-    info.update(ok=bool(text), sample=text[:200], finish=finish)
-    return ok(**info)
-
-
-@router.get("/subtitles/logs")
-def subtitle_logs(lines: int = Query(80)):
-    path = LOG_DIR / "app.log"
-    if not path.exists():
-        return ok(lines=[])
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        fail(f"读取日志失败: {exc}", 500)
-    keep = max(1, min(int(lines or 80), 500))
-    rows = [row for row in text.splitlines() if "app.subtitles" in row][-keep:]
-    return ok(lines=rows)
-
-
-@router.post("/covers/backfill")
-def backfill_covers(payload: dict | None = Body(None)):
-    payload = payload or {}
-    ids = [int(i) for i in (payload.get("drama_ids") or [])]
-    all_flag = bool(payload.get("all"))
-    group = str(payload.get("group") or "")
-    if not ids and not all_flag:
-        fail("请选择剧集，或选择补全全部已下载")
-    started, message = covers.start(
-        ids or None, force=bool(payload.get("force")), group=group
-    )
-    if not started:
-        fail(message, 409)
-    return ok(message=message, covers=covers.status())
 
 
 # --------------------------------------------------------------- title translate

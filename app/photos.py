@@ -19,6 +19,10 @@ from .adapters.danryoku import DanryokuPhotoScraper
 from .adapters.xiuren import XiurenError, XiurenPhotoScraper
 from .config import COVERS_DIR, PHOTO_SOURCES
 from .db import Database, now_str
+from .domain.progress import (
+    ACTIVE_STATES, TERMINAL_TTL_SECONDS, attach_progress, progress_from_job,
+)
+from .job_registry import JobRegistry
 from .photo_db import PhotoStore
 from .photos_cbz import page_count as cbz_page_count
 from .photos_cbz import write_cbz
@@ -37,6 +41,45 @@ def _safe_name(value: str, limit: int = 120) -> str:
     text = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(value or "")).strip(" .")
     text = re.sub(r"\s+", " ", text)
     return (text[:limit].rstrip(" .") or "未命名")
+
+
+# 写真四个子任务的展示顺序 = 任务中心的状态优先级（P0-4）。
+PHOTO_KIND_ORDER = (("scan", "扫描"), ("collect", "采集"), ("merge", "合并"), ("tag", "标签"))
+
+
+def photo_progress_summary(status: dict) -> dict:
+    """写真页与任务中心共用同一份状态映射。
+
+    以前任务中心只看 ``collect``：扫描、合并、标签在跑时显示「空闲」，
+    点进写真页却能看到任务在跑；有采集又有合并时又只显示采集。
+    现在按 scan > collect > merge > tag 取第一个在跑的任务，都不在跑时取最近
+    结束的那个，字段名保持 ``photo_state`` 不变（旧前端不用改）。
+    """
+    status = status or {}
+    jobs = {key: (status.get(key) or {}) for key, _ in PHOTO_KIND_ORDER}
+    kind = label = ""
+    for key, name in PHOTO_KIND_ORDER:
+        if str(jobs[key].get("state") or "") == "running":
+            kind, label = key, name
+            break
+    if not kind:
+        finished = ""
+        for key, name in PHOTO_KIND_ORDER:
+            stamp = str(jobs[key].get("finished_at") or "")
+            if stamp and stamp >= finished:
+                finished, kind, label = stamp, key, name
+    job = jobs.get(kind) or {}
+    return {
+        "photo_kind": kind,
+        "photo_label": label,
+        "photo_state": str(job.get("state") or "idle"),
+        "photo_phase": str(job.get("phase") or ""),
+        "photo_progress": job.get("progress") or {},
+        "photo_message": str(job.get("message") or ""),
+        "photo_merge_state": str((jobs.get("merge") or {}).get("state") or "idle"),
+        "photo_queue": int(status.get("queue") or 0),
+        "photo_merge_queue": int(status.get("merge_queue") or 0),
+    }
 
 
 class PhotoManager:
@@ -82,9 +125,113 @@ class PhotoManager:
         self.collect_job = self._job("采集写真套图")
         self.merge_job = self._job("合并写真 CBZ")
         self.tag_job = self._job("同步写真标签")
+        # 阶段 2：任务状态落库，容器重建后任务中心还能看到「上次中断」。
+        self.registry = JobRegistry(db)
+        self.registry.mark_interrupted()
+        self._restore_last_snapshots()
+        self._registry_stop = threading.Event()
+        self._registry_thread: threading.Thread | None = None
         self.cover_dir = COVERS_DIR / "photos"
         self.cover_dir.mkdir(parents=True, exist_ok=True)
         self._restore_pending()
+
+    # ---------------------------------------------------------- job registry
+    def _restore_last_snapshots(self) -> None:
+        """从 jobs 表恢复最近一次任务快照（只用于展示，不自动续跑）。
+
+        扫描没有断点续跑：重启后显示成「已中断」，用户看得到上次跑到哪，
+        而不是任务凭空消失。采集/合并的真实续跑仍由 _restore_pending 负责。
+        """
+        targets = {
+            "scan": self.scan_job, "collect": self.collect_job,
+            "merge": self.merge_job, "tag": self.tag_job,
+        }
+        for kind, job in targets.items():
+            try:
+                row = self.registry.get("photo", kind)
+            except Exception:
+                logger.debug("读取写真任务快照失败 kind=%s", kind, exc_info=True)
+                continue
+            progress = (row or {}).get("progress") or {}
+            state = str(progress.get("state") or "")
+            if not progress or not state or state == "idle":
+                continue
+            finished_at = str(progress.get("finished_at") or (row or {}).get("finished_at") or "")
+            if state not in ACTIVE_STATES and not self._recent(finished_at):
+                # 陈年快照不搬回来，否则任务中心会一直挂着上周的「完成」。
+                continue
+            job.update(
+                state=state,
+                phase=str(progress.get("phase") or ""),
+                message=str(progress.get("message") or ""),
+                done=int(progress.get("done") or 0),
+                total=int(progress.get("total") or 0),
+                unit=str(progress.get("unit") or ""),
+                failed=int(progress.get("failed") or 0),
+                sub_done=int(progress.get("sub_done") or 0),
+                sub_total=int(progress.get("sub_total") or 0),
+                sub_unit=str(progress.get("sub_unit") or ""),
+                started_at=str(progress.get("started_at") or ""),
+                updated_at=str(progress.get("updated_at") or ""),
+                finished_at=str(progress.get("finished_at") or (row or {}).get("finished_at") or ""),
+                current="",
+            )
+
+    @staticmethod
+    def _recent(stamp: str) -> bool:
+        """finished_at 是否还在终态展示窗口内（默认 10 分钟）。"""
+        try:
+            from datetime import datetime
+
+            when = datetime.strptime(str(stamp or ""), "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            return False
+        return (datetime.now() - when).total_seconds() <= TERMINAL_TTL_SECONDS
+
+    def _ensure_registry_thread(self) -> None:
+        """第一次真正开始任务时才启动落库线程（空跑的实例不占线程、不写库）。"""
+        if self._registry_thread and self._registry_thread.is_alive():
+            return
+        self._registry_stop.clear()
+        self._registry_thread = threading.Thread(
+            target=self._registry_loop, name="photo-jobs", daemon=True
+        )
+        self._registry_thread.start()
+
+    def _registry_loop(self) -> None:
+        while not self._registry_stop.wait(2.0):
+            try:
+                self._publish_jobs()
+            except Exception:
+                logger.debug("写真任务状态落库失败", exc_info=True)
+
+    def _publish_jobs(self) -> None:
+        with self.lock:
+            snapshots = {
+                "scan": dict(self.scan_job),
+                "collect": dict(self.collect_job),
+                "merge": dict(self.merge_job),
+                "tag": dict(self.tag_job),
+            }
+            queue_sizes = {"collect": len(self.queue), "merge": len(self.merge_queue)}
+        for kind, job in snapshots.items():
+            progress = progress_from_job(job).to_dict()
+            self.registry.publish(
+                "photo", kind, progress,
+                title=str(job.get("name") or kind), group="photo",
+                payload={"queue": queue_sizes.get(kind, 0)},
+            )
+
+    def shutdown(self) -> None:
+        """进程退出：停掉落库线程，并把当前快照最后一次写进库。"""
+        self._registry_stop.set()
+        thread = self._registry_thread
+        if thread and thread.is_alive():
+            thread.join(timeout=1.5)
+        try:
+            self._publish_jobs()
+        except Exception:
+            logger.debug("退出前写任务快照失败", exc_info=True)
 
     def _restore_pending(self) -> None:
         """把上次进程留下的下载/合并队列恢复出来，避免重启后要用户重新添加。"""
@@ -94,7 +241,7 @@ class PhotoManager:
             self.queue = queued
             self.collect_job = self._job("采集写真套图")
             self.collect_job.update(
-                state="running", total=len(queued), started_at=now_str(),
+                state="running", total=len(queued), started_at=now_str(), unit="本",
                 current=f"已恢复下载队列：{len(queued)} 本",
             )
             self.worker = threading.Thread(target=self._collect_worker, name="photo-collect", daemon=True)
@@ -104,20 +251,37 @@ class PhotoManager:
             self.merge_queue = merging
             self.merge_job = self._job("合并写真 CBZ")
             self.merge_job.update(
-                state="running", total=len(merging), started_at=now_str(),
+                state="running", total=len(merging), started_at=now_str(), unit="本",
                 current=f"已恢复合并队列：{len(merging)} 本",
             )
             self.merge_worker = threading.Thread(target=self._merge_worker, name="photo-merge", daemon=True)
             self.merge_worker.start()
             logger.info("恢复写真合并队列 %d 本", len(merging))
+        if queued or merging:
+            self._ensure_registry_thread()
 
     @staticmethod
     def _job(name: str) -> dict:
+        """任务状态字典。
+
+        进度字段遵循 app/domain/progress.py 的契约：
+        - ``state/phase/done/total/unit/failed`` 是整体进度；
+        - ``sub_done/sub_total/sub_unit`` 是「当前子项」（当前分类的页 / 当前套图的图片）；
+        - ``total=0`` 表示总量未知，对外会转成 None，前端画 indeterminate。
+        旧字段（page/pages/current/current_done/current_total）保留，兼容旧前端。
+        """
         return {
-            "name": name, "state": "idle", "message": "", "total": 0, "done": 0,
-            "failed": 0, "current": "", "page": 0, "pages": 0, "new": 0,
-            "found": 0, "started_at": "", "finished_at": "", "errors": [],
-            "active": 0, "stopping": False, "logs": [],
+            "name": name, "state": "idle", "phase": "", "message": "",
+            "total": 0, "done": 0, "unit": "", "failed": 0,
+            "sub_done": 0, "sub_total": 0, "sub_unit": "",
+            "current": "", "page": 0, "pages": 0, "new": 0,
+            "found": 0, "started_at": "", "updated_at": "", "finished_at": "",
+            "errors": [], "active": 0, "stopping": False, "logs": [],
+            "current_done": 0, "current_total": 0,
+            # 扫描两阶段：list=翻列表页，detail=逐本抓详情/标签
+            "cats_done": 0, "cats_total": 0, "pages_done": 0,
+            # 采集并行时每本自己的进度：{set_id: {id,title,done,total,state}}
+            "sets": {},
         }
 
     # ------------------------------------------------------------------ paths
@@ -138,10 +302,11 @@ class PhotoManager:
             merge = copy.deepcopy(self.merge_job)
             merge["queue"] = len(self.merge_queue)
             return {
-                "scan": copy.deepcopy(self.scan_job),
-                "collect": collect,
-                "merge": merge,
-                "tag": copy.deepcopy(self.tag_job),
+                # 每个 job 都带一份统一契约（progress），旧字段保持不变。
+                "scan": attach_progress(copy.deepcopy(self.scan_job)),
+                "collect": attach_progress(collect, unit="本"),
+                "merge": attach_progress(merge, unit="本"),
+                "tag": attach_progress(copy.deepcopy(self.tag_job), unit="本"),
                 "queue": len(self.queue),
                 "merge_queue": len(self.merge_queue),
                 "root": str(self.root),
@@ -165,7 +330,13 @@ class PhotoManager:
         with self.lock:
             job["logs"] = (job.get("logs") or [])[-39:] + [line]
             job["message"] = message
+            job["updated_at"] = now_str()
         getattr(logger, level if level in ("info", "warning", "error") else "info")(message)
+
+    @staticmethod
+    def _touch(job: dict) -> None:
+        """进度有变化时更新时间戳，前端据此区分「慢」和「卡住」。"""
+        job["updated_at"] = now_str()
 
     # ------------------------------------------------------------------- nav
     def scraper_for(self, source: str):
@@ -265,6 +436,7 @@ class PhotoManager:
             name="photo-scan", daemon=True,
         )
         thread.start()
+        self._ensure_registry_thread()
         return True, "已开始扫描写真分类"
 
     def hidden_categories(self) -> set[str]:
@@ -313,6 +485,15 @@ class PhotoManager:
     def _scan_worker(self, categories: list[str], pages: int, details: bool,
                      auto_collect: bool, incremental: bool,
                      exclude: list[str] | None = None) -> None:
+        """P0-1：扫描拆成两个显式阶段，进度分两层。
+
+        - ``phase=list``：整体 ``done/total`` = 已翻页数 / 已知总页数；总页数未知
+          （有分类从没扫过）时 ``total=0`` → 前端画 indeterminate，不假装 0% 或 100%；
+          当前分类的页码走 ``page/pages``（``sub_done/sub_total``）。
+        - ``phase=detail``：``done/total`` = 已同步详情本数 / 本次新增本数。
+        以前两个阶段挤在一个条里：分类没扫完一直是 0/8，扫完后条显示 100% 但还在
+        逐本抓详情，用户看到的就是「假死」。
+        """
         job = self.scan_job
         new_ids: list[int] = []
         try:
@@ -329,24 +510,70 @@ class PhotoManager:
                         and str(cat.get("parent_key") or "") not in excluded
                     ]
                     skipped = before - len(leaves)
-            with self.lock:
-                job["total"] = len(leaves)
             if not leaves:
                 raise XiurenError("排除分类后没有可扫描的分类")
-            if skipped:
-                self._log(job, f"已跳过 {skipped} 个排除分类")
             max_pages = int(pages or self.settings.get_int("photo_max_pages", 0, group="photo") or 0)
             if incremental and not max_pages:
                 max_pages = 1
+            # 上一次扫描记录在每个分类上的总页数：只知道这些，未知的分类会让整轮
+            # 标记为「总量未知」，而不是用一个猜出来的分母画假进度。
+            known_pages = {
+                str(item.get("key")): int(item.get("total_pages") or 0)
+                for item in self.store.categories()
+            }
+            plan: list[dict] = []
+            unknown_total = False
+            estimated_total = 0
+            for cat in leaves:
+                known = known_pages.get(str(cat.get("key"))) or 0
+                if max_pages:
+                    expected = min(known, max_pages) if known else max_pages
+                else:
+                    expected = known
+                    if not expected:
+                        unknown_total = True
+                plan.append({"cat": cat, "expected": expected})
+                estimated_total += expected
+            with self.lock:
+                job["phase"] = "list"
+                job["unit"] = "页"
+                job["sub_unit"] = "页"
+                job["cats_total"] = len(leaves)
+                job["cats_done"] = 0
+                job["done"] = 0
+                job["pages_total"] = 0 if unknown_total else estimated_total
+                job["total"] = 0 if unknown_total else estimated_total
+                job["page"] = 0
+                job["pages"] = 0
+                job["sub_done"] = 0
+                job["sub_total"] = 0
+                job["message"] = (
+                    f"开始扫描 {len(leaves)} 个分类"
+                    + ("" if unknown_total else f"，约 {estimated_total} 页")
+                )
+                job["updated_at"] = now_str()
+            if skipped:
+                self._log(job, f"已跳过 {skipped} 个排除分类")
             failed_cats = 0
-            for cat_index, cat in enumerate(leaves, 1):
+            pages_done = 0
+            total_cats = len(plan)
+            for index, item in enumerate(plan):
+                cat = item["cat"]
+                remaining = sum(max(0, other["expected"]) for other in plan[index + 1:])
                 if self.scan_stop.is_set():
                     raise XiurenError("扫描已停止")
-                self._log(job, f"扫描分类 {cat_index}/{len(leaves)}：{cat['label']}")
+                self._log(job, f"扫描分类 {index + 1}/{total_cats}：{cat['label']}")
                 with self.lock:
                     job["current"] = str(cat["label"])
+                    job["cats_done"] = index
+                    job["sub_done"] = 0
+                    job["sub_total"] = item["expected"]
+                    job["updated_at"] = now_str()
                 try:
-                    self._scan_category(cat, max_pages, job, new_ids)
+                    scanned = self._scan_category(
+                        cat, max_pages, job, new_ids,
+                        base_pages=pages_done, remaining_pages=remaining,
+                    )
                 except Exception as exc:
                     if self.scan_stop.is_set():
                         raise XiurenError("扫描已停止") from exc
@@ -356,24 +583,49 @@ class PhotoManager:
                     failed_cats += 1
                     with self.lock:
                         job["errors"] = (job.get("errors") or [])[-9:] + [str(message)]
-                        job["done"] = cat_index
+                        job["cats_done"] = index + 1
+                        job["sub_done"] = 0
+                        job["sub_total"] = 0
+                        job["updated_at"] = now_str()
                     self._log(job, f"分类扫描失败：{message}", "error")
                     continue
+                pages_done += scanned
                 with self.lock:
-                    job["done"] = cat_index
+                    job["done"] = pages_done
+                    job["cats_done"] = index + 1
+                    job["page"] = 0
+                    job["pages"] = 0
+                    job["sub_done"] = 0
+                    job["sub_total"] = 0
+                    job["updated_at"] = now_str()
             # F06：全部分类都失败时扫描状态不得判 done（否则定时任务误报完成，
             # 失败页的套图也永远不再补扫）。
-            if leaves and failed_cats >= len(leaves):
+            if plan and failed_cats >= len(plan):
                 with self.lock:
                     job["state"] = "error"
                     job["finished_at"] = now_str()
-                self._log(job, f"扫描失败：{failed_cats}/{len(leaves)} 个分类全部失败", "error")
+                    job["updated_at"] = now_str()
+                self._log(job, f"扫描失败：{failed_cats}/{len(plan)} 个分类全部失败", "error")
                 return
             if details and new_ids:
+                with self.lock:
+                    job["phase"] = "detail"
+                    job["unit"] = "本"
+                    job["sub_unit"] = "本"
+                    job["total"] = len(new_ids)
+                    job["done"] = 0
+                    job["sub_done"] = 0
+                    job["sub_total"] = len(new_ids)
+                    job["page"] = 0
+                    job["pages"] = 0
+                    job["updated_at"] = now_str()
                 self._sync_details_for_ids(new_ids, job)
             with self.lock:
                 job["state"] = "done"
+                job["phase"] = ""
+                job["done"] = int(job.get("total") or job.get("done") or 0)
                 job["finished_at"] = now_str()
+                job["updated_at"] = now_str()
             self._log(job, f"扫描完成：{job['found']} 本，新增 {job['new']} 本")
             if auto_collect and new_ids:
                 # F05：自动入队只采本次扫描新增的套图（按 new_ids），不按
@@ -391,25 +643,51 @@ class PhotoManager:
                     started, message = self.start_collect(ids=ids)
                     self._log(job, f"扫描完成，自动入队 {len(ids)} 本：{message}")
         except Exception as exc:
-            logger.exception("写真扫描失败")
+            canceled = "已停止" in str(exc) or self.scan_stop.is_set()
+            if not canceled:
+                logger.exception("写真扫描失败")
             with self.lock:
-                job["state"] = "error"
+                job["state"] = "canceled" if canceled else "error"
                 job["finished_at"] = now_str()
-                job["errors"] = (job.get("errors") or [])[-9:] + [str(exc)[:300]]
-            self._log(job, f"扫描失败：{exc}", "error")
+                job["updated_at"] = now_str()
+                if not canceled:
+                    job["errors"] = (job.get("errors") or [])[-9:] + [str(exc)[:300]]
+            self._log(job, f"扫描{'已停止' if canceled else '失败'}：{exc}",
+                      "info" if canceled else "error")
 
-    def _scan_category(self, cat: dict, max_pages: int, job: dict, new_ids: list[int]) -> None:
+    def _scan_category(self, cat: dict, max_pages: int, job: dict, new_ids: list[int],
+                       base_pages: int = 0, remaining_pages: int = 0) -> int:
+        """扫一个分类，返回实际翻过的页数。
+
+        ``base_pages`` 是前面分类已翻页数，``remaining_pages`` 是后面分类的预计页数：
+        每翻一页就把「已翻 / 已知总量」的估算校正一次，条不会在分类边界卡住。
+        """
         scraper = self.scraper_for(str(cat.get("source") or ""))
         page = 1
         total_pages = 1
+        scanned = 0
         while page <= total_pages:
             if self.scan_stop.is_set():
                 raise XiurenError("扫描已停止")
-            cards, total_pages, total_sets = scraper.fetch_listing(str(cat["url"]), page)
             with self.lock:
                 job["page"] = page
-                job["pages"] = total_pages
+                job["sub_done"] = page - 1
+                job["sub_total"] = min(total_pages, max_pages) if max_pages else total_pages
                 job["current"] = str(cat["label"])
+                job["updated_at"] = now_str()
+            cards, total_pages, total_sets = scraper.fetch_listing(str(cat["url"]), page)
+            limit = min(int(total_pages or 1), max_pages) if max_pages else int(total_pages or 1)
+            with self.lock:
+                job["pages"] = limit
+                job["sub_total"] = limit
+                job["sub_done"] = page - 1
+                # 实际页数可能比上次记录的多：抬高分母，且永远不低于已完成的分子。
+                if int(job.get("total") or 0):
+                    job["pages_total"] = max(
+                        int(job.get("pages_total") or 0), base_pages + limit + remaining_pages,
+                    )
+                    job["total"] = max(job["pages_total"], int(job.get("done") or 0))
+                job["updated_at"] = now_str()
             for card in cards:
                 set_id, created = self.store.upsert_set(
                     card, str(cat["key"]), str(cat["label"])
@@ -420,12 +698,22 @@ class PhotoManager:
                         job["new"] += 1
                         new_ids.append(set_id)
             self.store.set_category_stats(str(cat["key"]), total_pages, total_sets)
+            scanned += 1
+            with self.lock:
+                job["sub_done"] = page
+                # 总量未知时也要让「已扫页数」随翻页上涨（P0-1：indeterminate + 计数）。
+                job["done"] = base_pages + scanned
+                job["pages_done"] = job["done"]
+                if int(job.get("total") or 0):
+                    job["total"] = max(int(job["total"]), job["done"])
+                job["updated_at"] = now_str()
             if max_pages and page >= max_pages:
                 break
             if page >= total_pages:
                 break
             page += 1
             time.sleep(0.12)
+        return scanned
 
     def stop_scan(self) -> None:
         self.scan_stop.set()
@@ -438,6 +726,14 @@ class PhotoManager:
             row = self.store.get_set(set_id)
             if not row:
                 continue
+            if job:
+                # 先写「正在做哪一本」，再写结果：详情阶段每一本都会动一次，
+                # 不会出现前半分钟没有任何进度变化。
+                with self.lock:
+                    job["current"] = f"同步标签 {index}/{len(ids)}：{row.get('title') or set_id}"
+                    job["sub_done"] = index - 1
+                    job["sub_total"] = len(ids)
+                    job["updated_at"] = now_str()
             try:
                 detail = self.scraper_for(str(row.get("source") or "")).fetch_detail(str(row["url"]))
                 images = detail.get("images") or []
@@ -459,7 +755,10 @@ class PhotoManager:
                 logger.warning("写真详情同步失败 id=%s：%s", set_id, exc)
             if job:
                 with self.lock:
+                    job["done"] = index
+                    job["sub_done"] = index
                     job["current"] = f"同步标签 {index}/{len(ids)}"
+                    job["updated_at"] = now_str()
 
     def start_sync_tags(self, filters: dict | None = None, limit: int = 0) -> tuple[bool, str]:
         with self.lock:
@@ -470,58 +769,93 @@ class PhotoManager:
             self.tag_job.update(state="running", started_at=now_str())
         thread = threading.Thread(target=self._tag_worker, args=(filters or {}, limit), name="photo-tags", daemon=True)
         thread.start()
+        self._ensure_registry_thread()
         return True, "已开始同步写真标签"
 
     def _tag_worker(self, filters: dict, limit: int) -> None:
+        """P0-3：失败的套图计入终态进度，条不会永远停在 97% 然后消失。
+
+        - ``done`` 只计成功，``failed`` 单独计；``done + failed`` 覆盖全部任务；
+        - 有失败时终态是 ``partial``（成功+失败都有）或 ``error``（全失败），
+          前端按终态显示「完成 970 · 失败 30」，不再一律 done；
+        - 停止是 ``canceled``，不是失败。
+        """
         job = self.tag_job
         try:
             ids = self.store.collect_ids(filters={**filters, "state": filters.get("state") or "all"}, limit=limit)
             with self.lock:
                 job["total"] = len(ids)
+                job["unit"] = "本"
+                job["sub_unit"] = "本"
+                job["sub_total"] = len(ids)
+                job["updated_at"] = now_str()
             for index, set_id in enumerate(ids, 1):
                 if self.tag_stop.is_set():
                     raise XiurenError("标签同步已停止")
                 row = self.store.get_set(set_id)
                 if not row:
-                    continue
-                with self.lock:
-                    job["current"] = str(row.get("title") or set_id)
-                try:
-                    detail = self.scraper_for(str(row.get("source") or "")).fetch_detail(str(row["url"]))
-                    images = detail.get("images") or []
-                    fields = {
-                        "title": detail["title"],
-                        "cover_url": detail.get("cover_url") or row.get("cover_url") or "",
-                        "published_at": detail.get("published_at") or "",
-                        "tags": detail.get("tags") or [],
-                        "last_scraped_at": now_str(),
-                    }
-                    if images:
-                        # F06：空图片列表不替换已有记录、不把总图数写成 0（同详情同步）。
-                        fields["total_images"] = int(detail.get("total_images") or 0) or len(images)
-                        self.store.update_set(set_id, **fields)
-                        self.store.replace_images(set_id, images)
-                    else:
-                        self.store.update_set(set_id, **fields)
-                    with self.lock:
-                        job["done"] += 1
-                except Exception as exc:
-                    logger.warning("写真标签同步失败 id=%s：%s", set_id, exc)
                     with self.lock:
                         job["failed"] += 1
-                        job["errors"] = (job.get("errors") or [])[-9:] + [f"{set_id}: {str(exc)[:200]}"]
+                        job["done"] = index
+                else:
+                    with self.lock:
+                        job["current"] = str(row.get("title") or set_id)
+                        job["sub_done"] = index - 1
+                        job["updated_at"] = now_str()
+                    try:
+                        detail = self.scraper_for(str(row.get("source") or "")).fetch_detail(str(row["url"]))
+                        images = detail.get("images") or []
+                        fields = {
+                            "title": detail["title"],
+                            "cover_url": detail.get("cover_url") or row.get("cover_url") or "",
+                            "published_at": detail.get("published_at") or "",
+                            "tags": detail.get("tags") or [],
+                            "last_scraped_at": now_str(),
+                        }
+                        if images:
+                            # F06：空图片列表不替换已有记录、不把总图数写成 0（同详情同步）。
+                            fields["total_images"] = int(detail.get("total_images") or 0) or len(images)
+                            self.store.update_set(set_id, **fields)
+                            self.store.replace_images(set_id, images)
+                        else:
+                            self.store.update_set(set_id, **fields)
+                        with self.lock:
+                            job["done"] += 1
+                    except Exception as exc:
+                        logger.warning("写真标签同步失败 id=%s：%s", set_id, exc)
+                        with self.lock:
+                            job["failed"] += 1
+                            job["errors"] = (job.get("errors") or [])[-9:] + [f"{set_id}: {str(exc)[:200]}"]
+                with self.lock:
+                    # done 只数成功；这里把「已处理」写进 sub_done，条在失败时也会走。
+                    job["sub_done"] = index
+                    job["updated_at"] = now_str()
                 time.sleep(0.08)
             with self.lock:
-                job["state"] = "done"
+                failed = int(job.get("failed") or 0)
+                done = int(job.get("done") or 0)
+                if failed and done:
+                    job["state"] = "partial"
+                elif failed:
+                    job["state"] = "error"
+                else:
+                    job["state"] = "done"
                 job["finished_at"] = now_str()
-            self._log(job, f"标签同步完成：{job['done']} 本，失败 {job['failed']}")
+                job["updated_at"] = now_str()
+                job["current"] = ""
+            self._log(job, f"标签同步完成：成功 {job['done']} 本，失败 {job['failed']} 本")
         except Exception as exc:
-            logger.exception("写真标签同步失败")
+            canceled = "已停止" in str(exc) or self.tag_stop.is_set()
+            if not canceled:
+                logger.exception("写真标签同步失败")
             with self.lock:
-                job["state"] = "error"
+                job["state"] = "canceled" if canceled else "error"
                 job["finished_at"] = now_str()
-                job["errors"] = (job.get("errors") or [])[-9:] + [str(exc)[:300]]
-            self._log(job, f"标签同步失败：{exc}", "error")
+                job["updated_at"] = now_str()
+                if not canceled:
+                    job["errors"] = (job.get("errors") or [])[-9:] + [str(exc)[:300]]
+            self._log(job, f"标签同步{'已停止' if canceled else '失败'}：{exc}",
+                      "info" if canceled else "error")
 
     def stop_tags(self) -> None:
         self.tag_stop.set()
@@ -571,10 +905,14 @@ class PhotoManager:
                 int(self.collect_job.get("done", 0)) + int(self.collect_job.get("failed", 0))
                 + int(self.collect_job.get("active") or 0) + len(self.queue),
             )
+            self.collect_job["unit"] = "本"
+            self.collect_job["sub_unit"] = "张"
             self.collect_job["current"] = self.collect_job.get("current") or "准备下载"
+            self.collect_job["updated_at"] = now_str()
             if not worker_alive:
                 self.worker = threading.Thread(target=self._collect_worker, name="photo-collect", daemon=True)
                 self.worker.start()
+        self._ensure_registry_thread()
         return True, f"已加入写真队列，共 {added} 本"
 
     def _collect_worker(self) -> None:
@@ -593,21 +931,37 @@ class PhotoManager:
                         futures[pool.submit(self._collect_one, set_id)] = set_id
                     job["active"] = len(futures)
                     if futures:
-                        job["current"] = f"{len(futures)} 本并行"
+                        job["current"] = self._collect_current_locked(job)
                     # F04：停止（或新一轮停止）后不再取新任务；正在跑的收尾后退出，
                     # 队列里剩下的（停止后新入队的）留给 finally 重启的新 worker。
                     if not futures and (not self.queue or job.get("stopping")
                                         or self._collect_epoch != epoch):
                         stopped_early = bool(self.queue)
-                        job["state"] = "done"
-                        job["finished_at"] = now_str()
-                        job["current"] = ""
-                        job["active"] = 0
-                        total = job.get("done", 0) + job.get("failed", 0)
-                        if job.get("stopping") or self._collect_epoch != epoch:
-                            job["message"] = f"写真队列已停止：成功 {job.get('done', 0)}，失败 {job.get('failed', 0)}"
+                        stopped = bool(job.get("stopping") or self._collect_epoch != epoch)
+                        failed = int(job.get("failed") or 0)
+                        done = int(job.get("done") or 0)
+                        if stopped:
+                            job["state"] = "canceled"
+                        elif failed and done:
+                            job["state"] = "partial"
+                        elif failed:
+                            job["state"] = "error"
                         else:
-                            job["message"] = f"写真队列完成：成功 {job.get('done', 0)}，失败 {job.get('failed', 0)}，共 {total}"
+                            job["state"] = "done"
+                        job["finished_at"] = now_str()
+                        job["updated_at"] = now_str()
+                        job["current"] = ""
+                        job["page"] = 0
+                        job["pages"] = 0
+                        job["sub_done"] = 0
+                        job["sub_total"] = 0
+                        job["active"] = 0
+                        job["sets"] = {}
+                        total = done + failed
+                        if stopped:
+                            job["message"] = f"写真队列已停止：成功 {done}，失败 {failed}"
+                        else:
+                            job["message"] = f"写真队列完成：成功 {done}，失败 {failed}，共 {total}"
                         if self.worker is threading.current_thread():
                             self.worker = None
                         break
@@ -636,8 +990,9 @@ class PhotoManager:
                             logger.exception("记录写真失败状态出错 id=%s", set_id)
                     with self.lock:
                         job["active"] = len(futures)
+                        job["updated_at"] = now_str()
                         if futures:
-                            job["current"] = f"{len(futures)} 本并行"
+                            job["current"] = self._collect_current_locked(job)
         finally:
             pool.shutdown(wait=False)
             with self.lock:
@@ -653,6 +1008,21 @@ class PhotoManager:
                     self.worker.start()
         logger.info(job.get("message") or "写真采集队列结束")
 
+    def _collect_current_locked(self, job: dict) -> str:
+        """持锁调用：把「当前在采哪几本」写成一行人话（P0-2）。
+
+        以前 ``current`` 只在启动时写一次「准备下载」，之后整个下载循环都不更新，
+        用户看不到正在下哪本、下到第几张。现在每本进队/每张图完成都会刷新。
+        """
+        sets = [item for item in (job.get("sets") or {}).values() if item]
+        if not sets:
+            return ""
+        if len(sets) == 1:
+            item = sets[0]
+            return f"套图 #{item.get('id')} {item.get('title') or ''}".strip()
+        latest = sets[-1]
+        return f"{len(sets)} 本并行 · 套图 #{latest.get('id')} {str(latest.get('title') or '')[:40]}".strip()
+
     def _collect_one(self, set_id: int) -> str:
         epoch = self._collect_epoch
         row = self.store.get_set(set_id)
@@ -663,11 +1033,21 @@ class PhotoManager:
             if set_id in self._collecting:
                 raise XiurenError("套图正在采集中，请勿重复入队")
             self._collecting.add(set_id)
+            self.collect_job.setdefault("sets", {})[int(set_id)] = {
+                "id": int(set_id), "title": str(row.get("title") or ""),
+                "done": 0, "total": int(row.get("total_images") or 0),
+                "state": "downloading",
+            }
+            self.collect_job["current"] = self._collect_current_locked(self.collect_job)
+            self.collect_job["updated_at"] = now_str()
         try:
             return self._collect_one_inner(set_id, row, epoch)
         finally:
             with self.lock:
                 self._collecting.discard(set_id)
+                (self.collect_job.get("sets") or {}).pop(int(set_id), None)
+                self.collect_job["current"] = self._collect_current_locked(self.collect_job)
+                self.collect_job["updated_at"] = now_str()
 
     def _check_collect_stopped(self, epoch: int) -> None:
         """F04：在跑的采集定期检查停止代次，停了就中断。"""
@@ -730,6 +1110,17 @@ class PhotoManager:
         if done:
             self.store.update_set(set_id, downloaded_images=done)
             logger.info("写真断点续采 id=%s：复用已下载 %d/%d 张", set_id, done, len(images))
+        with self.lock:
+            # P0-2：详情页一解析出来就把「当前这一本 i/n 张」写进任务状态。
+            entry = (self.collect_job.get("sets") or {}).get(int(set_id))
+            if entry is not None:
+                entry.update(title=str(detail["title"]), total=len(images), done=done)
+            sizes = self.collect_job.get("sets") or {}
+            if len(sizes) <= 1:
+                self.collect_job["current_done"] = done
+                self.collect_job["current_total"] = len(images)
+            self.collect_job["current"] = self._collect_current_locked(self.collect_job)
+            self.collect_job["updated_at"] = now_str()
         workers = max(1, min(self.settings.get_int("photo_workers", 4, group="photo"), 8))
         failures: list[str] = []
 
@@ -748,9 +1139,14 @@ class PhotoManager:
                     done += 1
                     self.store.set_image_done(set_id, idx, str(path), size, ctype)
                     with self.lock:
-                        if self.collect_job.get("current") == f"套图 #{set_id}":
+                        entry = (self.collect_job.get("sets") or {}).get(int(set_id))
+                        if entry is not None:
+                            entry["done"] = done
+                            entry["total"] = len(images)
+                        if len(self.collect_job.get("sets") or {}) <= 1:
                             self.collect_job["current_done"] = done
                             self.collect_job["current_total"] = len(images)
+                        self.collect_job["updated_at"] = now_str()
                     self.store.update_set(set_id, downloaded_images=done)
                 except Exception as exc:
                     if "已停止" in str(exc):
@@ -791,8 +1187,11 @@ class PhotoManager:
                 downloaded_images=len(ordered), error=warning,
             )
             self._enqueue_merge_locked(set_id)
-            if self.collect_job.get("current") == f"套图 #{set_id}":
-                self.collect_job["current"] = f"已下载，等待合并：{detail['title']}"
+            entry = (self.collect_job.get("sets") or {}).get(int(set_id))
+            if entry is not None:
+                entry.update(state="merging", done=len(ordered), total=len(images))
+            self.collect_job["current"] = self._collect_current_locked(self.collect_job)
+            self.collect_job["updated_at"] = now_str()
         logger.info(
             "写真下载完成，转入合并 id=%s title=%s images=%d missing=%d",
             set_id, detail["title"], len(ordered), missing,
@@ -808,7 +1207,7 @@ class PhotoManager:
         merge_alive = bool(self.merge_worker and self.merge_worker.is_alive())
         if self.merge_job.get("state") != "running":
             self.merge_job = self._job("合并写真 CBZ")
-            self.merge_job.update(state="running", started_at=now_str())
+            self.merge_job.update(state="running", started_at=now_str(), unit="本", sub_unit="页")
         elif not merge_alive:
             # 旧合并 worker 已退出：清掉上一轮的 stopping，起新一轮。
             self.merge_job["stopping"] = False
@@ -845,13 +1244,26 @@ class PhotoManager:
                     if not futures and (not self.merge_queue or job.get("stopping")
                                         or self._merge_epoch != epoch):
                         stopped_early = bool(self.merge_queue)
-                        job["state"] = "done"
+                        stopped = bool(job.get("stopping") or self._merge_epoch != epoch)
+                        failed = int(job.get("failed") or 0)
+                        merged = int(job.get("done") or 0)
+                        if stopped:
+                            job["state"] = "canceled"
+                        elif failed and merged:
+                            job["state"] = "partial"
+                        elif failed:
+                            job["state"] = "error"
+                        else:
+                            job["state"] = "done"
                         job["finished_at"] = now_str()
+                        job["updated_at"] = now_str()
                         job["current"] = ""
                         job["active"] = 0
+                        job["sub_done"] = 0
+                        job["sub_total"] = 0
                         job["message"] = (
-                            f"写真 CBZ 合并完成：成功 {job.get('done', 0)}，"
-                            f"失败 {job.get('failed', 0)}"
+                            ("写真 CBZ 合并已停止：" if stopped else "写真 CBZ 合并完成：")
+                            + f"成功 {merged}，失败 {failed}"
                         )
                         if self.merge_worker is threading.current_thread():
                             self.merge_worker = None
@@ -899,9 +1311,16 @@ class PhotoManager:
         logger.info(job.get("message") or "写真合并队列结束")
 
     def _merge_progress(self, done: int, total: int) -> None:
+        """P0-8：当前这一本的页数写进 sub_*，不能覆盖队列级的 done/total。
+
+        以前这里写 current_done/current_total，前端优先读它们，于是条在每本之间
+        0→100→0 循环，而「第 3/10 本」的队列进度永远不显示。
+        """
         with self.lock:
-            self.merge_job["current_done"] = int(done)
-            self.merge_job["current_total"] = int(total)
+            self.merge_job["sub_done"] = int(done)
+            self.merge_job["sub_total"] = int(total)
+            self.merge_job["sub_unit"] = "页"
+            self.merge_job["updated_at"] = now_str()
 
     def _merge_one(self, set_id: int) -> str:
         epoch = self._merge_epoch
@@ -928,8 +1347,11 @@ class PhotoManager:
             raise XiurenError("已停止")
         with self.lock:
             self.merge_job["current"] = f"合并 CBZ：{detail['title']}"
-            self.merge_job["current_done"] = 0
-            self.merge_job["current_total"] = len(ordered)
+            self.merge_job["unit"] = "本"
+            self.merge_job["sub_unit"] = "页"
+            self.merge_job["sub_done"] = 0
+            self.merge_job["sub_total"] = len(ordered)
+            self.merge_job["updated_at"] = now_str()
         parts = render_pages(
             ordered,
             quality=self.settings.get_int("photo_pdf_quality", 82, group="photo"),
@@ -1056,8 +1478,9 @@ class PhotoManager:
                 job["stopping"] = True
                 job["message"] = f"已停止入队，{job.get('active', 0)} 本正在收尾"
             else:
-                job["state"] = "done"
+                job["state"] = "canceled"
                 job["finished_at"] = now_str()
+                job["updated_at"] = now_str()
                 job["stopping"] = True
                 job["message"] = "已停止写真队列"
             merge_job = self.merge_job
@@ -1066,15 +1489,16 @@ class PhotoManager:
                     merge_job["stopping"] = True
                     merge_job["message"] = "已停止入队，正在合并的本正在收尾"
                 else:
-                    merge_job["state"] = "done"
+                    merge_job["state"] = "canceled"
                     merge_job["finished_at"] = now_str()
+                    merge_job["updated_at"] = now_str()
                     merge_job["stopping"] = True
                     merge_job["message"] = "已停止写真合并队列"
 
     # ------------------------------------------------------------------ errors
     def collect_status(self) -> dict:
         with self.lock:
-            job = copy.deepcopy(self.collect_job)
+            job = attach_progress(copy.deepcopy(self.collect_job), unit="本")
             job["queue"] = len(self.queue)
             return job
 

@@ -70,11 +70,80 @@ creators = CreatorManager(db, settings, scrapers)
 jobs = JobManager(db, settings, scrapers)
 
 
+# 除写真外的长任务也登记到 jobs 表（审计 B6 / 阶段 2）：封面补全、补图、标题翻译、
+# 短剧扫描过去只在内存里，重建容器后前端什么都不知道。这里只做「快照上报表」，
+# 不参与调度、不改它们的执行逻辑，出问题也只是任务中心少一条记录。
+_TASK_SOURCES: list[tuple[str, str, str]] = [
+    ("scan", "短剧扫描", "页"),
+    ("covers", "封面补全", "集"),
+    ("images", "补图", "本"),
+    ("translate", "标题翻译", "条"),
+]
+_task_publish_stop = threading.Event()
+_task_publish_thread: threading.Thread | None = None
+
+
+def _task_status(key: str) -> dict:
+    if key == "scan":
+        return scan.status()
+    if key == "covers":
+        return covers.status()
+    if key == "images":
+        return images.status()
+    if key == "translate":
+        return title_translate.status()
+    return {}
+
+
+def publish_task_snapshots() -> None:
+    from .domain.progress import progress_from_job
+
+    for key, title, unit in _TASK_SOURCES:
+        try:
+            data = _task_status(key) or {}
+        except Exception:
+            logger.debug("读取任务状态失败 key=%s", key, exc_info=True)
+            continue
+        if not str(data.get("state") or "") or str(data.get("state")) == "idle":
+            continue
+        try:
+            photos.registry.publish(
+                "task", key, progress_from_job(data, unit=unit).to_dict(),
+                title=title, group="task",
+            )
+        except Exception:
+            logger.debug("任务快照落库失败 key=%s", key, exc_info=True)
+
+
+def _task_publish_loop() -> None:
+    while not _task_publish_stop.wait(2.0):
+        publish_task_snapshots()
+
+
 def start_background_services() -> None:
     """lifespan 启动时统一启动后台服务（代替模块导入时启动）。"""
     subtitles.start()
     photos.start_restored()
-    logger.info("后台服务已启动：字幕队列、写真恢复")
+    global _task_publish_thread
+    if not _task_publish_thread or not _task_publish_thread.is_alive():
+        _task_publish_stop.clear()
+        _task_publish_thread = threading.Thread(
+            target=_task_publish_loop, name="task-jobs", daemon=True
+        )
+        _task_publish_thread.start()
+    logger.info("后台服务已启动：字幕队列、写真恢复、任务快照")
+
+
+def stop_task_publisher() -> None:
+    """停机：停上报线程，并把最后一次快照写进库。"""
+    _task_publish_stop.set()
+    thread = _task_publish_thread
+    if thread and thread.is_alive():
+        thread.join(timeout=1.5)
+    try:
+        publish_task_snapshots()
+    except Exception:
+        logger.debug("退出前写任务快照失败", exc_info=True)
 
 
 def _join_threads(threads, timeout: float = 5.0) -> None:
@@ -109,12 +178,18 @@ def shutdown_background_services(timeout: float = 5.0) -> None:
         photos.stop_scan()
         photos.stop_tags()
         photos.stop_event.set()
+        # 退出前把任务快照写进 jobs 表，下次启动任务中心能看到「上次中断」。
+        photos.shutdown()
     except Exception:
         logger.exception("停机停止写真任务失败")
     try:
         scheduler.stop()
     except Exception:
         logger.exception("停机停止调度器失败")
+    try:
+        stop_task_publisher()
+    except Exception:
+        logger.exception("停机停止任务快照上报失败")
     try:
         downloads.shutdown()
     except Exception:

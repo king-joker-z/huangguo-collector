@@ -90,12 +90,14 @@ class Scheduler:
         用 found/new 判断是否全军覆没。
         """
         state = str(job.get("state") or "")
-        if state in ("running", "idle"):
+        if state in ("running", "idle", ""):
             return None
+        if state == "canceled":
+            return "partial", job.get("message") or f"写真{name}已停止"
         if state == "error":
             errors = job.get("errors") or []
             return "error", (errors[-1] if errors else job.get("message") or f"写真{name}失败")
-        if state != "done":
+        if state not in ("done", "partial"):
             return "error", job.get("message") or f"写真{name}状态异常：{state}"
         failed = int(job.get("failed") or 0)
         done = int(job.get("done") or 0)
