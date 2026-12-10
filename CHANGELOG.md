@@ -1,5 +1,13 @@
 # 更新日志（CHANGELOG）
 
+## 2.0.1（2026-12-10）—— CI 段错误修复版，无功能改动
+
+- 修复 CI 段错误：SubtitleManager.stop() 现在等待 worker 线程退出，Database.close() 加锁，避免测试收尾关闭正在查询的 sqlite3 连接导致退出码 139。docker.yml #89 因此失败，Docker 步骤被跳过。
+- 修复 test_hls_fmp4：新版 ffmpeg 下 init/分片文件名改用裸文件名，不再拼错绝对路径（#90 退出码 1 的原因）。
+- docker.yml 测试步骤加 PYTHONFAULTHANDLER=1，以后再崩溃日志里能看到 Python 栈。
+- 本地验证：全量测试连续 2 遍 449 通过、0 失败。
+- 2.0.0 的升级注意事项不变，升级前请备份数据库 data/huangguo.db。
+
 ## 2.0.0（2026-12-10）—— P1/P2/P3 逻辑错误逐条修复
 
 基于 1.15.31 的静态审计（57 项：P0 1 项、P1 20 项、P2 29 项、P3 7 项），本次修复 P1、P2、P3
