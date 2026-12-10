@@ -5,13 +5,17 @@ version: "3.9"
 # downloads: 下载的视频和 NFO，建议指向大容量存储池
 services:
   huangguo:
-    image: jokermelove/huangguo-collector:1.15.31
+    image: jokermelove/huangguo-collector:2.0.0
     container_name: huangguo-collector
     platform: linux/amd64
     restart: unless-stopped
     init: true
     ports:
-      - "8765:8765"
+      # H01：默认只把 8765 绑到宿主机本机（127.0.0.1），不暴露到局域网/公网。
+      # 本服务没有登录鉴权，端口一旦对外就是 Cookie、API Key 与文件系统的入口。
+      # 需要在局域网其它设备访问时，显式设置 HUANGGUO_BIND_HOST=0.0.0.0
+      # 或 ALLOW_LAN=1 再 up（例如 HUANGGUO_BIND_HOST=0.0.0.0 docker compose up -d）。
+      - "${HUANGGUO_BIND_HOST:-127.0.0.1}:8765:8765"
     environment:
       TZ: Asia/Shanghai
       HUANGGUO_DATA_DIR: /data

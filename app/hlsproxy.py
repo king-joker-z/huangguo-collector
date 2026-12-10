@@ -10,10 +10,10 @@ import time
 from urllib.parse import quote, urljoin, urlparse
 
 import requests
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import RedirectResponse, Response, StreamingResponse
 from requests.adapters import HTTPAdapter
 
-from .config import SITE_BASE, USER_AGENT
+from .config import SITE_BASE, USER_AGENT, module_group
 from .db import Database
 from .scraper import Scraper, ScrapeError
 from .settings import Settings
@@ -28,6 +28,14 @@ ALLOWED_SUFFIXES = (
     ".yeguodj.com",
 )
 URI_RE = re.compile(r'URI="([^"]+)"')
+# Range 请求只对小体积内容本地切片；大文件上游不支持 Range 时直接透传 200。
+_RANGE_SLICE_MAX_BYTES = 64 * 1024 * 1024
+_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+_MAX_REDIRECTS = 5
+
+
+class RedirectBlocked(RuntimeError):
+    """上游重定向目标不在白名单内。"""
 
 
 class HlsProxy:
@@ -40,7 +48,7 @@ class HlsProxy:
             self.scrapers = {"huangguo": scrapers} if scrapers is not None else {}
         self.scraper = self.scrapers.get("huangguo")
         self.secret = secrets.token_bytes(24)
-        self.cache: dict[tuple[str, int], tuple[float, str, dict]] = {}
+        self.cache: dict[tuple[str, int, str], tuple[float, str, str, dict]] = {}
         # 每个分片 token 对应自己的 CDN 鉴权头，避免并发播放时串用其他集的 auth。
         self.stream_headers: dict[str, tuple[float, dict[str, str]]] = {}
         self.lock = threading.RLock()
@@ -119,29 +127,54 @@ class HlsProxy:
         return f"/api/stream?u={quote(absolute, safe='')}&t={token}"
 
     # -------------------------------------------------------------------- build
-    def manifest(self, drama_id: int, ep: int) -> str:
-        drama = self.db.get_drama(drama_id)
-        if not drama:
-            raise ScrapeError("剧集不存在")
-        site_id = str(drama["site_id"])
-        source = str(drama["source"] or "huangguo") if "source" in drama.keys() else "huangguo"
-        scraper = self.scrapers.get(source) or self.scraper
-        if scraper is None:
-            raise ScrapeError(f"未配置站点采集器: {source}")
-        key = (site_id, int(ep))
-        with self.lock:
-            cached = self.cache.get(key)
-            if cached and cached[0] > time.time():
-                return cached[1]
+    @staticmethod
+    def _select_stream(payload: dict, quality: str, scraper) -> str:
+        """按画质选流：适配器自己的 stream_url 优先，再按画质键 / main / mp4 / 变体取。
 
-        payload = scraper.get_playback(site_id, int(ep))
-        url = (payload.get("streams") or {}).get("main") or ""
-        if not url:
-            raise ScrapeError("没有视频流")
-        headers = scraper.cdn_headers(payload) if hasattr(scraper, "cdn_headers") else Scraper.cdn_headers(payload)
-        text = scraper.http.get_text(url, headers=headers)
+        以前只取 streams.main，适配器自定义画质（如 ph 的 variants）与
+        MP4 直链的条目在站内根本放不出来。
+        """
+        streams = payload.get("streams") or {}
+        variants = payload.get("variants") or {}
+        if quality:
+            picker = getattr(scraper, "stream_url", None)
+            if callable(picker):
+                try:
+                    url = picker(payload, quality)
+                except Exception:
+                    url = ""
+                if url:
+                    return str(url)
+            for table in (streams, variants):
+                value = table.get(quality)
+                if isinstance(value, str) and value:
+                    return value
+        for key in ("main", "mp4"):
+            value = streams.get(key)
+            if isinstance(value, str) and value:
+                return value
+        if variants:
+            keys = sorted(variants, key=lambda k: int(k) if str(k).isdigit() else 0, reverse=True)
+            for key in keys:
+                value = variants.get(key)
+                if isinstance(value, str) and value:
+                    return value
+        for value in streams.values():
+            if isinstance(value, str) and value.startswith(("http://", "https://")):
+                return value
+        return ""
 
-        base = url
+    @staticmethod
+    def _is_mp4_url(url: str) -> bool:
+        path = urlparse(url).path.lower()
+        return path.endswith(".mp4")
+
+    def _rewrite_playlist(self, text: str, base: str, headers: dict[str, str]) -> str:
+        """改写一份 m3u8：分片/变体/密钥/MAP 的相对地址全部改成站内代理地址。
+
+        主播放列表与变体播放列表共用这一份改写逻辑：变体经 /api/stream
+        回来时也会再走一次改写，所以嵌套层级再深也不会漏。
+        """
         out_lines: list[str] = []
         for raw in text.splitlines():
             line = raw.strip()
@@ -159,16 +192,64 @@ class HlsProxy:
                 continue
             absolute = urljoin(base, line)
             out_lines.append(self.proxy_url(absolute, headers))
+        return "\n".join(out_lines) + "\n"
 
-        manifest = "\n".join(out_lines) + "\n"
+    def playback(self, drama_id: int, ep: int, quality: str = "") -> dict:
+        """解析一次播放地址。返回 {"kind": "m3u8", "text": ...} 或
+        {"kind": "mp4", "url": 站内代理地址}。"""
+        drama = self.db.get_drama(drama_id)
+        if not drama:
+            raise ScrapeError("剧集不存在")
+        site_id = str(drama["site_id"])
+        source = str(drama["source"] or "huangguo") if "source" in drama.keys() else "huangguo"
+        scraper = self.scrapers.get(source) or self.scraper
+        if scraper is None:
+            raise ScrapeError(f"未配置站点采集器: {source}")
+        if not quality:
+            group = module_group(str(drama["module"] or "")) if "module" in drama.keys() else ""
+            try:
+                quality = str(self.settings.get("quality", group=group) or "") if self.settings else ""
+            except Exception:
+                quality = ""
+        key = (site_id, int(ep), str(quality or ""))
         with self.lock:
-            self.cache[key] = (time.time() + 45, manifest, headers)
-        return manifest
+            cached = self.cache.get(key)
+            if cached and cached[0] > time.time():
+                _, kind, payload, headers = cached
+                return {"kind": kind, "text": payload, "url": payload, "headers": headers}
 
-    def manifest_response(self, drama_id: int, ep: int) -> Response:
-        text = self.manifest(drama_id, ep)
+        payload = scraper.get_playback(site_id, int(ep))
+        url = self._select_stream(payload, str(quality or ""), scraper)
+        if not url:
+            raise ScrapeError("没有视频流")
+        headers = scraper.cdn_headers(payload) if hasattr(scraper, "cdn_headers") else Scraper.cdn_headers(payload)
+        if self._is_mp4_url(url):
+            # MP4 直链不是 m3u8：站内播放走代理直出，播放器用原生 <video> 播。
+            proxy = self.proxy_url(url, headers)
+            with self.lock:
+                self.cache[key] = (time.time() + 45, "mp4", proxy, headers)
+            return {"kind": "mp4", "url": proxy, "text": "", "headers": headers}
+        text = scraper.http.get_text(url, headers=headers)
+        manifest = self._rewrite_playlist(text, url, headers)
+        with self.lock:
+            self.cache[key] = (time.time() + 45, "m3u8", manifest, headers)
+        return {"kind": "m3u8", "text": manifest, "url": url, "headers": headers}
+
+    def manifest(self, drama_id: int, ep: int, quality: str = "") -> str:
+        result = self.playback(drama_id, ep, quality=quality)
+        if result["kind"] != "m3u8":
+            raise ScrapeError("该源为 MP4 直链，请用 manifest_response 直接播放")
+        return str(result["text"])
+
+    def manifest_response(self, drama_id: int, ep: int, quality: str = "") -> Response:
+        result = self.playback(drama_id, ep, quality=quality)
+        if result["kind"] == "mp4":
+            return RedirectResponse(
+                url=str(result["url"]), status_code=302,
+                headers={"Cache-Control": "no-store"},
+            )
         return Response(
-            content=text,
+            content=str(result["text"]),
             media_type="application/vnd.apple.mpegurl",
             headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"},
         )
@@ -186,37 +267,188 @@ class HlsProxy:
                 return True
         return False
 
-    def stream(self, url: str, token: str, range_header: str = "") -> StreamingResponse:
+    def _fetch_upstream(self, url: str, headers: dict[str, str], range_header: str = ""):
+        """手动跟随重定向：每一步的目标域名都要过白名单，白名单外的跳转让 403。
+
+        requests 默认自动跟随重定向且不校验目标，CDN 返回一个站外地址
+        就能把代理变成任意站点的跳板。
+        """
+        current = url
+        current_headers = dict(headers)
+        if range_header:
+            current_headers["Range"] = range_header
+        for _ in range(_MAX_REDIRECTS + 1):
+            response = self._upstream_session().get(
+                current, headers=current_headers, stream=True, timeout=60,
+                allow_redirects=False,
+            )
+            if response.status_code not in _REDIRECT_STATUSES:
+                return response
+            location = (response.headers or {}).get("Location") or ""
+            response.close()
+            if not location:
+                raise RedirectBlocked("上游重定向缺少 Location")
+            target = urljoin(current, location)
+            if not self._allowed(target):
+                raise RedirectBlocked(f"重定向目标不在白名单内: {target}")
+            if (urlparse(target).hostname or "").lower() != (urlparse(current).hostname or "").lower():
+                # 跨域名不带上游 CDN 鉴权头，避免把签名泄给第三方。
+                current_headers = self._headers_for(target)
+                if range_header:
+                    current_headers["Range"] = range_header
+            current = target
+        raise RedirectBlocked("上游重定向次数过多")
+
+    @staticmethod
+    def _parse_range(range_header: str, total: int) -> tuple[int, int] | None:
+        """解析 bytes=start-end / bytes=start- / bytes=-suffix，返回闭区间。"""
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", (range_header or "").strip())
+        if not match or total <= 0:
+            return None
+        start_text, end_text = match.groups()
+        if start_text and end_text:
+            start, end = int(start_text), int(end_text)
+        elif start_text:
+            start, end = int(start_text), total - 1
+        elif end_text:
+            suffix = int(end_text)
+            if suffix <= 0:
+                return None
+            start, end = max(0, total - suffix), total - 1
+        else:
+            return None
+        if start >= total or end < start:
+            return None
+        return start, min(end, total - 1)
+
+    @staticmethod
+    def _looks_like_playlist(url: str, response) -> bool:
+        path = urlparse(url).path.lower()
+        if path.endswith(".m3u8"):
+            return True
+        content_type = str((response.headers or {}).get("Content-Type") or "").lower()
+        return "mpegurl" in content_type or "application/x-mpegurl" in content_type
+
+    def stream(self, url: str, token: str, range_header: str = "") -> Response:
         if not self.verify(url, token) or not self._allowed(url):
             return Response(status_code=403, content="forbidden")
         with self.lock:
             entry = self.stream_headers.get(token)
         headers = dict(entry[1]) if entry and entry[0] > time.time() else self._headers_for(url)
-        if range_header:
-            headers["Range"] = range_header
         try:
-            response = self._upstream_session().get(url, headers=headers, stream=True, timeout=60)
+            response = self._fetch_upstream(url, headers, range_header)
+        except RedirectBlocked as exc:
+            return Response(status_code=403, content=str(exc))
         except requests.RequestException as exc:
             return Response(status_code=502, content=str(exc))
         if response.status_code >= 400:
             response.close()
             return Response(status_code=response.status_code, content="upstream error")
 
+        # 变体/嵌套播放列表：整份取回、相对地址改写后再返回，播放器才不会
+        # 按错误地址请求分片。分片本身继续流式透传，不进内存。
+        if self._looks_like_playlist(url, response) or response.status_code == 200 and self._is_playlist_body(response):
+            try:
+                raw = response.content
+            finally:
+                response.close()
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                text = raw.decode("utf-8", "replace")
+            if text.lstrip().startswith("#EXTM3U"):
+                rewritten = self._rewrite_playlist(text, url, headers)
+                return Response(
+                    content=rewritten, media_type="application/vnd.apple.mpegurl",
+                    headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"},
+                )
+            # 不是播放列表：按普通内容走下面的流式/Range 逻辑。
+            return self._stream_body(url, response, range_header, raw)
+        return self._stream_body(url, response, range_header)
+
+    @staticmethod
+    def _is_playlist_body(response) -> bool:
+        content_type = str((response.headers or {}).get("Content-Type") or "").lower()
+        return "mpegurl" in content_type
+
+    def _stream_body(self, url: str, response, range_header: str = "",
+                     buffered: bytes | None = None) -> Response:
+        """流式回传分片/媒体；Range 请求正确回 206 + Content-Range。"""
+        content_type = response.headers.get("Content-Type", "application/octet-stream")
+
         def generate():
             try:
+                if buffered is not None:
+                    yield buffered
+                    return
                 for chunk in response.iter_content(chunk_size=64 * 1024):
                     if chunk:
                         yield chunk
             finally:
                 response.close()
 
-        response_headers = {"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"}
+        # 上游已按 Range 回 206：原样转发状态与 Content-Range，拖动才可靠。
+        if range_header and response.status_code == 206:
+            response_headers = {
+                "Cache-Control": "no-store",
+                "Access-Control-Allow-Origin": "*",
+                "Accept-Ranges": "bytes",
+            }
+            content_range = response.headers.get("Content-Range")
+            if content_range:
+                response_headers["Content-Range"] = content_range
+            content_length = response.headers.get("Content-Length")
+            if content_length:
+                response_headers["Content-Length"] = content_length
+            return StreamingResponse(
+                generate(), status_code=206, media_type=content_type,
+                headers=response_headers,
+            )
+
+        if range_header and response.status_code == 200:
+            total_text = response.headers.get("Content-Length")
+            try:
+                total = int(total_text) if total_text else 0
+            except (TypeError, ValueError):
+                total = 0
+            wanted = self._parse_range(range_header, total) if total else None
+            if wanted is not None and total <= _RANGE_SLICE_MAX_BYTES:
+                # 上游不支持 Range：小文件整份取回再按请求的区间切片回 206。
+                start, end = wanted
+                try:
+                    body = buffered if buffered is not None else response.content
+                finally:
+                    response.close()
+                sliced = body[start:end + 1]
+                return Response(
+                    content=sliced, status_code=206, media_type=content_type,
+                    headers={
+                        "Cache-Control": "no-store",
+                        "Access-Control-Allow-Origin": "*",
+                        "Accept-Ranges": "bytes",
+                        "Content-Range": f"bytes {start}-{end}/{total}",
+                        "Content-Length": str(len(sliced)),
+                    },
+                )
+            if wanted is None and total:
+                response.close()
+                return Response(
+                    status_code=416, content="Requested Range Not Satisfiable",
+                    headers={"Content-Range": f"bytes */{total}"},
+                )
+            # 大文件且上游不支持 Range：透传 200 全量，播放器会改用不带 Range 的请求。
+
+        response_headers = {
+            "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": "*",
+            "Accept-Ranges": "bytes",
+        }
         content_length = response.headers.get("Content-Length")
         if content_length:
             response_headers["Content-Length"] = content_length
         return StreamingResponse(
             generate(),
             status_code=response.status_code,
-            media_type=response.headers.get("Content-Type", "application/octet-stream"),
+            media_type=content_type,
             headers=response_headers,
         )

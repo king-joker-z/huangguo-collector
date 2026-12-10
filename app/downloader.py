@@ -28,6 +28,22 @@ class CanceledError(RuntimeError):
     pass
 
 
+class StaleGenerationError(RuntimeError):
+    """旧代次 worker 的收尾信号：同一任务已取消后又被重新入队（新一代），
+    旧 worker 不得再写库、不得清理新一代的临时文件。"""
+
+
+# D04：无音轨兜底成功的降级标记（写进任务 error，界面与统计可识别）。
+DEGRADED_NO_AUDIO_NOTE = "无音轨降级：本次下载使用无音轨兜底成功，文件无声音"
+# D05：ffprobe 探测不到时长时的“未校验”标记。
+DURATION_UNVERIFIED_NOTE = "时长未校验：ffprobe 探测失败，无法确认文件完整性"
+# D07：等磁盘时写进任务 error 的前缀；恢复时只清除以此前缀开头的备注，不动原有错误。
+DISK_WAIT_PREFIX = "等待磁盘空间释放"
+DISK_GUARD_FAIL_PREFIX = "磁盘信息读取失败（守卫失效），等待恢复"
+# D02：停机中断恢复排队时写进任务 error 的备注。
+INTERRUPTED_NOTE = "停机中断，已恢复排队，重启后自动续下"
+
+
 class DownloadManager:
     # 下载停滞看门狗：这么久没有新进度就杀掉 ffmpeg，走失败重试
     # （重试会重新 get_playback，拿到新 token / 换到可用 CDN）。
@@ -56,6 +72,15 @@ class DownloadManager:
         self.source_cond = threading.Condition(self.source_lock)
         self._summary_cache: dict[str, tuple[float, dict]] = {}
         self.ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+        # D01 代次：每次（重新）入队分配一个单调递增的代次号，worker 领取时锁定，
+        # 收尾只写自己那一代。tasks 表没有代次列（db.py 未改），代次只在进程内有效；
+        # 进程重启后 start() 会把 downloading/waiting_disk 统一恢复为 queued，
+        # 不存在跨进程的旧 worker，因此进程内代次已能覆盖 D01 的竞态窗口。
+        self._generations: dict[int, int] = {}
+        self._gen_seq: int = 0
+        # D07 等磁盘的任务：按入队顺序暂存，空间恢复后按原顺序恢复排队。
+        self._disk_waiting: list[int] = []
+        self._disk_lock = threading.Lock()
 
     # ------------------------------------------------------------------ lifecycle
     def start(self, count: int | None = None) -> None:
@@ -88,11 +113,15 @@ class DownloadManager:
         if removed:
             logger.info("启动清理临时文件 %d 项，释放 %.1f MB", removed, freed / 1024 / 1024)
         self.db.reset_running_tasks()
+        # D02/D07：上次停机中断（已落回 queued）与等磁盘的任务随启动恢复排队。
+        self.db.execute("UPDATE tasks SET state='queued' WHERE state='waiting_disk'")
         self.db.execute(
             "UPDATE episodes SET state='pending' WHERE state='downloading'"
         )
         for task in self.db.query("SELECT id FROM tasks WHERE state='queued' ORDER BY priority DESC, id"):
-            self.queue.put(int(task["id"]))
+            task_id = int(task["id"])
+            self._next_generation(task_id)
+            self.queue.put(task_id)
         count = max(1, min(self.MAX_WORKERS, count or self.configured_workers))
         for index in range(count):
             thread = threading.Thread(target=self._worker_loop, name=f"dl-{index + 1}", daemon=True)
@@ -101,11 +130,14 @@ class DownloadManager:
 
     @property
     def configured_workers(self) -> int:
-        return max(1, min(self.MAX_WORKERS, self.settings.get_max_int("concurrency", 2)))
+        # H06：下载线程池是全局的，取全局并发设置，不要取所有分区的最大值
+        #（否则在一个分区调小不起作用）。
+        return max(1, min(self.MAX_WORKERS, self.settings.get_scoped_int("concurrency", 2, group="")))
 
     @property
     def site_limit(self) -> int:
-        return max(0, self.settings.get_max_int("site_concurrency", 0))
+        # H06：同站上限同样取全局值，不按最宽松分区执行。
+        return max(0, self.settings.get_scoped_int("site_concurrency", 0, group=""))
 
     @property
     def effective_concurrency(self) -> int:
@@ -141,17 +173,49 @@ class DownloadManager:
     def worker_count(self) -> int:
         return len(self.workers)
 
+    # ------------------------------------------------------- generation (D01)
+    def _next_generation(self, task_id: int) -> int:
+        """每次（重新）入队分配新代次。必须在 queue.put 之前调用。"""
+        task_id = int(task_id)
+        with self.lock:
+            self._gen_seq += 1
+            self._generations[task_id] = self._gen_seq
+            return self._gen_seq
+
+    def _claim_generation(self, task_id: int) -> int:
+        """worker 领取时锁定代次；此前未登记（如直接调 _process）则现场登记一代。"""
+        task_id = int(task_id)
+        with self.lock:
+            gen = self._generations.get(task_id)
+            if gen is None:
+                self._gen_seq += 1
+                gen = self._gen_seq
+                self._generations[task_id] = gen
+            return gen
+
+    def _is_current_generation(self, task_id: int, generation: int | None) -> bool:
+        """generation 为 None 表示调用方未携带代次（旧测试直接调用），保持原有行为。"""
+        if generation is None:
+            return True
+        with self.lock:
+            return self._generations.get(int(task_id)) == generation
+
+    def _is_stopped(self, task_id: int) -> bool:
+        """用户意图的停止：取消或暂停（D03：两者分属不同的集合，不再混用）。"""
+        return task_id in self.canceled or task_id in self.paused_ids
+
     # -------------------------------------------------------------------- enqueue
-    def _disk_guard(self, drama_group: str) -> tuple[bool, float, float]:
-        """返回 (是否够用, 剩余 GB, 阈值 GB)。读不到磁盘信息时按够用处理。"""
+    def _disk_guard(self, drama_group: str) -> tuple[str, float, float]:
+        """返回 (状态, 剩余 GB, 阈值 GB)。状态：ok / low / unknown。
+        D07：磁盘信息读不到时不再按“够用”放行，而是 unknown，调用方按守卫失效处理。"""
         try:
             min_free = self.settings.get_float("min_free_gb", 3.0, group=drama_group)
             free = shutil.disk_usage(self.settings.root_for(drama_group)).free / 1024 ** 3
             if min_free <= 0:
-                return True, free, min_free
-            return free >= min_free, free, min_free
+                return "ok", free, min_free
+            return ("ok" if free >= min_free else "low"), free, min_free
         except (OSError, ValueError):
-            return True, 0.0, 0.0
+            return "unknown", 0.0, 0.0
 
     def enqueue(self, drama_id: int, eps: list[int], quality: str | None = None,
                 force: bool = False) -> dict:
@@ -163,8 +227,14 @@ class DownloadManager:
         if quality not in QUALITY_LABEL:
             quality = "hevc"
         # 磁盘守卫：剩余空间低于阈值时不再入队，避免下到一半把盘写满。
-        ok, free, min_free = self._disk_guard(drama_group)
-        if not ok:
+        # D07：读不到磁盘信息时按守卫失效处理，同样暂停入队并报错。
+        disk_state, free, min_free = self._disk_guard(drama_group)
+        if disk_state == "unknown":
+            return {
+                "queued": 0, "skipped": 0, "quality": quality,
+                "error": "磁盘信息读取失败，无法确认剩余空间，守卫失效，已暂停入队",
+            }
+        if disk_state != "ok":
             return {
                 "queued": 0, "skipped": 0, "quality": quality,
                 "error": f"磁盘剩余 {free:.1f} GB，低于设置的 {min_free:.1f} GB，已暂停入队",
@@ -187,6 +257,8 @@ class DownloadManager:
             if task_id is None:
                 skipped += 1
                 continue
+            # D01：每次入队都是新一代，旧 worker 的收尾不得再碰这个任务。
+            self._next_generation(task_id)
             self.canceled.discard(task_id)
             self.paused_ids.discard(task_id)
             self.db.set_episode_state(drama_id, ep, "queued")
@@ -199,9 +271,26 @@ class DownloadManager:
         return self.enqueue(drama_id, eps, quality, force)
 
     def enqueue_new(self, drama_id: int, quality: str | None = None, force: bool = False) -> dict:
-        rows = self.db.query(
-            "SELECT ep FROM episodes WHERE drama_id=? AND state<>'done' ORDER BY ep", (drama_id,)
-        )
+        # B04：自动入队只入队“从未处理过”的分集——库里没有任何任务行的分集。
+        # paused / canceled / failed 的分集不得被订阅扫描或批量“下载新集”复活：
+        # 暂停与取消是用户意图，失败只能由用户明确重试（retry_failed / resume_task）
+        # 或 force 强制重下恢复。force=True 是用户在界面上明确点的强制下载，走旧口径。
+        if force:
+            rows = self.db.query(
+                "SELECT ep FROM episodes WHERE drama_id=? AND state<>'done' ORDER BY ep", (drama_id,)
+            )
+        else:
+            # B04 + I04：自动入队只入队“从未处理过”的分集。paused / canceled /
+            # 普通 failed 的分集不得被复活；但文件对账（I04）把已完成任务打回
+            # failed 并写明“本地文件不存在”时，该集就是待重新下载的——只放行
+            # 这类任务行，其它任务行仍挡住自动入队。
+            rows = self.db.query(
+                "SELECT ep FROM episodes WHERE drama_id=? AND state<>'done' "
+                "AND NOT EXISTS (SELECT 1 FROM tasks WHERE drama_id=? AND ep=episodes.ep "
+                "AND NOT (state='failed' AND error LIKE '%本地文件不存在%')) "
+                "ORDER BY ep",
+                (drama_id, drama_id),
+            )
         return self.enqueue(drama_id, [int(r["ep"]) for r in rows], quality, force)
 
     def cancel(self, task_id: int) -> bool:
@@ -209,10 +298,12 @@ class DownloadManager:
         if not task:
             return False
         state = str(task["state"] or "")
-        if state not in ("queued", "downloading"):
+        # D03：paused 可以取消（paused -> canceled），取消优先于暂停。
+        if state not in ("queued", "downloading", "paused"):
             # 已经取消的再点一次不算错（前端重复点击/轮询期间连点很常见）
             return state == "canceled"
         self.canceled.add(task_id)
+        self.paused_ids.discard(task_id)
         with self.lock:
             proc = self.procs.get(task_id)
         if proc:
@@ -235,8 +326,8 @@ class DownloadManager:
         state = str(task["state"] or "")
         if state not in ("queued", "downloading"):
             return state == "paused"
+        # D03：暂停只记 paused_ids，不再往取消集合里加标记；取消与暂停是两个意图。
         self.paused_ids.add(task_id)
-        self.canceled.add(task_id)
         with self.lock:
             proc = self.procs.get(task_id)
         if proc:
@@ -257,6 +348,8 @@ class DownloadManager:
         self.canceled.discard(task_id)
         self.db.update_task(task_id, state="queued", error="", finished_at=None, speed=0)
         self.db.set_episode_state(int(task["drama_id"]), int(task["ep"]), "queued")
+        # D01：恢复是新一代入队，旧 worker（被暂停杀掉 ffmpeg 的那一个）不得再碰它。
+        self._next_generation(task_id)
         self.queue.put(task_id)
         logger.info("下载任务已恢复 task=%s", task_id)
         return True
@@ -277,8 +370,9 @@ class DownloadManager:
         return True
 
     def cancel_drama(self, drama_id: int) -> int:
+        # D03：整剧取消也要能取消已暂停的任务。
         rows = self.db.query(
-            "SELECT id FROM tasks WHERE drama_id=? AND state IN ('queued','downloading')", (drama_id,)
+            "SELECT id FROM tasks WHERE drama_id=? AND state IN ('queued','downloading','paused')", (drama_id,)
         )
         return sum(1 for row in rows if self.cancel(int(row["id"])))
 
@@ -303,12 +397,96 @@ class DownloadManager:
             if task_id is None:
                 skipped += 1
                 continue
+            # D01：明确重试也是新一代入队。
+            self._next_generation(task_id)
             self.canceled.discard(task_id)
             self.paused_ids.discard(task_id)
             self.db.set_episode_state(int(row["drama_id"]), int(row["ep"]), "queued")
             self.queue.put(task_id)
             queued += 1
         return {"queued": queued, "skipped": skipped}
+
+    def _take_task(self, timeout: float = 1.0) -> int:
+        """按 priority 取任务：每次取队头时，在当前队列里按 (priority DESC, id ASC) 挑最优的。
+        D08：置顶在运行中即生效，不只在重启重排时生效；同站限流被放回队尾的任务
+        也不会因此饿死置顶任务。"""
+        task_id = self.queue.get(timeout=timeout)
+        with self.queue.mutex:
+            if not self.queue.queue:
+                return task_id
+            ids = [task_id, *[int(i) for i in self.queue.queue]]
+            try:
+                rows = self.db.query(
+                    f"SELECT id, priority FROM tasks WHERE id IN ({','.join('?' for _ in ids)})",
+                    ids,
+                )
+            except Exception:
+                return task_id
+            prio = {int(r["id"]): int(r["priority"] or 0) for r in rows}
+            best = max(ids, key=lambda i: (prio.get(i, 0), -i))
+            if best == task_id:
+                return task_id
+            rest = sorted((i for i in ids if i != best), key=lambda i: (-prio.get(i, 0), i))
+            self.queue.queue.clear()
+            self.queue.queue.extend(rest)
+            return best
+
+    # ------------------------------------------------------- disk wait (D07)
+    def _park_disk_waiting(self, task_id: int, disk_state: str,
+                           free_gb: float, min_free_gb: float) -> bool:
+        """空间不足 / 守卫失效：任务进入 waiting_disk，按原顺序暂存。
+        不覆盖原有错误（有错误时保留，只在 error 为空时写等磁盘的备注）。
+        返回 False 表示任务已不在可暂存状态（被取消/暂停/已终态），调用方直接丢弃。"""
+        try:
+            task = self.db.get_task(task_id)
+        except Exception:
+            return False
+        if not task or str(task["state"] or "") not in ("queued", "downloading"):
+            return False
+        if task_id in self.canceled or task_id in self.paused_ids:
+            return False
+        if disk_state == "unknown":
+            note = DISK_GUARD_FAIL_PREFIX
+        else:
+            note = f"{DISK_WAIT_PREFIX}：磁盘剩余 {free_gb:.1f} GB，低于 {min_free_gb:.1f} GB"
+        with self._disk_lock:
+            if task_id not in self._disk_waiting:
+                self._disk_waiting.append(task_id)
+        error = str(task["error"] or "")
+        self.db.update_task(task_id, state="waiting_disk", error=error if error else note)
+        logger.warning("下载任务等磁盘 task=%s：%s", task_id, note)
+        return True
+
+    def _restore_disk_waiting(self) -> None:
+        """空间恢复：把暂存的等磁盘任务按原顺序恢复为 queued 并重新入队。
+        只清除等磁盘的备注，原有错误保留。"""
+        with self._disk_lock:
+            waiting = list(self._disk_waiting)
+            self._disk_waiting.clear()
+        for task_id in waiting:
+            try:
+                task = self.db.get_task(task_id)
+            except Exception:
+                continue
+            if not task or str(task["state"] or "") != "waiting_disk":
+                continue
+            error = str(task["error"] or "")
+            if error.startswith(DISK_WAIT_PREFIX) or error.startswith(DISK_GUARD_FAIL_PREFIX):
+                error = ""
+            self.db.update_task(task_id, state="queued", error=error)
+            self.db.set_episode_state(int(task["drama_id"]), int(task["ep"]), "queued")
+            self.queue.put(task_id)
+            logger.info("磁盘恢复，下载任务恢复排队 task=%s", task_id)
+
+    def _wait_for_disk(self, drama_group: str) -> None:
+        """等磁盘恢复：每 5 秒复查一次，可被停机打断；暂停期间也继续等，
+        恢复后立即把暂存任务放回队列（恢复动作不依赖队列里还有别的任务来触发）。"""
+        while not self.stop_event.is_set():
+            state, _free, _min = self._disk_guard(drama_group)
+            if state == "ok":
+                self._restore_disk_waiting()
+                return
+            self.stop_event.wait(5)
 
     # --------------------------------------------------------------------- worker
     def _worker_loop(self) -> None:
@@ -317,7 +495,7 @@ class DownloadManager:
                 self.stop_event.wait(0.5)
                 continue
             try:
-                task_id = self.queue.get(timeout=1.0)
+                task_id = self._take_task(timeout=1.0)
             except queue.Empty:
                 continue
             if self.stop_event.is_set():
@@ -326,6 +504,7 @@ class DownloadManager:
                 self.queue.put(task_id)
                 self.queue.task_done()
                 continue
+            generation = self._claim_generation(task_id)
             source = ""
             drama_group = "duanju"
             try:
@@ -337,18 +516,15 @@ class DownloadManager:
                         drama_group = module_group(str(dict(drama).get("module") or ""))
             except Exception:
                 source = "huangguo"
-            # 入队时检查过一次，但批量入队几百集后中途可能被写满；
-            # 取任务前再确认一次，不够就整队暂停 60 秒，而不是让剩下几百集逐个失败。
-            disk_ok, free_gb, min_free_gb = self._disk_guard(drama_group)
-            if not disk_ok:
-                self.db.update_task(
-                    task_id,
-                    error=f"磁盘剩余 {free_gb:.1f} GB，低于 {min_free_gb:.1f} GB，等待空间释放",
-                )
-                self.queue.put(task_id)
+            # D07：空间不足 / 守卫失效时任务进入 waiting_disk 暂存，不再“取出-报错-
+            # 放回队尾睡 60 秒”打乱顺序；空间恢复后按原顺序自动恢复。
+            disk_state, free_gb, min_free_gb = self._disk_guard(drama_group)
+            if disk_state == "ok":
+                self._restore_disk_waiting()
+            else:
+                self._park_disk_waiting(task_id, disk_state, free_gb, min_free_gb)
                 self.queue.task_done()
-                if not self.stop_event.is_set():
-                    self.stop_event.wait(60)
+                self._wait_for_disk(drama_group)
                 continue
             limit = self.site_limit
             registered = False
@@ -367,6 +543,11 @@ class DownloadManager:
                         if remaining <= 0:
                             break
                         self.source_cond.wait(min(remaining, 0.5))
+                    # D08：等待是因暂停/停机退出的，不得注册并开始下载。
+                    if self.stop_event.is_set() or self.paused.is_set():
+                        self.queue.put(task_id)
+                        self.queue.task_done()
+                        continue
                     if self.active_sources.get(source, 0) >= limit:
                         self.queue.put(task_id)
                         self.queue.task_done()
@@ -379,7 +560,7 @@ class DownloadManager:
                 # worker 里绝不能静默吞异常：否则任务永远停在“下载中”，
                 # 界面上没有任何失败原因，也不会被重新排队。
                 logger.exception("下载任务异常 task=%s", task_id)
-                self._fail_task(task_id, f"内部异常：{exc}"[:400])
+                self._fail_task(task_id, f"内部异常：{exc}"[:400], generation)
             finally:
                 if registered:
                     with self.source_cond:
@@ -392,9 +573,12 @@ class DownloadManager:
                         self.source_cond.notify_all()
                 self.queue.task_done()
 
-    def _fail_task(self, task_id: int, message: str) -> None:
-        """把异常退出的任务落成 failed，并同步分集状态。"""
+    def _fail_task(self, task_id: int, message: str, generation: int | None = None) -> None:
+        """把异常退出的任务落成 failed，并同步分集状态。
+        D01：只写自己领取的那一代；任务已被重新入队时不碰新一代。"""
         try:
+            if not self._is_current_generation(task_id, generation):
+                return
             task = self.db.get_task(task_id)
             if not task or str(task["state"]) not in ("queued", "downloading"):
                 return
@@ -405,6 +589,8 @@ class DownloadManager:
             logger.exception("标记下载任务失败时出错 task=%s", task_id)
 
     def _process(self, task_id: int) -> None:
+        # D01：领取时锁定代次，之后所有收尾只认这一代。
+        generation = self._claim_generation(task_id)
         task = self.db.get_task(task_id)
         if not task or task["state"] != "queued":
             return
@@ -414,19 +600,21 @@ class DownloadManager:
             return
         token = set_group(module_group(str(drama["module"] or "")))
         try:
-            self._process_drama(task_id, task, drama)
+            self._process_drama(task_id, task, drama, generation)
         finally:
             reset_group(token)
 
     # ------------------------------------------------------------------ helpers
-    def _probe_media_duration(self, path: Path) -> float:
-        """ffprobe 读媒体时长（秒），失败返回 0。"""
+    def _probe_media_duration(self, path: Path) -> float | None:
+        """ffprobe 读媒体时长（秒）。
+        D05：探测不到返回 None（缺 ffprobe、执行失败、输出非法或时长为 0），
+        调用方不得把 None 当作“校验通过”。"""
         ffprobe = shutil.which("ffprobe")
         if not ffprobe:
             candidate = Path(str(self.ffmpeg)).parent / "ffprobe.exe"
             ffprobe = str(candidate) if candidate.exists() else ""
         if not ffprobe:
-            return 0.0
+            return None
         try:
             proc = subprocess.run(
                 [
@@ -438,9 +626,33 @@ class DownloadManager:
                 capture_output=True, text=True, timeout=90,
                 creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
-            return float(str(proc.stdout).strip())
+            value = float(str(proc.stdout).strip())
+            return value if value > 0 else None
         except (ValueError, subprocess.SubprocessError, OSError):
-            return 0.0
+            return None
+
+    def _check_duration(self, tmp: Path, episode: dict,
+                        seg_info: dict | None, local_input: bool) -> str:
+        """时长校验，返回警告文本（"" 表示通过），可靠基线不足时抛 RuntimeError。
+        D05：可靠基线只有分段下载的播放列表总时长；站点分集时长不可靠，
+        不作失败判据。ffprobe 探测不到时返回“未校验”警告，不直接放行也不判失败。"""
+        reliable: int | None = None
+        if local_input and seg_info and seg_info.get("duration"):
+            try:
+                duration = float(seg_info["duration"])
+                if duration > 30:
+                    reliable = int(duration)
+            except (TypeError, ValueError):
+                reliable = None
+        actual = self._probe_media_duration(tmp)
+        if actual is None:
+            return DURATION_UNVERIFIED_NOTE
+        if reliable is not None and actual < reliable * 0.9:
+            raise RuntimeError(
+                f"下载不完整：文件仅 {actual:.0f} 秒 / 流 {reliable} 秒"
+                f"（分片中途失效，重试会换新地址）"
+            )
+        return ""
 
     def _ensure_metadata(self, drama: dict) -> bool:
         """下载前检查数据是否齐全：缺封面就重新采集一次该影片详情。
@@ -480,13 +692,16 @@ class DownloadManager:
                 logger.warning("下载前保存封面失败 id=%s：%s", drama.get("id"), exc)
         return True
 
-    def _process_drama(self, task_id: int, task, drama) -> None:
+    def _process_drama(self, task_id: int, task, drama, generation: int | None = None) -> None:
         episode = self.db.get_episode(int(task["drama_id"]), int(task["ep"]))
         if not episode:
             self.db.update_task(task_id, state="failed", error="剧集或分集不存在")
             return
-        if task_id in self.canceled:
-            self._finish_canceled(task_id, drama, episode)
+        # D01：旧代次 worker 在这里就退出，不再碰新一代任务。
+        if not self._is_current_generation(task_id, generation):
+            return
+        if self._is_stopped(task_id):
+            self._finish_canceled(task_id, drama, episode, generation)
             return
 
         # 数据齐全才开下载：缺封面/缺详情时先重新采集一次，避免下完的条目没图
@@ -500,8 +715,10 @@ class DownloadManager:
 
         # 补采详情/封面期间用户可能已经点了取消：这里必须再确认一次，
         # 并用带条件的 UPDATE 落「下载中」，避免把已取消的任务改回 downloading
-        if task_id in self.canceled:
-            self._finish_canceled(task_id, drama, episode)
+        if not self._is_current_generation(task_id, generation):
+            return
+        if self._is_stopped(task_id):
+            self._finish_canceled(task_id, drama, episode, generation)
             return
         now = now_str()
         cur = self.db.execute(
@@ -511,40 +728,59 @@ class DownloadManager:
         )
         if cur.rowcount == 0:
             logger.info("下载任务已被取消，跳过 task=%s", task_id)
-            self._finish_canceled(task_id, drama, episode)
+            self._finish_canceled(task_id, drama, episode, generation)
+            return
+        if not self._is_current_generation(task_id, generation):
+            # 领取瞬间被取消又重入队：把新一代任务放回排队，本代直接退出。
+            # 新一代若已被另一 worker 领取（state='downloading'），本行不匹配，不会误改。
+            self.db.execute(
+                "UPDATE tasks SET state='queued', updated_at=? WHERE id=? AND state='downloading'",
+                (now_str(), task_id),
+            )
             return
         self.db.set_episode_state(int(drama["id"]), int(episode["ep"]), "downloading")
 
         quality = task["quality"] or self.settings.get("quality", "hevc")
         last_error = ""
         for attempt in range(1, 5):
-            if task_id in self.canceled or self.stop_event.is_set():
-                self._finish_canceled(task_id, drama, episode)
+            # D01：旧代次到这里就停，不再下载、不再写库。
+            if not self._is_current_generation(task_id, generation):
+                return
+            if self._is_stopped(task_id) or self.stop_event.is_set():
+                self._finish_stopped(task_id, drama, episode, generation)
                 return
             # HEVC 原画在部分 ffmpeg/容器环境可能不兼容；第二次起自动回退 H264。
             attempt_quality = "h264" if quality == "hevc" and attempt >= 2 else quality
             transcode_video = attempt >= 3
             include_audio = attempt < 4
             try:
-                self._download_once(
+                warning = self._download_once(
                     task_id, dict(drama), dict(episode), attempt_quality,
                     include_audio=include_audio,
                     transcode_video=transcode_video,
                     deep_probe=attempt >= 2,
+                    generation=generation,
                 )
-                if task_id in self.canceled:
+                if self._is_stopped(task_id) and self._is_current_generation(task_id, generation):
                     # 取消来得太晚：成品已经落盘，就当成功收尾，别把分集状态改回 pending
                     logger.info("取消晚于写入完成，保留成品 task=%s", task_id)
                     self.canceled.discard(task_id)
-                    self.db.update_task(task_id, state="done", speed=0, finished_at=now_str())
+                    self.paused_ids.discard(task_id)
+                    self.db.update_task(task_id, state="done", speed=0,
+                                        finished_at=now_str(), error=warning or "")
+                return
+            except StaleGenerationError:
+                # D01：本代已过时，静默退出，不写库、不清理新一代文件。
                 return
             except CanceledError:
-                self._finish_canceled(task_id, drama, episode)
+                self._finish_stopped(task_id, drama, episode, generation)
                 return
             except Exception as exc:
-                if getattr(exc, "canceled", False) or task_id in self.canceled:
+                if not self._is_current_generation(task_id, generation):
+                    return
+                if getattr(exc, "canceled", False) or self._is_stopped(task_id):
                     # 分片下载/ffmpeg 里识别出的取消，不当作失败重试
-                    self._finish_canceled(task_id, drama, episode)
+                    self._finish_stopped(task_id, drama, episode, generation)
                     return
                 last_error = str(exc)
                 note = "（已回退 H264）" if attempt_quality != quality else ""
@@ -556,48 +792,87 @@ class DownloadManager:
                 self.db.set_episode_state(int(drama["id"]), int(episode["ep"]), "queued")
                 if attempt < 3:
                     time.sleep(2 * attempt)
+        # D01：全部尝试失败后落 failed 之前也要确认还是本代，否则新一代会被误判失败。
+        if not self._is_current_generation(task_id, generation):
+            return
         self.db.update_task(
             task_id, state="failed", error=last_error[-500:], finished_at=now_str(), speed=0
         )
         logger.error("download failed task=%s drama=%s ep=%s: %s",
                      task_id, drama["id"], episode["ep"], last_error[-800:])
         self.db.set_episode_state(int(drama["id"]), int(episode["ep"]), "failed")
-        self._cleanup_tmp(drama, episode)
+        self._cleanup_tmp(drama, episode, task_id, generation)
 
-    def _cleanup_tmp(self, drama, episode) -> None:
+    def _cleanup_tmp(self, drama, episode, task_id: int | None = None,
+                     generation: int | None = None) -> None:
+        """D06：只删属于本任务本代次的临时文件。
+        临时文件名带 task_id 与代次后缀；分片缓存目录同样按任务+代次隔离。
+        不再用跨任务的 .hg_{site}_{ep}_*.part.mp4 通配删除。"""
         site_id = drama["site_id"]
         ep = episode["ep"]
-        pattern = f"{site_id}_ep{ep}_*.mp4"
-        for path in TMP_DIR.glob(pattern):
-            try:
-                path.unlink()
-            except OSError:
-                pass
-        # 视频临时文件现在写在目标目录，兼容清理旧位置和同目录 .part
+        if task_id is None:
+            return
+        suffix = f"_g{generation}" if generation is not None else ""
         try:
             target = nfo.episode_path(self.settings, drama, int(ep))
-            for path in target.parent.glob(f".hg_{site_id}_{ep}_*.part.mp4"):
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
+            own_tmp = target.parent / f".hg_{site_id}_{ep}_{task_id}{suffix}.part.mp4"
+            if own_tmp.exists():
+                own_tmp.unlink()
         except OSError:
             pass
+        # 分片缓存：只删本任务本代次的目录（同名 glob 也限定 task_id+代次）。
+        if generation is not None:
+            for seg in TMP_DIR.glob(f"{site_id}_{ep}_*_t{task_id}_g{generation}_segs"):
+                shutil.rmtree(seg, ignore_errors=True)
 
-    def _finish_canceled(self, task_id: int, drama, episode) -> None:
-        paused = task_id in self.paused_ids
-        self.db.update_task(task_id, state="paused" if paused else "canceled",
-                            finished_at=now_str(), speed=0)
+    def _finish_canceled(self, task_id: int, drama, episode,
+                         generation: int | None = None) -> None:
+        """用户取消/暂停的收尾。D01：只写自己领取的那一代；D03：取消与暂停分开判定，
+        取消优先于暂停；没有用户意图时（如领取输给了另一 worker）不写库。"""
+        if not self._is_current_generation(task_id, generation):
+            return
+        if task_id in self.canceled:
+            state = "canceled"
+        elif task_id in self.paused_ids:
+            state = "paused"
+        else:
+            return
+        self.db.update_task(task_id, state=state, finished_at=now_str(), speed=0)
         self.db.set_episode_state(int(drama["id"]), int(episode["ep"]), "pending")
         self.canceled.discard(task_id)
-        if not paused:
+        if state == "canceled":
             self.paused_ids.discard(task_id)
-        self._cleanup_tmp(drama, episode)
+        self._cleanup_tmp(drama, episode, task_id, generation)
+
+    def _finish_interrupted(self, task_id: int, drama, episode,
+                            generation: int | None = None) -> None:
+        """D02：停机（stop_event）导致的中断不是用户取消：落回 queued，
+        重启后自动续下，并留一条备注说明曾经中断过。"""
+        if not self._is_current_generation(task_id, generation):
+            return
+        self.db.update_task(task_id, state="queued", error=INTERRUPTED_NOTE,
+                            finished_at=None, speed=0)
+        self.db.set_episode_state(int(drama["id"]), int(episode["ep"]), "queued")
+        self._cleanup_tmp(drama, episode, task_id, generation)
+
+    def _finish_stopped(self, task_id: int, drama, episode,
+                        generation: int | None = None) -> None:
+        """worker 停止时的分流：用户取消/暂停按用户意图落库，停机中断落回排队。"""
+        if not self._is_current_generation(task_id, generation):
+            return
+        if task_id in self.canceled or task_id in self.paused_ids:
+            self._finish_canceled(task_id, drama, episode, generation)
+        elif self.stop_event.is_set():
+            self._finish_interrupted(task_id, drama, episode, generation)
 
     # ------------------------------------------------------------------ one file
     def _download_once(self, task_id: int, drama: dict, episode: dict, quality: str,
                        include_audio: bool = True, transcode_video: bool = False,
-                       deep_probe: bool = False) -> None:
+                       deep_probe: bool = False, generation: int | None = None) -> str:
+        """下载一集，成功返回警告文本（"" 表示正常完成；无音轨降级 / 时长未校验会带备注）。
+        D01：中途发现代次已过时抛 StaleGenerationError，调用方静默退出，不写库。"""
+        if not self._is_current_generation(task_id, generation):
+            raise StaleGenerationError(f"任务已是新一代 task={task_id}")
         source = str(drama.get("source") or "huangguo")
         scraper = self.scrapers.get(source) or self.scraper
         if scraper is None:
@@ -626,10 +901,12 @@ class DownloadManager:
         target.parent.mkdir(parents=True, exist_ok=True)
         # 临时文件必须和最终文件在同一挂载点：Docker 里 /data 与 /downloads
         # 是两个独立 volume，跨挂载点 os.replace 会报 EXDEV。
-        tmp = target.parent / f".hg_{drama['site_id']}_{episode['ep']}_{task_id}.part.mp4"
-        for stale in target.parent.glob(f".hg_{drama['site_id']}_{episode['ep']}_*.part.mp4"):
+        # D06：临时文件名带 task_id 与代次，只删本代次的精确路径，不通配清理。
+        gen_suffix = f"_g{generation}" if generation is not None else ""
+        tmp = target.parent / f".hg_{drama['site_id']}_{episode['ep']}_{task_id}{gen_suffix}.part.mp4"
+        if tmp.exists():
             try:
-                stale.unlink()
+                tmp.unlink()
             except OSError:
                 pass
 
@@ -640,10 +917,9 @@ class DownloadManager:
         local_input = False
         # 缓存目录按画质分开：1080p 失败回退 720p 时，绝不能再复用上一个画质的
         # init/分片（track id 对不上，ffmpeg 会报 no tfhd was found）。
-        seg_dir = TMP_DIR / f"{drama['site_id']}_{episode['ep']}_{quality}_segs"
-        legacy_dir = TMP_DIR / f"{drama['site_id']}_{episode['ep']}_segs"
-        if legacy_dir.exists():
-            shutil.rmtree(legacy_dir, ignore_errors=True)
+        # D06：分片缓存再按任务与代次隔离，同集的另一任务不得共用、不得删除。
+        seg_dir = TMP_DIR / f"{drama['site_id']}_{episode['ep']}_{quality}_t{task_id}{gen_suffix}_segs"
+        seg_info: dict = {}
         download_stream = getattr(scraper, "download_stream", None)
         if callable(download_stream) and ".m3u8" in url:
             seg_state = {"last_db": 0.0, "bytes": 0, "time": time.time()}
@@ -681,7 +957,9 @@ class DownloadManager:
                 local_input = True
 
         # 分片阶段没有 ffmpeg 进程可杀，用户可能在下载中被取消：这里兜一次
-        if task_id in self.canceled:
+        if not self._is_current_generation(task_id, generation):
+            raise StaleGenerationError(f"任务已是新一代 task={task_id}")
+        if task_id in self.canceled or task_id in self.paused_ids:
             raise CanceledError()
 
         duration = int(episode.get("duration") or 0)
@@ -814,7 +1092,13 @@ class DownloadManager:
             assert proc.stdout is not None
             for line in proc.stdout:
                 line = line.strip()
-                if task_id in self.canceled:
+                if not self._is_current_generation(task_id, generation):
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    raise StaleGenerationError(f"任务已是新一代 task={task_id}")
+                if task_id in self.canceled or task_id in self.paused_ids:
                     try:
                         proc.kill()
                     except Exception:
@@ -863,7 +1147,9 @@ class DownloadManager:
             with self.lock:
                 self.procs.pop(task_id, None)
 
-        if task_id in self.canceled:
+        if not self._is_current_generation(task_id, generation):
+            raise StaleGenerationError(f"任务已是新一代 task={task_id}")
+        if task_id in self.canceled or task_id in self.paused_ids:
             raise CanceledError()
         if stall_event.is_set():
             raise RuntimeError(
@@ -874,21 +1160,18 @@ class DownloadManager:
             raise RuntimeError(detail[:600])
 
         # 时长校验：HLS 分片 token 中途失效时，ffmpeg 会静默跳过剩余分片
-        # 并正常退出（exit 0），产出被截断的"成功"文件。校验基线用
-        # 分段下载的播放列表总时长（流的地面真值）——站点解析的时长
-        # 可能抓到推荐位视频的数字，不能作为判据。
-        expected = int(episode.get("duration") or 0)
-        if local_input and seg_info.get("duration"):
-            stream_expected = int(float(seg_info["duration"]))
-            if stream_expected > 30:
-                expected = stream_expected
-        if expected > 30:
-            actual = self._probe_media_duration(tmp)
-            if actual and actual < expected * 0.9:
-                raise RuntimeError(
-                    f"下载不完整：文件仅 {actual:.0f} 秒 / 流 {expected} 秒"
-                    f"（分片中途失效，重试会换新地址）"
-                )
+        # 并正常退出（exit 0），产出被截断的"成功"文件。校验基线只用
+        # 分段下载的播放列表总时长（流的地面真值）；站点解析的时长
+        # 可能抓到推荐位视频的数字，不能作为判据（D05）。
+        duration_warning = self._check_duration(tmp, episode, seg_info, local_input)
+        # D04：第四次降级到无音轨的产物不得判为干净的完成；D05：时长未校验也要留警告。
+        # 警告写进任务 error，不清除，界面与统计能看到。
+        warnings = []
+        if not include_audio:
+            warnings.append(DEGRADED_NO_AUDIO_NOTE)
+        if duration_warning:
+            warnings.append(duration_warning)
+        warning_text = "；".join(warnings)
 
         size = tmp.stat().st_size
         os.replace(tmp, target)
@@ -905,7 +1188,7 @@ class DownloadManager:
             size=size,
             speed=0,
             finished_at=now_str(),
-            error="",
+            error=warning_text,
         )
 
         # 集封面：从刚下载的视频抽帧，写 -thumb.jpg
@@ -920,7 +1203,11 @@ class DownloadManager:
             nfo.prepare_show(self.settings, fresh, episodes)
             nfo.write_episode_nfo(self.settings, fresh, episode_info)
         except Exception as exc:
-            self.db.update_task(task_id, error=f"媒体信息写入失败: {exc}"[:300])
+            # 媒体信息写入失败也要保留已有的降级/未校验警告，不覆盖。
+            note = f"媒体信息写入失败: {exc}"[:300]
+            if warning_text:
+                note = f"{warning_text}；{note}"[:400]
+            self.db.update_task(task_id, error=note)
 
         progress = self.db.refresh_drama_progress(int(drama["id"]))
         if progress["total_ep"] > 0 and progress["done_ep"] >= progress["total_ep"]:
@@ -929,16 +1216,18 @@ class DownloadManager:
                 self.db.add_tag_to_drama(int(drama["id"]), tag_id)
             self.db.clear_update(int(drama["id"]))
 
-        # 字幕：新下载的片子直接进字幕队列（抽字幕 → 大模型译中文 → 写 .zh.srt）
+        # 字幕：新下载的片子直接进字幕队列（抽字幕 → 大模型译中文 → 写 .zh.srt）。
+        # E04：不要先以“大模型未配置”整集跳过——SubtitleManager 会先抽取视频
+        # 自带的中文内嵌字幕，只有既无内嵌字幕、又没配置翻译引擎时才会落为
+        # 配置类 skipped，配好后可恢复。
         if self.subtitles is not None and self.settings.get_bool("sub_auto", True):
             try:
-                if self.subtitles.translator.ready():
-                    if self.subtitles.enqueue_episode(int(drama["id"]), int(episode["ep"]), str(target)):
-                        logger.info("已加入字幕队列：%s", target.name)
-                else:
-                    logger.info("跳过字幕：大模型接口未配置")
+                if self.subtitles.enqueue_episode(int(drama["id"]), int(episode["ep"]), str(target)):
+                    logger.info("已加入字幕队列：%s", target.name)
             except Exception as exc:
                 logger.warning("加入字幕队列失败 %s：%s", target.name, exc)
+
+        return warning_text
 
     def _drama_for_nfo(self, drama_id: int) -> dict:
         row = self.db.get_drama(drama_id)
@@ -975,7 +1264,9 @@ class DownloadManager:
                  SUM(CASE WHEN t.state='queued' THEN 1 ELSE 0 END) AS queued,
                  SUM(CASE WHEN t.state='done' THEN 1 ELSE 0 END) AS done,
                  SUM(CASE WHEN t.state='failed' THEN 1 ELSE 0 END) AS failed,
-                 SUM(CASE WHEN t.state='paused' THEN 1 ELSE 0 END) AS paused_tasks
+                 SUM(CASE WHEN t.state='paused' THEN 1 ELSE 0 END) AS paused_tasks,
+                 SUM(CASE WHEN t.state='waiting_disk' THEN 1 ELSE 0 END) AS waiting_disk,
+                 SUM(CASE WHEN t.state='done' AND t.error LIKE '%无音轨降级%' THEN 1 ELSE 0 END) AS degraded
                FROM tasks t JOIN {table} d ON d.id=t.drama_id"""
         else:
             query = """SELECT
@@ -983,7 +1274,9 @@ class DownloadManager:
                  SUM(CASE WHEN state='queued' THEN 1 ELSE 0 END) AS queued,
                  SUM(CASE WHEN state='done' THEN 1 ELSE 0 END) AS done,
                  SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END) AS failed,
-                 SUM(CASE WHEN state='paused' THEN 1 ELSE 0 END) AS paused_tasks
+                 SUM(CASE WHEN state='paused' THEN 1 ELSE 0 END) AS paused_tasks,
+                 SUM(CASE WHEN state='waiting_disk' THEN 1 ELSE 0 END) AS waiting_disk,
+                 SUM(CASE WHEN state='done' AND error LIKE '%无音轨降级%' THEN 1 ELSE 0 END) AS degraded
                FROM tasks"""
         row = self.db.query_one(query)
         result = {
@@ -992,6 +1285,8 @@ class DownloadManager:
             "done": int(row["done"] or 0) if row else 0,
             "failed": int(row["failed"] or 0) if row else 0,
             "paused_tasks": int(row["paused_tasks"] or 0) if row else 0,
+            "waiting_disk": int(row["waiting_disk"] or 0) if row else 0,
+            "degraded": int(row["degraded"] or 0) if row else 0,
             "paused": self.paused.is_set(),
             "workers": self.worker_count,
             "ffmpeg": self.ffmpeg,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -15,21 +16,49 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
 from .api import router
-from .config import AVATARS_DIR, COVERS_DIR, VERSION, WEB_DIR, ensure_dirs
+from .config import AVATARS_DIR, COVERS_DIR, VERSION, WEB_DIR, ensure_dirs, env_flag
 from .logsetup import setup_logging
-from .runtime import db, downloads, jobs, scheduler, settings
+from .runtime import (
+    db,
+    downloads,
+    scheduler,
+    settings,
+    shutdown_background_services,
+    start_background_services,
+)
 
 ensure_dirs()
 setup_logging()
 logger = logging.getLogger(__name__)
 
 
+def resolve_bind_host() -> str:
+    """服务监听地址（H01）：默认只绑本机 127.0.0.1。
+
+    - ``HUANGGUO_BIND_HOST=0.0.0.0``：明确允许局域网访问；
+    - ``ALLOW_LAN=1``：同上（兼容旧用法）。
+    不设置时一律只监听本机。注意容器内入口仍需监听 0.0.0.0 才能被
+    端口映射接到，局域网暴露与否由 docker-compose 的宿主机侧绑定
+    （``${HUANGGUO_BIND_HOST:-127.0.0.1}:8765:8765``）控制。
+    ``python -m app``（app/__main__.py）已默认 127.0.0.1。
+    """
+    host = os.environ.get("HUANGGUO_BIND_HOST", "").strip()
+    if host:
+        return host
+    if env_flag("ALLOW_LAN", False):
+        return "0.0.0.0"
+    return "127.0.0.1"
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("黄果采集器 v%s 启动；下载目录=%s；封面目录=%s；ffmpeg=%s",
-                VERSION, settings.get("download_root"), COVERS_DIR, downloads.ffmpeg)
+    logger.info("黄果采集器 v%s 启动；绑定=%s；下载目录=%s；封面目录=%s；ffmpeg=%s",
+                VERSION, resolve_bind_host(), settings.get("download_root"),
+                COVERS_DIR, downloads.ffmpeg)
     downloads.start()
     scheduler.start()
+    # I01：字幕队列与写真恢复在 lifespan 里统一启动，不在模块导入时启动。
+    start_background_services()
     # 后台预热首页快照：首个请求可以直接用旧快照，不必在满负载时现算。
     threading.Thread(target=lambda: db.overview(ttl=0), name="overview-warm", daemon=True).start()
 
@@ -44,9 +73,8 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        scheduler.stop()
-        downloads.shutdown()
-        jobs.shutdown()
+        # I01：停机收尾全部后台线程，不只停调度器/下载/维护任务。
+        shutdown_background_services()
         logger.info("黄果采集器 v%s 已停止", VERSION)
 
 

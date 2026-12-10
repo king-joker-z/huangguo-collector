@@ -542,19 +542,24 @@ class SettingsScopeTests(unittest.TestCase):
         self.settings.update({"sub_llm_base": "https://api.deepseek.com/v1",
                               "sub_llm_model": "deepseek-flash",
                               "sub_llm_key": "sk-x"}, group="film")
-        # 后台线程/接口没有分区上下文时也要读得到（这正是「明明是通的却显示未配置」的原因）
-        self.assertEqual(self.settings.get_effective("sub_llm_base"),
+        # H02：没有分区上下文时不再按字典序“借”其它分区的值——无 group 就是空；
+        # 后台线程要显式传 group 才能读到分区配置。
+        self.assertEqual(self.settings.get_effective("sub_llm_base"), "")
+        self.assertEqual(self.settings.get_effective("sub_llm_base", group="film"),
                          "https://api.deepseek.com/v1")
-        self.assertEqual(self.settings.get_effective("sub_llm_model"), "deepseek-flash")
-        self.assertEqual(self.settings.get_effective("sub_llm_key"), "sk-x")
+        self.assertEqual(self.settings.get_effective("sub_llm_model", group="film"),
+                         "deepseek-flash")
+        self.assertEqual(self.settings.get_effective("sub_llm_key", group="film"), "sk-x")
         self.assertEqual(self.settings.get("sub_llm_base"), "")   # 普通 get 仍按分区语义
 
     def test_effective_prefers_global_then_any(self):
         self.settings.update({"sub_workers": "3"}, group="original")
         self.settings.update({"sub_workers": "2"})
         self.assertEqual(self.settings.get_effective("sub_workers"), "2")
+        # H02：清空全局后就是空，不再回退到其它分区（"original" 的 "3"）。
         self.settings.update({"sub_workers": ""})
-        self.assertEqual(self.settings.get_effective("sub_workers"), "3")
+        self.assertEqual(self.settings.get_effective("sub_workers"), "")
+        self.assertEqual(self.settings.get_effective("sub_workers", group="original"), "3")
 
 
 class ManagerTests(unittest.TestCase):
@@ -723,10 +728,13 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.db.subtitle_counts()["queued"], 1)
 
     def test_process_skips_when_subtitle_already_exists(self):
-        """字幕已在 → 直接 done 跳过，不会再花钱识别一遍。"""
+        """字幕已在 → 非强制直接 done 跳过，不会再花钱识别一遍。"""
         zh_subtitle_path(self.video).write_text(
             "1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
-        self.manager.enqueue_episode(self.drama_id, 1, str(self.video), force=True)
+        # 直接建任务行（manager.enqueue_episode 非强制时见 .zh.srt 就拒绝入队，
+        # 这里要测的是 _process 内部的幂等捷径）。
+        self.assertTrue(self.db.enqueue_subtitle_job(
+            self.drama_id, 1, str(self.video), force=True))
         job = dict(self.db.next_queued_subtitle_job())
         with mock.patch("app.subtitles.list_subtitle_streams") as streams:
             self.manager._process(job)
@@ -734,6 +742,29 @@ class ManagerTests(unittest.TestCase):
         saved = self.db.get_subtitle_job(job["id"])
         self.assertEqual(saved["state"], "done")
         self.assertIn("已存在中文字幕", str(saved["message"]))
+
+    def test_process_force_redoes_when_subtitle_already_exists(self):
+        """E01：强制重做时字幕已在也不许直接 done，要重新生成。"""
+        zh_subtitle_path(self.video).write_text(
+            "1\n00:00:00,000 --> 00:00:01,000\n旧字幕\n", encoding="utf-8")
+        self.manager.enqueue_episode(self.drama_id, 1, str(self.video), force=True)
+        job = dict(self.db.next_queued_subtitle_job())
+        streams = [{"index": 2, "codec": "subrip", "language": "zh", "title": ""}]
+        zh_srt = ("1\n00:00:01,000 --> 00:00:03,500\n你好呀。\n\n"
+                  "2\n00:00:04,200 --> 00:00:06,000\n你要去哪里？\n")
+
+        def fake_extract(video, index, target):
+            target.write_text(zh_srt, encoding="utf-8")
+            return True
+
+        with mock.patch("app.subtitles.list_subtitle_streams", return_value=streams), \
+             mock.patch("app.subtitles.extract_stream", side_effect=fake_extract):
+            self.manager._process(job)
+        body = zh_subtitle_path(self.video).read_text(encoding="utf-8")
+        self.assertNotIn("旧字幕", body)
+        self.assertIn("你好呀", body)
+        saved = self.db.get_subtitle_job(job["id"])
+        self.assertEqual(saved["state"], "done")
 
     def test_nospeech_pair_is_not_requeued(self):
         """跳过为「无人声」的集，普通入队不再抓它；强制才重做。"""
@@ -781,7 +812,9 @@ class ManagerTests(unittest.TestCase):
         body = target.read_text(encoding="utf-8")
         self.assertIn("你好", body)
         self.assertIn("你要去哪里", body)
-        self.assertFalse(other.exists())
+        # E03：同名英文字幕必须保留，生成 .zh.srt 不得删除其它语言字幕。
+        self.assertTrue(other.exists())
+        self.assertEqual(other.read_text(encoding="utf-8"), "x")
         saved = self.db.get_subtitle_job(job["id"])
         self.assertEqual(saved["state"], "done")
         self.assertEqual(int(saved["total_cues"]), 2)

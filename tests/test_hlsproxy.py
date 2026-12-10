@@ -41,7 +41,7 @@ class HlsProxyTests(unittest.TestCase):
     def test_each_token_keeps_its_own_cdn_headers(self):
         calls = []
 
-        def fake_get(url, headers=None, stream=True, timeout=60):
+        def fake_get(url, headers=None, stream=True, timeout=60, **kwargs):
             calls.append(headers)
             return FakeResponse()
 
