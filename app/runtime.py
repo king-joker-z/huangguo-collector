@@ -101,7 +101,7 @@ def shutdown_background_services(timeout: float = 5.0) -> None:
     except Exception:
         logger.exception("停机取消扫描失败")
     try:
-        subtitles.stop()
+        subtitles.stop(timeout=timeout)
     except Exception:
         logger.exception("停机停止字幕队列失败")
     try:

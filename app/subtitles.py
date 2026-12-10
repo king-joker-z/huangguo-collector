@@ -1386,8 +1386,26 @@ class SubtitleManager:
             thread.start()
         logger.info("字幕队列启动，%d 路并发", count)
 
-    def stop(self) -> None:
+    def stop(self, timeout: float = 10.0) -> None:
+        """停止字幕队列并等 worker 线程真正退出。
+
+        只置 ``stop_event`` 不 join 是段错误的根因：调用方在 stop() 返回后
+        立即关闭数据库连接时，worker 可能还在 ``claim_next_subtitle_job``
+        的 sqlite3 查询里，关掉正在使用的连接会让 CPython 的 sqlite3
+        在 C 层崩溃（CI #89 退出码 139）。空闲 worker 在 ``wait(3)`` 里，
+        置位后会立刻醒来，正常情况几秒内退出；超时后只保留仍存活的线程，
+        不无限挂起，调用方仍可继续收尾。
+        """
         self.stop_event.set()
+        deadline = time.monotonic() + max(0.0, float(timeout or 0.0))
+        for thread in list(self.threads):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                thread.join(timeout=remaining)
+            except Exception:
+                pass
 
     def pause(self, reason: str = "手动暂停") -> str:
         self.paused.set()

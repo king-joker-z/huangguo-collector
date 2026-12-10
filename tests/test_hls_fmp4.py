@@ -168,8 +168,11 @@ class Fmp4PlaylistTests(unittest.TestCase):
             ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-c", "copy",
              "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
              "-hls_segment_type", "fmp4",
-             "-hls_fmp4_init_filename", str(hls_dir / "init.mp4"),
-             "-hls_segment_filename", str(hls_dir / "seg_%04d.m4s"),
+             # 必须用裸文件名：新版 ffmpeg 会把 -hls_fmp4_init_filename /
+             # -hls_segment_filename 当成相对播放列表目录的路径，传绝对
+             # 路径会被拼成 <hls_dir>//tmp/.../init.mp4 而打不开（退出 254）。
+             "-hls_fmp4_init_filename", "init.mp4",
+             "-hls_segment_filename", "seg_%04d.m4s",
              str(hls_dir / "index.m3u8")],
             check=True,
             cwd=hls_dir,

@@ -609,7 +609,9 @@ class LifecycleTests(unittest.TestCase):
         self.settings = Settings(self.db)
 
     def tearDown(self):
-        self.db.conn.close()
+        # 用 Database.close()（持锁关库）而不是直接 conn.close()，避免
+        # 关库时仍有线程在 sqlite3 查询里（见 SubtitleManager.stop 注释）。
+        self.db.close()
         self.tmp.cleanup()
 
     def test_subtitle_manager_does_not_autostart(self):
