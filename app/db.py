@@ -707,6 +707,22 @@ class Database:
         )
         return self.last_site_id_migration
 
+    def close(self) -> None:
+        """关闭数据库连接（第二道防线）。
+
+        持 ``self.lock`` 再关连接，使关库与正在执行的查询互斥：若某线程
+        正持锁在 ``query_one`` / ``execute`` 里做 sqlite3 调用，close()
+        会等它做完再关，不会在查询中途关掉正在使用的连接。注意这只是
+        兜底——真正的安全仍靠各管理器先停线程再关库（例如
+        ``SubtitleManager.stop()`` 会 join worker）；只调 close() 而不
+        停线程时，之后再有查询仍会因连接已关而报错，但不会段错误。
+        """
+        with self.lock:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+
     # ------------------------------------------------------------------ basic
     def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
         with self.lock:
