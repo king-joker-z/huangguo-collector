@@ -268,6 +268,17 @@ class PhotoCollectProgressTests(unittest.TestCase):
             self.assertTrue(wait_until(
                 lambda: bool(manager.status()["collect"]["sets"]), timeout=10,
             ))
+            # P0-2：详情页解析出来才写 total，current 文本会先指向该本；
+            # 这里必须等 total 落定，否则会读到 total 仍为 0 的中间态。
+            self.assertTrue(wait_until(
+                lambda: manager.status()["collect"]["current_total"] == 6, timeout=10,
+            ))
+            self.assertTrue(wait_until(
+                lambda: ({str(key): value for key, value in
+                          manager.status()["collect"]["sets"].items()}.get(str(set_id)) or {})
+                .get("total") == 6,
+                timeout=10,
+            ))
             collect = manager.status()["collect"]
             self.assertEqual(collect["current_total"], 6)
             self.assertEqual(collect["progress"]["sub_total"], 6)
