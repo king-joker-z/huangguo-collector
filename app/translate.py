@@ -762,12 +762,17 @@ class TitleTranslateManager:
                     if token is not None:
                         reset_group(token)
                 with self.lock:
+                    # 进度隔离：done 只计「完成且未失败」（译出/跳过/无需改动），
+                    # 失败单列，已处理写 sub_done；绝不把 index 写进 done，否则
+                    # 全失败时 failed 会被契约钳成 0。
                     self.job.update(
-                        done=index,
+                        done=translated + skipped + unchanged,
+                        failed=failed,
+                        sub_done=index,
+                        sub_total=len(rows),
                         translated=translated,
                         skipped=skipped,
                         unchanged=unchanged,
-                        failed=failed,
                         failed_ids=list(failed_ids),
                         retry_ids=list(failed_ids),
                         last_error=last_error,

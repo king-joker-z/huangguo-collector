@@ -88,8 +88,10 @@ class PhotoManager:
                  scrapers: dict[str, object] | None = None) -> None:
         self.db = db
         self.settings = settings
-        self.store = PhotoStore(db)
-        self.store.recover_pending()
+        # 懒加载：PhotoStore / JobRegistry 的构造会执行 DDL；
+        # 放到真正访问或 start_restored() 时再建，import 模块不写真实库。
+        self._store: PhotoStore | None = None
+        self._registry: JobRegistry | None = None
         if scrapers:
             self.scrapers = dict(scrapers)
         elif scraper is not None:
@@ -126,13 +128,44 @@ class PhotoManager:
         self.merge_job = self._job("合并写真 CBZ")
         self.tag_job = self._job("同步写真标签")
         # 阶段 2：任务状态落库，容器重建后任务中心还能看到「上次中断」。
-        self.registry = JobRegistry(db)
-        self.registry.mark_interrupted()
-        self._restore_last_snapshots()
+        # 注意：构造器保持纯对象语义，不再写库/起线程。中断标记、队列恢复
+        # 统一放到 start_restored()，由 lifespan 调用；否则任何 import/测试
+        # 都会把正在运行的任务标成中断，甚至开始下载上次的队列。
+        self._restore_done = False
         self._registry_stop = threading.Event()
         self._registry_thread: threading.Thread | None = None
         self.cover_dir = COVERS_DIR / "photos"
         self.cover_dir.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def store(self) -> PhotoStore:
+        """懒加载写真表；构造 PhotoManager 本身不执行 DDL。"""
+        if self._store is None:
+            self._store = PhotoStore(self.db)
+        return self._store
+
+    @property
+    def registry(self) -> JobRegistry:
+        """懒加载任务注册表；构造 PhotoManager 本身不执行 DDL。"""
+        if self._registry is None:
+            self._registry = JobRegistry(self.db)
+        return self._registry
+
+    def start_restored(self) -> None:
+        """启动期的恢复入口（lifespan 调用，且只执行一次）。
+
+        构造 PhotoManager 本身不产生副作用；这里才：
+        - 把上次中断的 downloading 套图放回 queued；
+        - 把上次没跑完的任务标成中断；
+        - 恢复最近快照供任务中心展示；
+        - 恢复上次排队/合并中的套图并启动 worker。
+        """
+        if self._restore_done:
+            return
+        self._restore_done = True
+        self.store.recover_pending()
+        self.registry.mark_interrupted()
+        self._restore_last_snapshots()
         self._restore_pending()
 
     # ---------------------------------------------------------- job registry
@@ -216,6 +249,9 @@ class PhotoManager:
             queue_sizes = {"collect": len(self.queue), "merge": len(self.merge_queue)}
         for kind, job in snapshots.items():
             progress = progress_from_job(job).to_dict()
+            if str(progress.get("state") or "") == "idle":
+                # 没跑过的任务不落库；否则「最近任务」会被 4 条空任务占满。
+                continue
             self.registry.publish(
                 "photo", kind, progress,
                 title=str(job.get("name") or kind), group="photo",
@@ -287,11 +323,22 @@ class PhotoManager:
     # ------------------------------------------------------------------ paths
     @property
     def root(self) -> Path:
-        """写真独立根目录：优先取 photo 分区的 download_root，未设置才回退全局。"""
+        """写真独立根目录：优先取 photo 分区的 download_root，未设置才回退全局。
+
+        ``status()`` 会被前端每 1~5 秒轮询一次，旧实现每次都 ``settings.root_for``
+        （里面 mkdir）+ ``path.mkdir``，等于每次轮询两次建目录系统调用。这里缓存
+        15 秒并只在目录不存在时 mkdir，省掉高频磁盘操作。
+        """
         raw = str(self.settings.get("photo_subdir", "写真", group="photo") or "").strip()
+        cache = getattr(self, "_root_cache", None)
+        now = time.monotonic()
+        if cache and cache[0] == raw and now - cache[1] < 15:
+            return cache[2]
         base = self.settings.root_for("photo")
         path = base / _safe_name(raw, 60) if raw else base
-        path.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.mkdir(parents=True, exist_ok=True)
+        self._root_cache = (raw, now, path)
         return path
 
     # ----------------------------------------------------------------- status
@@ -584,6 +631,7 @@ class PhotoManager:
                     with self.lock:
                         job["errors"] = (job.get("errors") or [])[-9:] + [str(message)]
                         job["cats_done"] = index + 1
+                        job["failed"] = failed_cats
                         job["sub_done"] = 0
                         job["sub_total"] = 0
                         job["updated_at"] = now_str()
@@ -620,10 +668,23 @@ class PhotoManager:
                     job["pages"] = 0
                     job["updated_at"] = now_str()
                 self._sync_details_for_ids(new_ids, job)
+            if self.scan_stop.is_set():
+                # T2：细节阶段被停止不能报 done（_sync_details_for_ids 静默 return）。
+                with self.lock:
+                    job["state"] = "canceled"
+                    job["phase"] = ""
+                    job["finished_at"] = now_str()
+                    job["updated_at"] = now_str()
+                self._log(job, "扫描已停止", "warn")
+                return
             with self.lock:
+                # 分类部分失败时仍算「扫描完成」（明细在 errors 里），但失败单列、
+                # 且不把 done 强行顶到 total，避免 failed 被进度契约钳成 0（T3）。
                 job["state"] = "done"
                 job["phase"] = ""
-                job["done"] = int(job.get("total") or job.get("done") or 0)
+                job["failed"] = failed_cats
+                if not failed_cats:
+                    job["done"] = int(job.get("total") or job.get("done") or 0)
                 job["finished_at"] = now_str()
                 job["updated_at"] = now_str()
             self._log(job, f"扫描完成：{job['found']} 本，新增 {job['new']} 本")
@@ -796,7 +857,9 @@ class PhotoManager:
                 if not row:
                     with self.lock:
                         job["failed"] += 1
-                        job["done"] = index
+                        # 进度隔离：失败分支不能写 done（旧实现 done=index 会把
+                        # 成功计数覆盖成「已处理」，失败再被契约钳成 0）。
+                        job["sub_done"] = index
                 else:
                     with self.lock:
                         job["current"] = str(row.get("title") or set_id)

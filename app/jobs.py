@@ -28,13 +28,21 @@ class JobManager:
     仍由各自的管理器负责，任务中心会把它们聚合到一起展示。
     """
 
-    def __init__(self, db: Database, settings: Settings, scrapers) -> None:
+    def __init__(self, db: Database, settings: Settings, scrapers,
+                 mark_interrupted: bool = True) -> None:
         self.db = db
         self.settings = settings
         self.scrapers = scrapers or {}
         self.lock = threading.RLock()
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="maint-job")
         self._ensure_table()
+        # 模块隔离：import 阶段不写库（否则 openapi 导出/测试/第二个进程都会把
+        # 正在跑的任务标成中断）。运行期由 lifespan 显式调用 mark_interrupted()。
+        if mark_interrupted:
+            self._mark_interrupted()
+
+    def mark_interrupted(self) -> None:
+        """把上次进程没跑完的任务标中断；由 lifespan 在启动时调用。"""
         self._mark_interrupted()
 
     # ------------------------------------------------------------ persistence

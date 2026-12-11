@@ -373,7 +373,7 @@
   // · 页面隐藏时统一降到 15 秒，切回前台立即补一次；
   // · 连续失败 3 次退避到 30 秒并只提示一次，恢复后自动回到正常间隔。
   const pollHub = new Map();
-  const POLL_TICK_MS = 500;
+  const POLL_TICK_MS = 750;
   const POLL_MAX_INFLIGHT = 3;
   const POLL_HIDDEN_MS = 15000;
   const POLL_BACKOFF_MS = 30000;
@@ -855,8 +855,8 @@
     const cross = photoMode ? 0 : ((state.stats && state.stats.cross_listed) || 0);
     const duplicates = photoMode ? 0 : ((state.stats && state.stats.duplicates) || 0);
     $('#module-list').innerHTML = modulesOfGroup(state.group).map((mod) => `
-      <button class="smod ${state.module === mod.key ? 'on' : ''}" data-action="set-module" data-module="${mod.key}">
-        <span class="ic">${mod.icon}</span><span>${mod.label}</span><i>${byModule[mod.key] || 0}</i>
+      <button class="smod ${state.module === mod.key ? 'on' : ''}" data-action="set-module" data-module="${h(mod.key)}">
+        <span class="ic">${h(mod.icon)}</span><span>${h(mod.label)}</span><i>${byModule[mod.key] || 0}</i>
       </button>`).join('') + (cross ? `<div class="side-note">跨模块 ${cross} 部同时收录</div>` : '') +
       (duplicates ? `<div class="side-note">同名合并 ${duplicates} 部</div>` : '');
 
@@ -1070,6 +1070,9 @@
     const banner = $('#failure-banner');
     if (!banner) return;
     const failed = Number(summary && summary.failed) || 0;
+    // 失败数比上次多时重新弹出横幅：否则用户关过一次后，本次会话再也看不到新失败。
+    if (failed > (state.lastFailureCount || 0)) state.failureDismissed = false;
+    state.lastFailureCount = failed;
     const hide = !failed || state.failureDismissed || state.route.name === 'downloads';
     banner.classList.toggle('hidden', hide);
     if (failed) $('#failure-count').textContent = failed;
@@ -1209,8 +1212,8 @@
       year: String(state.year || 0),
       creator: state.actor,
     });
-    let libraryAbort = null;
     // 上一个列表请求还没回来就改筛选时直接中止，不让 NAS 白跑一次 LIKE 全表扫描。
+    // libraryAbort 是模块级变量（见文件下方），否则每次调用都重置为 null，abort 永不生效。
     if (libraryAbort) libraryAbort.abort();
     libraryAbort = new AbortController();
     try {
@@ -2087,7 +2090,7 @@
       </div>`;
     await loadPhotoTaskCenter(true);
     let photoTaskTick = 0;
-    pollSubscribe('tasks:photo', 2500, async () => {
+    pollSubscribe('tasks:photo', 4000, async () => {
       photoTaskTick += 1;
       // 状态每 2.5 秒刷新；三个列表较慢，10 秒刷一次，避免 NAS 上四个请求一起打满。
       await loadPhotoTaskCenter(false, photoTaskTick % 4 === 0);
@@ -2191,7 +2194,7 @@
       </section>`;
     bindTaskCenter();
     await loadTaskCenter(true);
-    pollSubscribe('tasks:center', 3000, () => loadTaskCenter(false), {
+    pollSubscribe('tasks:center', 5000, () => loadTaskCenter(false), {
       when: () => state.route.name === 'tasks' && !document.hidden,
     });
   }
@@ -3084,7 +3087,7 @@
           ${WEEKDAY_LABELS.map((label, i) => `<button class="gb ${days.has(i) ? 'on' : ''}" data-day="${i}">周${label}</button>`).join('')}
         </div></div>
         <div class="field"><label>采集模块</label><div class="scan-options">
-          ${modulesOfGroup(state.group).map((m) => `<label class="check-card"><input type="checkbox" class="sched-module" value="${m.key}" ${modules.has(m.key) ? 'checked' : ''}><span class="name">${m.label}</span></label>`).join('')}
+          ${modulesOfGroup(state.group).map((m) => `<label class="check-card"><input type="checkbox" class="sched-module" value="${h(m.key)}" ${modules.has(m.key) ? 'checked' : ''}><span class="name">${h(m.label)}</span></label>`).join('')}
         </div>${state.group === 'photo' ? '<div class="help">写真分区只有「写真套图」一个模块，排除范围在下面按子分类选择。</div>' : ''}</div>
         ${photoExcludeHTML}
         <label class="checkbox-line" style="margin-bottom:8px"><input type="checkbox" id="sched-details" ${current.details ? 'checked' : ''}> ${state.group === 'photo' ? '同步详情与标签（写真采集必需，用于按标签筛选）' : '同步详情与分集（自动下载必需）'}</label>
@@ -3447,10 +3450,12 @@
 
   async function loadPhotoList() {
     const p = state.photo;
-    const token = renderToken;
+    // 独立的列表 token：直接翻页/筛选不经过 renderPhotosView 的 ++renderToken，
+    // 复用 renderToken 会让两个在途列表请求共享同一 token，后到的旧响应覆盖新数据。
+    const token = ++photoListToken;
     try {
       const res = await api(`/photos?${photoQuery()}`);
-      if (token !== renderToken) return;
+      if (token !== photoListToken) return;
       p.items = res.items || [];
       p.total = res.total || 0;
       p.page = res.page || 1;
@@ -5020,7 +5025,7 @@
 
   // 字幕页的实时刷新：调度器负责去重、在途不重发、后台 15 秒；这里只管「是否开着」。
   function ensureSubtitleTimer() {
-    pollSubscribe('subtitles', 2000, async () => {
+    pollSubscribe('subtitles', 3000, async () => {
       const live = $('#sub-live');
       if (!$('#subtitle-board') || !live || !live.checked) return;
       await Promise.all([loadSubtitleBoard(true), loadSubtitleLog(false)]);
@@ -5225,7 +5230,7 @@
       } catch (_) {}
     }
     const moduleCards = mods.map((m) => `
-      <label class="check-card"><input type="checkbox" value="${m.key}" class="scan-module" checked>
+      <label class="check-card"><input type="checkbox" value="${h(m.key)}" class="scan-module" checked>
         <span class="ic">${h(m.icon || '▶')}</span><span class="name">${h(m.label)}</span>
         <span class="desc">${byModule[m.key] || 0} 部</span></label>`).join('');
     const head = isFilm
@@ -5297,7 +5302,7 @@
         <div class="fbody">
           <div class="fgroup"><div class="gh">模块</div><div class="fchips">
             <button class="gb ${draft.module === 'all' ? 'on' : ''}" data-fk="module" data-fv="all">全部 <i>${state.stats.total || 0}</i></button>
-            ${modulesOfGroup(state.group).map((m) => `<button class="gb ${draft.module === m.key ? 'on' : ''}" data-fk="module" data-fv="${m.key}">${m.label} <i>${byModule[m.key] || 0}</i></button>`).join('')}
+            ${modulesOfGroup(state.group).map((m) => `<button class="gb ${draft.module === m.key ? 'on' : ''}" data-fk="module" data-fv="${h(m.key)}">${h(m.label)} <i>${byModule[m.key] || 0}</i></button>`).join('')}
           </div></div>
           <div class="fgroup"><div class="gh">状态</div><div class="fchips">
             ${STATUSES.map((s) => `<button class="gb ${draft.status === s.key ? 'on' : ''}" data-fk="status" data-fv="${s.key}">${s.label} <i>${status[s.key] || 0}</i></button>`).join('')}
@@ -7311,6 +7316,8 @@
 
   // -------------------------------------------------------------------- boot
   let renderToken = 0;
+  let photoListToken = 0;
+  let libraryAbort = null;
 
   async function render(opts = {}) {
     updateDocumentTitle();
@@ -7399,7 +7406,7 @@
     renderSidebar();
     await render();
     // 全局活动流的订阅放在 boot 之后：首屏渲染不需要和它抢请求（调度器最多 3 个在途）。
-    pollSubscribe('activity', 2000, () => refreshActivity(true), {
+    pollSubscribe('activity', 3000, () => refreshActivity(true), {
       priority: true,
       when: () => !document.hidden,
       onLost: (err, entry, recovered) => {

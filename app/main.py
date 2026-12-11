@@ -7,7 +7,6 @@ import os
 import threading
 import time
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
@@ -79,7 +78,64 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="黄果短剧采集器", version=VERSION, lifespan=lifespan)
-app.add_middleware(GZipMiddleware, minimum_size=600)
+
+
+class SelectiveGZipMiddleware(GZipMiddleware):
+    """对二进制下载/视频流直接透传，不压缩。
+
+    PDF/CBZ 本身已是压缩格式，再经 gzip(level=9) 只会白烧 CPU，并让
+    Content-Length/Range 失真（大 PDF 下载在 NAS 上尤其明显）。这里按路径
+    跳过，而不是依赖新版 Starlette 才有的 exclude_content_types 参数，
+    保证 fastapi>=0.115 允许的旧 Starlette 也不会在导入时炸掉。
+    """
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http":
+            path = str(scope.get("path") or "")
+            if path.startswith("/api/stream") or path.endswith("/pdf"):
+                await self.app(scope, receive, send)
+                return
+        await super().__call__(scope, receive, send)
+
+
+app.add_middleware(SelectiveGZipMiddleware, minimum_size=600)
+
+
+class OriginGuardMiddleware:
+    """无鉴权服务的 CSRF 兜底（纯 ASGI）。
+
+    浏览器发起的跨站请求一定会带 ``Origin``；本服务没有登录态，攻击面就是
+    「任意网页用简单请求触发状态变更」。策略：POST/PUT/PATCH/DELETE 若带
+    ``Origin`` 且其 host 与请求 ``Host`` 不一致，直接 403。同源请求、纯
+    curl/脚本（不带 Origin）不受影响，测试的 TestClient 也不受影响。
+    """
+
+    _MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope.get("method", "").upper() not in self._MUTATING:
+            await self.app(scope, receive, send)
+            return
+        headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+        origin = headers.get(b"origin")
+        if origin:
+            from urllib.parse import urlparse
+            origin_host = (urlparse(origin.decode("latin-1")).hostname or "").lower()
+            host_raw = headers.get(b"host", b"").decode("latin-1")
+            req_host = (urlparse("//" + host_raw).hostname or "").lower()
+            if origin_host and req_host and origin_host != req_host:
+                body = '{"ok": false, "error": "跨站请求被拒绝"}'.encode("utf-8")
+                await send({
+                    "type": "http.response.start", "status": 403,
+                    "headers": [(b"content-type", b"application/json; charset=utf-8"),
+                                (b"content-length", str(len(body)).encode())],
+                })
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
 
 
 class SlowRequestMiddleware:
@@ -93,7 +149,9 @@ class SlowRequestMiddleware:
             await self.app(scope, receive, send)
             return
         path = str(scope.get("path") or "")
-        watch = path.startswith("/api/") and "/stream" not in path
+        # 大文件传输会持续几十秒到几分钟，不该按「慢请求」记日志。
+        watch = (path.startswith("/api/") and "/stream" not in path
+                 and not path.endswith("/pdf") and not path.endswith("/cbz"))
         started = time.perf_counter() if watch else 0.0
         await self.app(scope, receive, send)
         if watch:
@@ -105,6 +163,7 @@ class SlowRequestMiddleware:
                 )
 
 
+app.add_middleware(OriginGuardMiddleware)
 app.add_middleware(SlowRequestMiddleware)
 app.include_router(router)
 

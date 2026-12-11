@@ -151,6 +151,11 @@ class CreatorManager:
         if not video_url:
             video_url = f"{scraper.site_base}/view_video.php?viewkey={scraper.raw_id(site_id)}"
 
+        # S1：视频地址同样只允许本站，防 SSRF（/api/film/video 的入口）。
+        assert_url = getattr(scraper, "assert_user_url", None)
+        if callable(assert_url):
+            assert_url(video_url)
+
         detail = scraper.fetch_detail(site_id, url=video_url)
         try:
             ensure_avatars(scraper, detail)

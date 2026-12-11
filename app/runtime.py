@@ -33,11 +33,10 @@ downloads = DownloadManager(db, settings, scrapers, subtitles=subtitles)
 
 
 class DeferredPhotoManager(PhotoManager):
-    """写真恢复推迟到 lifespan：构造时不启动采集/合并线程。
+    """写真恢复推迟到 lifespan：构造时不标记中断、不启动采集/合并线程。
 
-    PhotoManager.__init__ 会在有排队/合并中的套图时直接起线程；
-    这里先拦住恢复，等 :func:`start_background_services` 再补跑，
-    这样导入模块不会在应用启动前就开始干活。
+    PhotoManager.start_restored() 才会恢复队列并起线程；这里把
+    ``_restore_deferred`` 保持到 lifespan，避免导入模块时就开始干活。
     """
 
     def __init__(self, *args, **kwargs) -> None:
@@ -51,23 +50,20 @@ class DeferredPhotoManager(PhotoManager):
         super()._restore_pending()
 
     def start_restored(self) -> None:
-        """lifespan 里调用：把上次留下的写真队列恢复出来并启动 worker。"""
-        if self._restore_done:
-            return
-        self._restore_done = True
+        """lifespan 里调用：恢复中断标记/快照/队列，并启动 worker。"""
         self._restore_deferred = False
-        self._restore_pending()
+        super().start_restored()
 
 
 photos = DeferredPhotoManager(db, settings)
-scan = ScanManager(db, settings, scrapers, downloads, translator)
+scan = ScanManager(db, settings, scrapers, downloads, translator, mark_interrupted=False)
 scheduler = Scheduler(db, settings, scan, photos)
 covers = CoverBackfillManager(db, settings)
 images = ImageRepairManager(db, settings, scrapers)
 title_translate = TitleTranslateManager(db, settings, translator)
 hls = HlsProxy(db, settings, scrapers)
 creators = CreatorManager(db, settings, scrapers)
-jobs = JobManager(db, settings, scrapers)
+jobs = JobManager(db, settings, scrapers, mark_interrupted=False)
 
 
 # 除写真外的长任务也登记到 jobs 表（审计 B6 / 阶段 2）：封面补全、补图、标题翻译、
@@ -120,17 +116,55 @@ def _task_publish_loop() -> None:
         publish_task_snapshots()
 
 
+# 调小下载并发时，如果正在下载，只记下目标值；这里在空闲后补执行，
+# 否则用户改完设置要等下次保存或重启才生效。
+_concurrency_stop = threading.Event()
+_concurrency_thread: threading.Thread | None = None
+
+
+def _concurrency_watch_loop() -> None:
+    while not _concurrency_stop.wait(10.0):
+        pending = getattr(downloads, "_pending_workers", None)
+        if not pending:
+            continue
+        try:
+            if _download_pool_busy(downloads):
+                continue
+            group = pending[1] if isinstance(pending, tuple) and len(pending) > 1 else None
+            result = apply_download_concurrency(downloads, group)
+            if result.get("applied"):
+                logger.info("下载并发延迟调小已生效：%s", result)
+        except Exception:
+            logger.debug("延迟调整下载并发失败", exc_info=True)
+
+
 def start_background_services() -> None:
     """lifespan 启动时统一启动后台服务（代替模块导入时启动）。"""
+    # 模块隔离：把「上次中断」标记放到 lifespan，只有真正启动服务时才写库，
+    # 避免 import / OpenAPI 导出 / 第二个进程把正在跑的任务误标成中断。
+    try:
+        jobs.mark_interrupted()
+    except Exception:
+        logger.exception("标记维护任务中断失败")
+    try:
+        scan.mark_interrupted()
+    except Exception:
+        logger.exception("标记扫描中断失败")
     subtitles.start()
     photos.start_restored()
-    global _task_publish_thread
+    global _task_publish_thread, _concurrency_thread
     if not _task_publish_thread or not _task_publish_thread.is_alive():
         _task_publish_stop.clear()
         _task_publish_thread = threading.Thread(
             target=_task_publish_loop, name="task-jobs", daemon=True
         )
         _task_publish_thread.start()
+    if not _concurrency_thread or not _concurrency_thread.is_alive():
+        _concurrency_stop.clear()
+        _concurrency_thread = threading.Thread(
+            target=_concurrency_watch_loop, name="dl-concurrency", daemon=True
+        )
+        _concurrency_thread.start()
     logger.info("后台服务已启动：字幕队列、写真恢复、任务快照")
 
 
@@ -191,6 +225,12 @@ def shutdown_background_services(timeout: float = 5.0) -> None:
     except Exception:
         logger.exception("停机停止任务快照上报失败")
     try:
+        _concurrency_stop.set()
+        if _concurrency_thread and _concurrency_thread.is_alive():
+            _join_threads([_concurrency_thread], timeout=1.5)
+    except Exception:
+        logger.exception("停机停止下载并发监视失败")
+    try:
         downloads.shutdown()
     except Exception:
         logger.exception("停机停止下载失败")
@@ -199,7 +239,11 @@ def shutdown_background_services(timeout: float = 5.0) -> None:
     except Exception:
         logger.exception("停机停止维护任务失败")
     _join_threads(list(getattr(subtitles, "threads", []) or []), timeout=timeout)
-    _join_threads([t for t in (scheduler.thread,) if t is not None], timeout=2.0)
+    _join_threads(
+        [t for t in (scheduler.thread, getattr(scan, "thread", None),
+                     getattr(downloads, "_disk_thread", None)) if t is not None],
+        timeout=2.0,
+    )
 
 
 # ------------------------------------------------------------------ H06：动态并发
@@ -252,7 +296,7 @@ def apply_download_concurrency(manager=None, group: str | None = None) -> dict:
         # 调小：只有空闲才能安全重启 worker 池。
         busy = _download_pool_busy(manager)
         if busy:
-            manager._pending_workers = desired
+            manager._pending_workers = (desired, group)
             logger.info("下载并发 %d → %d（%s）已记录，当前有下载进行中，空闲时再生效",
                         len(alive), desired, group or "全局")
             return {"applied": False, "workers": len(alive), "desired": desired,
@@ -266,7 +310,7 @@ def apply_download_concurrency(manager=None, group: str | None = None) -> dict:
             # 有 worker 没能及时退出（竞态里刚接了任务）：恢复运行，不强杀。
             manager.stop_event.clear()
             manager.workers = [t for t in alive if t.is_alive()]
-            manager._pending_workers = desired
+            manager._pending_workers = (desired, group)
             logger.warning("下载并发调小已推迟：worker 未及时退出或刚接了新任务")
             return {"applied": False, "workers": len(manager.workers),
                     "desired": desired, "resized": False,

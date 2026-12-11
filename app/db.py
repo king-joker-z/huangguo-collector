@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -22,6 +23,32 @@ logger = logging.getLogger(__name__)
 
 BACKUP_KEEP = 7
 BACKUP_HOUR = 4
+# 统计缓存：数据变更后才重算，且两次重算至少间隔这么久（避免高频轮询在 NAS 上打满核）。
+STATS_REFRESH_MIN_SECONDS = 6.0
+
+
+def _write_gated(method):
+    """D1：给「直接用 self.conn 写库」的方法加写者门闸。
+
+    这些方法没有走 ``execute()``，若不加门闸，它们的写会并进别的线程正在开的
+    事务里、随对方回滚一起丢。装饰器保证：先拿 ``_write_lock`` 再进方法体
+    （方法体内再拿 ``self.lock``，锁序固定）；事务内（同线程）重入不加锁。
+    """
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        if self._txn_depth_local():
+            return method(self, *args, **kwargs)
+        if not self._write_lock.acquire(timeout=self.WRITE_WAIT_SECONDS):
+            logger.warning(
+                "写入门闸等待超时：%s 继续执行（事务隔离降级）", method.__name__,
+            )
+            return method(self, *args, **kwargs)
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._write_lock.release()
+
+    return wrapper
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dramas (
@@ -256,6 +283,8 @@ CREATE TABLE IF NOT EXISTS subtitle_jobs (
 CREATE INDEX IF NOT EXISTS idx_subtitle_jobs_state ON subtitle_jobs(state);
 -- 领取任务：WHERE state='queued' ORDER BY id LIMIT 1，复合索引可直接取到，不必回表排序。
 CREATE INDEX IF NOT EXISTS idx_subtitle_jobs_state_id ON subtitle_jobs(state, id);
+-- 字幕按文件去重：WHERE video_path=? AND state IN('queued','running')，避免每次入队全表扫。
+CREATE INDEX IF NOT EXISTS idx_subtitle_jobs_video_state ON subtitle_jobs(video_path, state);
 -- (drama_id, ep) 已有 UNIQUE 约束自带的索引，不再重复建；清掉中间版本误建的冗余索引。
 DROP INDEX IF EXISTS idx_subtitle_jobs_drama_ep;
 
@@ -417,6 +446,12 @@ class Database:
         self._stats_lock = threading.Lock()
         self._stats_cache: dict[str, tuple[float, dict]] = {}
         self._stats_refreshing: set[str] = set()
+        # 统计改为「按变更失效」：epoch 每次写入自增，缓存记录它基于哪个 epoch。
+        # 空闲（无写入、无下载任务）时 epoch 不变且无活跃任务 → 绝不后台重算，
+        # 这是 NAS 大库上空载仍占 30% CPU 的主要来源（旧实现每 2 秒无条件重算）。
+        self._stats_epoch = 0
+        self._stats_built_epoch: dict[str, int] = {}
+        self._stats_last_refresh: dict[str, float] = {}
         self._overview_refreshing = False
         try:
             path_obj = Path(path)
@@ -432,6 +467,15 @@ class Database:
         self._txn_lock = threading.RLock()
         self._txn_state_lock = threading.Lock()
         self._txn_active = 0
+        # D1（模块隔离）：写者门闸（独立于 self.lock 的一把 RLock）。
+        # 单连接下事务不会自动隔离——任何线程的写都可能并进别人正在开的事务，
+        # 对方回滚时这些「已经返回成功」的写会被静默丢掉（字幕重复认领、进度
+        # 错乱都由此而来）。所以事务整段持有这把门闸；其它线程的写要拿门闸，
+        # 只能等事务结束，绝不会并进去；事务线程自己的写是重入的。
+        # 读（query/query_one）只拿 self.lock、不拿门闸，所以事务进行中读仍能
+        # 插空执行（保住 A06 的「扫描不卡读」）。锁序固定为「先门闸后 self.lock」。
+        self._write_lock = threading.RLock()
+        self.WRITE_WAIT_SECONDS = 30.0
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
@@ -724,11 +768,36 @@ class Database:
                 pass
 
     # ------------------------------------------------------------------ basic
+    @contextmanager
+    def _write_turn(self):
+        """写者门闸（D1）：事务进行中时，其它线程的单条写必须等待。
+
+        同线程在 ``transaction()`` 内部写时直接重入，不重复加锁。
+        等待超过 ``WRITE_WAIT_SECONDS`` 说明出现了跨线程依赖，记录告警后
+        放行——隔离性降级好过把整个服务卡死（告警会进日志面板）。
+        """
+        if self._txn_depth_local():
+            yield
+            return
+        if not self._write_lock.acquire(timeout=self.WRITE_WAIT_SECONDS):
+            logger.warning(
+                "等待数据库写入门闸超过 %.0fs，本次写操作放行（事务隔离降级）",
+                self.WRITE_WAIT_SECONDS,
+            )
+            yield
+            return
+        try:
+            yield
+        finally:
+            self._write_lock.release()
+
     def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
-        with self.lock:
-            cur = self.conn.execute(sql, tuple(params))
-            self._commit()
-            return cur
+        # D1：写操作必须过一次门闸，不能并进别的线程正在开的事务。
+        with self._write_turn():
+            with self.lock:
+                cur = self.conn.execute(sql, tuple(params))
+                self._commit()
+                return cur
 
     def _txn_depth_local(self) -> int:
         return int(getattr(self._txn_local, "depth", 0) or 0)
@@ -739,26 +808,30 @@ class Database:
         A06：内部写方法一律走这里，不要直接调 ``conn.commit()``——直接
         commit 会打穿外层 transaction()，让“每页一个事务”变成逐条提交，
         页内失败也无法整体回滚。事务进行中（本线程或其它线程）时不提交。
+        D1：提交也要过写者门闸——否则可能把别的线程正在开的事务一起提交。
         """
         if self._txn_depth_local():
             return
-        with self._txn_state_lock:
-            if self._txn_active:
-                return
-        self.conn.commit()
+        if not self._write_lock.acquire(timeout=self.WRITE_WAIT_SECONDS):
+            logger.warning("写入门闸等待超时，跳过本次提交（等下一批写一起提交）")
+            return
+        try:
+            with self._txn_state_lock:
+                if self._txn_active:
+                    return
+            self.conn.commit()
+        finally:
+            self._write_lock.release()
 
     @contextmanager
     def transaction(self):
         """把一批写操作包进一个事务：扫描入库每页几百条 UPDATE 不再逐条提交。
 
-        A06：以前这里全程持有 ``self.lock``，事务期间 API 的读操作也全部
-        排队，表现为扫描时页面卡顿。现在只用一把写者互斥锁
-        （``_txn_lock``）保证同一时间只有一个事务在写；``yield`` 期间不持
-        ``self.lock``，读操作（query / query_one）按条加锁、可以插空执行，
-        不再被整个扫描事务阻塞。其它线程的 ``transaction()`` 会被
-        ``_txn_lock`` 串行化；其它线程的单条 ``execute`` / ``upsert_*``
-        不会提前提交该事务（见 ``_commit`` 的全局事务判断），但仍会与
-        事务共享同一连接、并入同一事务——并发写请走 ``transaction()``。
+        D1：``yield`` 期间整段持有写者门闸 ``_write_lock``（读不拿它）。
+        其它线程的 ``transaction()``、单条 ``execute``、以及所有直接写库的
+        方法都要先过门闸，因此绝不会并入本事务、也不会在本事务回滚时跟着
+        一起被抹掉——这正是修复「扫描页事务回滚把别的线程已返回成功的写
+        一起丢掉」的关键；同时事务期间读仍能插空（不持 ``self.lock``）。
         异常从 ``with`` 块里抛出来时整页回滚；调用方自己吞掉单条错误时，
         只提交成功的那部分——扫描想让“页内失败回滚该页”，就不要在页内
         吞异常，改用 ``upsert_cards_page(atomic=True)``。
@@ -771,7 +844,8 @@ class Database:
             finally:
                 self._txn_local.depth = self._txn_depth_local() - 1
             return
-        with self._txn_lock:
+        # D1：整段持有写者门闸，其它线程的单条写只能等、不能并进本事务。
+        with self._write_lock:
             with self._txn_state_lock:
                 self._txn_active += 1
             self._txn_local.depth = 1
@@ -868,6 +942,7 @@ class Database:
     def get_drama(self, drama_id: int) -> sqlite3.Row | None:
         return self.query_one("SELECT * FROM dramas WHERE id=?", (drama_id,))
 
+    @_write_gated
     def upsert_card(self, card: dict) -> tuple[int, bool, bool]:
         """写入列表卡片。返回 (drama_id, is_new, has_update)。
 
@@ -1026,6 +1101,7 @@ class Database:
                 results.append(self.upsert_card(card))
         return results
 
+    @_write_gated
     def apply_detail(self, site_id: str, detail: dict, source: str | None = None) -> tuple[int, bool]:
         """写入详情页数据与分集。返回 (drama_id, has_update)。
 
@@ -1174,6 +1250,7 @@ class Database:
                 self.resolve_title_group(old_key)
             return int(row["id"]), bool(has_update)
 
+    @_write_gated
     def prune_ghost_episodes(
         self, drama_id: int, total_ep: int | None = None,
         known_eps: set[int] | None = None,
@@ -1780,6 +1857,7 @@ class Database:
         exists = self.episode_file_exists(drama_id, ep)
         return True if exists is None else bool(exists)
 
+    @_write_gated
     def reconcile_episode_files(
         self, drama_id: int | None = None, limit: int = 500
     ) -> dict:
@@ -1874,8 +1952,11 @@ class Database:
         self.invalidate_stats()
 
     def invalidate_stats(self) -> None:
+        # 只标记「数据变了」，不清统计缓存：读请求先拿旧值、后台按最小间隔重算，
+        # 避免每次写入都把下一次轮询变成同步全量重算（NAS 上会顶满一个核）。
         with self._stats_lock:
-            self._stats_cache = {}
+            self._stats_epoch += 1
+            self._stats_cache.pop("__overview__", None)
 
     # ------------------------------------------------- 关系化镜像（模块 / 排除标记）
     # 排除标签与分区过滤以前靠每行 json_each 计算，6 万行时每次列表、每次轮询都要全表扫。
@@ -1889,6 +1970,7 @@ class Database:
             JOIN excluded_tags et ON et.name=t.name WHERE dt.drama_id=d.id
           )"""
 
+    @_write_gated
     def _recompute_excluded_all(self, commit: bool = True) -> None:
         """全量重算 dramas.excluded。排除标签增删、自建标签删除时调用（低频操作）。"""
         with self.lock:
@@ -2000,6 +2082,7 @@ class Database:
         self.execute("DELETE FROM tags WHERE id=?", (tag_id,))
         self._recompute_excluded_all()
 
+    @_write_gated
     def _refresh_excluded_for(self, drama_id: int) -> None:
         """自建标签变化后重算单条排除标记（持锁执行，单条 UPDATE）。"""
         with self.lock:
@@ -2386,6 +2469,7 @@ class Database:
         self.execute("DELETE FROM schedules WHERE id=?", (schedule_id,))
 
     # -------------------------------------------------------------------- tasks
+    @_write_gated
     def upsert_task(self, drama_id: int, ep: int, quality: str, force: bool = False) -> int | None:
         ts = now_str()
         with self.lock:
@@ -2972,22 +3056,24 @@ class Database:
         if name in self._scope_views:
             return name
         modules = modules_in_group(group)
-        with self.lock:
-            if name in self._scope_views:
-                return name
-            self.conn.execute(f"DROP VIEW IF EXISTS {name}")
-            if not modules:
-                self.conn.execute(
-                    f"CREATE TEMP VIEW {name} AS SELECT * FROM visible_dramas WHERE 0"
-                )
-            else:
-                values = ",".join("'" + str(m).replace("'", "''") + "'" for m in modules)
-                self.conn.execute(
-                    f"CREATE TEMP VIEW {name} AS SELECT * FROM visible_dramas d "
-                    f"WHERE d.id IN (SELECT drama_id FROM drama_modules WHERE module IN ({values}))"
-                )
-            self._commit()
-            self._scope_views.add(name)
+        # D1：建临时视图是写（DDL），也要过写者门闸，避免并进别的线程的事务。
+        with self._write_turn():
+            with self.lock:
+                if name in self._scope_views:
+                    return name
+                self.conn.execute(f"DROP VIEW IF EXISTS {name}")
+                if not modules:
+                    self.conn.execute(
+                        f"CREATE TEMP VIEW {name} AS SELECT * FROM visible_dramas WHERE 0"
+                    )
+                else:
+                    values = ",".join("'" + str(m).replace("'", "''") + "'" for m in modules)
+                    self.conn.execute(
+                        f"CREATE TEMP VIEW {name} AS SELECT * FROM visible_dramas d "
+                        f"WHERE d.id IN (SELECT drama_id FROM drama_modules WHERE module IN ({values}))"
+                    )
+                self._commit()
+                self._scope_views.add(name)
         return name
 
     def scope_table(self, group: str) -> str:
@@ -3132,16 +3218,26 @@ class Database:
         if not include_groups:
             cache_key += "|nogroups"
         now_mono = time.monotonic()
-        cached = None
         if ttl > 0:
             with self._stats_lock:
                 cached = self._stats_cache.get(cache_key)
-            if cached and now_mono - cached[0] < ttl:
+                epoch = self._stats_epoch
+                built = self._stats_built_epoch.get(cache_key, -1)
+                last_refresh = self._stats_last_refresh.get(cache_key, 0.0)
+            if cached is not None:
+                age = now_mono - cached[0]
+                # 仅在「数据变更过」或「确有下载中任务且缓存过期」时才重算；
+                # 空闲期两者都不成立 → 永不重算。
+                need = (built != epoch) or (age >= ttl and self._has_active_tasks())
+                if need and now_mono - last_refresh >= STATS_REFRESH_MIN_SECONDS:
+                    with self._stats_lock:
+                        self._stats_last_refresh[cache_key] = now_mono
+                    self._refresh_stats_async(cache_key, group, include_groups)
                 return copy.deepcopy(cached[1])
-            if cached:
-                # 先返回旧统计，后台再算；满负载时接口不再把 9 秒查询压到用户身上。
-                self._refresh_stats_async(cache_key, group, include_groups)
-                return copy.deepcopy(cached[1])
+            compute_epoch = epoch
+        else:
+            with self._stats_lock:
+                compute_epoch = self._stats_epoch
         total = int(self.query_one(f"SELECT COUNT(*) n FROM {table}")["n"])
         by_module = {
             r["module"]: int(r["n"])
@@ -3296,7 +3392,18 @@ class Database:
         }
         with self._stats_lock:
             self._stats_cache[cache_key] = (now_mono, copy.deepcopy(result))
+            self._stats_built_epoch[cache_key] = compute_epoch
         return result
+
+    def _has_active_tasks(self) -> bool:
+        """是否有排队/下载中的任务（用于决定统计是否需要随时间刷新）。"""
+        try:
+            row = self.query_one(
+                "SELECT 1 AS x FROM tasks WHERE state IN ('queued','downloading') LIMIT 1"
+            )
+            return row is not None
+        except Exception:
+            return True
 
     def _refresh_stats_async(self, cache_key: str, group: str, include_groups: bool) -> None:
         with self._stats_lock:
@@ -3351,7 +3458,9 @@ class Database:
         queued = 0
         with self.transaction():
             for drama_id, ep, video_path in items:
-                cur = self.conn.execute(
+                # 走 self.execute：事务内它是重入的，但会拿 self.lock 与读操作串行，
+                # 避免两个线程同时驱动同一个 sqlite3.Connection。
+                cur = self.execute(
                     """INSERT INTO subtitle_jobs(drama_id,ep,video_path,state,message,created_at,updated_at)
                        VALUES(?,?,?,'queued','排队中',?,?)
                        ON CONFLICT(drama_id,ep) DO UPDATE SET
@@ -3493,6 +3602,7 @@ class Database:
             "SELECT * FROM subtitle_jobs WHERE state='queued' ORDER BY id LIMIT 1"
         )
 
+    @_write_gated
     def claim_next_subtitle_job(self) -> sqlite3.Row | None:
         """原子领取一条队列任务（多线程消费时防重复）。"""
         with self.lock:

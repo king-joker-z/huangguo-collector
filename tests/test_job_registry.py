@@ -92,6 +92,8 @@ class JobRegistryTests(unittest.TestCase):
         self.registry.publish("photo", "collect", _progress(), group="photo", force=True)
         self.registry.publish("other", "x", _progress(state="queued", done=0), group="other",
                               force=True)
+        self.registry.publish("photo", "idle", _progress(state="idle", done=0), group="photo",
+                              force=True)
         rows = self.registry.list(group="photo")
         self.assertEqual([r["key"] for r in rows], ["collect", "scan"])
         self.assertEqual([r["key"] for r in self.registry.list(kind="other")], ["x"])
@@ -122,9 +124,12 @@ class PhotoRegistryIntegrationTests(unittest.TestCase):
             self.assertEqual(row["state"], "running")
             self.assertEqual(row["progress"]["done"], 12)
 
-            # 模拟容器重启：同一份库上新建的实例先把 running 标成中断，再回填展示。
+            # 模拟容器重启：同一份库上新建的实例在 lifespan 恢复时先把 running
+            # 标成中断，再回填展示。构造器本身保持无副作用。
             restarted = PhotoManager(db, settings)
             restarted.cover_dir = root / "covers"
+            self.assertEqual(restarted.registry.get("photo", "scan")["state"], "running")
+            restarted.start_restored()
             scan = restarted.status()["scan"]
             self.assertEqual(scan["state"], "error")
             self.assertIn("中断", scan["message"])

@@ -352,6 +352,7 @@ class PhotoManagerTests(unittest.TestCase):
 
             restarted = PhotoManager(db, settings, scraper=fake)
             restarted.cover_dir = root / "covers"
+            restarted.start_restored()
             self.assertEqual(restarted.status()["collect"]["state"], "running")
             self.assertTrue(wait_until(lambda: restarted.status()["merge"]["state"] == "done", timeout=20))
             for set_id in ids:

@@ -217,6 +217,32 @@ class PhScraper:
         return "Just a moment" in head or "cf-browser-verification" in head
 
     # --------------------------------------------------------------- creators
+    def _host_allowed(self, host: str) -> bool:
+        """用户 URL 的 host 必须是本站（允许 www / 不同子域），挡住 SSRF 到内网。"""
+        base = (urlparse(self.site_base).hostname or "").lower()
+        target = (host or "").lower()
+        if not base or not target:
+            return False
+
+        def core(value: str) -> str:
+            return value[4:] if value.startswith("www.") else value
+
+        base, target = core(base), core(target)
+        return target == base or target.endswith("." + base) or base.endswith("." + target)
+
+    def assert_user_url(self, url: str) -> None:
+        """校验用户粘贴的地址：只允许 http/https 且 host 属于本站（防 SSRF）。
+
+        以前 ``/api/creator-subs``、``/api/film/video`` 会把用户 URL 原样交给
+        requests 请求，任意 LAN 客户端都能让服务器去打内网 / 云元数据地址。
+        这里在进入网络层之前就把站外 host 拒掉。
+        """
+        parsed = urlparse(str(url or ""))
+        if parsed.scheme not in ("http", "https"):
+            raise ScrapeError("仅支持 http/https 地址")
+        if not self._host_allowed(parsed.hostname):
+            raise ScrapeError("只允许本站地址：站外链接可能被用于探测内网，已拒绝")
+
     def creator_from_url(self, url: str) -> dict:
         """把用户粘贴的博主页 URL 规范化为 {key, page_url}。"""
         text = str(url or "").strip()
@@ -228,6 +254,7 @@ class PhScraper:
         parsed = urlparse(text)
         if not parsed.netloc:
             raise ScrapeError(f"无法解析博主地址: {url}")
+        self.assert_user_url(text)
         path = parsed.path or "/"
         # 去掉 /videos、/videolist 等列表后缀，保留博主路径本体
         core = re.sub(r"/(videos|videolist|video|uploads)(?:/[a-z\-]*)?/?$", "", path)

@@ -105,15 +105,19 @@ class CoverBackfillManager:
                     if token is not None:
                         reset_group(token)
                 with self.lock:
+                    # 进度隔离：done 只计成功数，失败单列；「已处理」写 sub_done，
+                    # 否则失败会被 Progress 契约钳成 0（显示 100% 完成、0 失败）。
                     self.job.update(
-                        done=index,
-                        filled=filled,
+                        done=filled,
                         failed=failed,
+                        sub_done=index,
+                        sub_total=len(rows),
+                        filled=filled,
                         message=f"补全集封面 {index}/{len(rows)}",
                     )
             with self.lock:
                 self.job.update(
-                    state="done",
+                    state="partial" if failed else "done",
                     message=f"完成：补全 {filled} 集，失败 {failed} 集",
                     finished_at=now_str(),
                 )
@@ -392,13 +396,16 @@ class ImageRepairManager:
                     if token is not None:
                         reset_group(token)
                 with self.lock:
+                    # 进度隔离：done 只计成功（fixed），失败单列，「已处理」写 sub_done。
                     self.job.update(
-                        done=index, fixed=fixed, failed=failed, episodes=ep_saved,
+                        done=fixed, failed=failed, episodes=ep_saved,
+                        sub_done=index, sub_total=len(hits),
+                        fixed=fixed,
                         message=f"补全缺失图片 {index}/{len(hits)}" + (f"，集封面 +{ep_saved}" if ep_saved else ""),
                     )
             with self.lock:
                 self.job.update(
-                    state="done",
+                    state="partial" if failed else "done",
                     fixed=fixed,
                     failed=failed,
                     message=f"完成：补齐 {fixed} 部" + (f"，集封面 {ep_saved} 张" if ep_saved else "")

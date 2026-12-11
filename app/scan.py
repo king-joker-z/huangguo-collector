@@ -51,7 +51,7 @@ TAB_VARIANTS = {
 
 class ScanManager:
     def __init__(self, db: Database, settings: Settings, scrapers, downloads=None,
-                 translator=None) -> None:
+                 translator=None, mark_interrupted: bool = True) -> None:
         self.db = db
         self.settings = settings
         if isinstance(scrapers, dict):
@@ -67,6 +67,12 @@ class ScanManager:
         self.job = self._idle()
         # B03：上次扫描发现新集但未成功触发自动下载的剧集（持久化在 settings 表）。
         self._pending_auto: set[int] = self._load_pending_auto()
+        # 模块隔离：import 阶段不写库，运行期由 lifespan 调 mark_interrupted()。
+        if mark_interrupted:
+            self.db.mark_interrupted_scan_runs()
+
+    def mark_interrupted(self) -> None:
+        """把上次进程没跑完的扫描标中断；由 lifespan 在启动时调用。"""
         self.db.mark_interrupted_scan_runs()
 
     @staticmethod
@@ -179,6 +185,12 @@ class ScanManager:
             updated = int(self.job.get("updated_count") or 0)
         if run_id:
             self.db.finish_scan_run(run_id, state, found, new_count, updated, message)
+        # 扫描会新增剧集/分集：显式失效统计，让侧栏总数在下一次轮询刷新
+        # （统计已改为「按变更失效」，不再定时重算）。
+        try:
+            self.db.invalidate_stats()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ settings 持久化
     def _load_json_setting(self, key: str, default):

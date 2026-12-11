@@ -1,19 +1,61 @@
 # 更新日志（CHANGELOG）
 
+## 2.2.1（2026-12-11）—— 审计 P0/P1 修复：DB 写隔离、队列隔离、进度契约
+
+- **DB 跨线程事务泄漏**：单连接下 `transaction()` 期间其他线程的写入会并进同一事务，
+  回滚时静默丢失。新增写者门闩 `_write_lock`，事务整段持锁，读仍可执行；扫描、任务、字幕
+  写入不再互相回滚。
+- **下载队列隔离**：HLS 分片阶段的取消/暂停/停机现在真正生效；磁盘满只影响当前分区 worker，
+  不再拖死共享 worker 池；下载并发调整即时生效。
+- **进度契约**：写真标签/扫描、封面补全、补图、标题翻译不再把「已处理」写成 `done`；
+  失败与 canceled 单独列出，不再出现「100% 完成但失败」。
+- **大文件下载绕过 GZip**：`/api/photos/{id}/pdf`（PDF/CBZ）与 `/api/stream` 直接透传，
+  避免 11MB 写真题被 level=9 压缩打满 CPU、Content-Length/Range 失真。
+- **测试数据隔离**：`tests/__init__.py` 在导入 `app.*` 前把数据/下载目录指向临时目录，
+  测试不再污染真实 `jobs` 表与 `data/logs/app.log`。
+- **启动/生命周期**：任务恢复移出 `PhotoManager.__init__`，改由 lifespan 执行；导入、
+  OpenAPI 导出、工具脚本不会误把正在运行的任务标成中断。
+- **健康检查缓存写探针 2 分钟**，Docker 每 30 秒探活不再反复写磁盘。
+- **路由拆分收尾**：补齐 `app/api_routers/` 的 20 个域文件，`api.py` 保留装配与共享辅助；
+  OpenAPI 120 路径 / 135 操作无重复，前端 API 调用逐条比对。
+- 测试：`python -m unittest discover -s tests -t . -q` → **488 条通过**。
+- 升级前请备份 `data/huangguo.db`。
+
 ## 2.2.0（2026-12-11）—— 后端分层：路由按域拆分
 
 本轮发布把 2.0.2 之后积压的三段一起发出去：2.0.3（进度止血）、2.1.0（轮询收口 +
 任务状态落库）、2.2.0（路由拆分）。从 2.0.2 直接升级会一次拿到全部修复。
 
-- **路由按域拆分（3 个域）**：新增 `app/api_routers/`，写真 21 个路由 +
-  三个修复任务子系统、字幕 12 个路由、任务/下载队列 9 个路由与 `/history`
-  整段搬出 `api.py`（2971 → 1969 行）；`ok/fail` 抽到 `app/api_common.py`。
+
+- **路由按域拆分（全部完成，20 个域）**：新增 `app/api_routers/`，写真 21 个路由 +
+  三个修复任务子系统、字幕 12、任务/下载队列 9 + `/history`、剧集 15、设置/文件浏览 7、
+  博主订阅/欧美影视 9、定时任务 6，以及系统聚合、重复项、更新、订阅、标签、扫描、
+  封面、NFO、Artwork、本地译名同步、缺图、标题翻译、播放各域，整段搬出 `api.py`
+  （2971 → 194 行，-93%）；`ok/fail` 抽到 `app/api_common.py`。
   路径、参数、返回结构、错误文案、线程名全部不变；子路由用运行时访问器取
-  `api.photos` / `api.subtitles` / `api.downloads`，测试里的
-  `mock.patch.object` 继续有效。471 条测试全绿，三组路由冒烟通过。
-- **OpenAPI 校验**：`app.openapi()` 119 条路径、无 method+path 重复；
-  `/api/photos/*`、`/api/subtitles*`、`/api/tasks*`、`/api/history`、
-  `/api/task-center` 均回归通过。
+  `api.photos` / `api.subtitles` / `api.downloads` / `api.scan` 等全局对象，
+  测试里的 `mock.patch.object` 继续有效。477 条测试全绿（新增路由清单与 GZip 策略契约），全部 GET 路由做 500 扫描。
+- **修复拆分过程中漏掉的 `/api/covers/backfill`**：2.2.0 开发中拆字幕时被连带删除，
+  已补回 `api_routers/covers.py` 并加进冒烟清单；未发布版本，无线上影响。
+- **大文件下载不再走 gzip**：新增 `SelectiveGZipMiddleware`，`/api/photos/{id}/pdf`
+  （PDF/CBZ）与 `/api/stream`（HLS 分片）直接透传。此前 11 MB 的写真 PDF 会被
+  level=9 压缩，NAS 上单次下载就能打满一个核，且 `Content-Length`/Range 失真。
+- **测试不再污染真实数据**：`tests/__init__.py` 在任何 `app.*` 导入前把
+  `HUANGGUO_DATA_DIR` / `HUANGGUO_DOWNLOAD_ROOT` 指到临时目录；测试统一用
+  `python -m unittest discover -s tests -t .`。此前跑测试会改真实 `jobs` 表、
+  写 `data/logs/app.log`。
+- **启动恢复移出构造器**：`PhotoManager.__init__` 不再 `mark_interrupted()` /
+  恢复队列，改由 lifespan `start_restored()` 执行。否则任何 import（测试、
+  OpenAPI 导出、工具脚本）都会把正在运行的任务标成中断，甚至在第二个进程里
+  启动上次的写真队列。
+- **任务中心过滤 idle 占位**：`jobs` 表里「还没跑过」的 4 条空任务不再出现在
+  「最近任务」，正常退出后不会挤掉真正的历史。
+- **健康检查写探测缓存 2 分钟**：Docker 每 30 秒打 `/api/health` 不再反复写
+  `.write_probe`，避免 NAS 硬盘无法休眠；失败不缓存，恢复后立即变绿。
+- **调小下载并发延迟生效**：有下载进行中时记下目标并发，新增 `dl-concurrency`
+  监视线程在队列空闲后自动重启 worker 池，不必等下次保存设置或重启。
+- **OpenAPI 校验**：`app.openapi()` 120 条路径 / 135 个操作、无 method+path 重复；
+  前端 `api()` 调用逐条比对 openapi，动态段之外无缺失。
 - **版本号单源继续生效**：`app/config.py:VERSION = "2.2.0"`，首页 `?v=` 与侧栏
   版本由 `/` 动态注入；两个 compose 标签同步到 2.2.0。
 - 升级前备份 `data/huangguo.db`；本版不新增迁移（`jobs` 表在 2.1.0 已建）。

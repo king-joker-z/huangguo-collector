@@ -142,7 +142,9 @@ class JobRegistry:
 
     def list(self, group: str = "", kind: str = "", limit: int = 50) -> list[dict]:
         limit = max(1, min(int(limit or 50), 200))
-        where: list[str] = []
+        # idle 只是「这个任务还没跑过」的占位，不该出现在「最近任务」里；
+        # 否则首次启动/每次正常退出都会留下 4 条空任务，把真正的历史挤掉。
+        where: list[str] = ["state<>'idle'"]
         params: list[Any] = []
         if group:
             where.append("group_name=?")
@@ -150,9 +152,7 @@ class JobRegistry:
         if kind:
             where.append("kind=?")
             params.append(str(kind))
-        sql = "SELECT * FROM jobs"
-        if where:
-            sql += " WHERE " + " AND ".join(where)
+        sql = "SELECT * FROM jobs WHERE " + " AND ".join(where)
         sql += " ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, updated_at DESC LIMIT ?"
         params.append(limit)
         return [self._row(row) for row in self.db.query(sql, params)]

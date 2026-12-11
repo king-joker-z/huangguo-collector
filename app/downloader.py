@@ -81,6 +81,9 @@ class DownloadManager:
         # D07 等磁盘的任务：按入队顺序暂存，空间恢复后按原顺序恢复排队。
         self._disk_waiting: list[int] = []
         self._disk_lock = threading.Lock()
+        # 磁盘分区隔离：单独一个看护线程按各任务所属分区复查剩余空间并恢复，
+        # 不再让 worker 卡在某个低盘分区里（旧实现会让一个满盘分区拖死整个池）。
+        self._disk_thread: threading.Thread | None = None
 
     # ------------------------------------------------------------------ lifecycle
     def start(self, count: int | None = None) -> None:
@@ -127,6 +130,11 @@ class DownloadManager:
             thread = threading.Thread(target=self._worker_loop, name=f"dl-{index + 1}", daemon=True)
             thread.start()
             self.workers.append(thread)
+        if not self._disk_thread or not self._disk_thread.is_alive():
+            self._disk_thread = threading.Thread(
+                target=self._disk_watch_loop, name="dl-disk-watch", daemon=True
+            )
+            self._disk_thread.start()
 
     @property
     def configured_workers(self) -> int:
@@ -457,12 +465,28 @@ class DownloadManager:
         logger.warning("下载任务等磁盘 task=%s：%s", task_id, note)
         return True
 
+    def _task_group(self, task: dict) -> str:
+        """任务所属分区的下载根（用于按分区判断磁盘）。"""
+        try:
+            drama = self.db.get_drama(int(task["drama_id"]))
+            if drama:
+                return module_group(str(dict(drama).get("module") or ""))
+        except Exception:
+            pass
+        return "duanju"
+
     def _restore_disk_waiting(self) -> None:
-        """空间恢复：把暂存的等磁盘任务按原顺序恢复为 queued 并重新入队。
-        只清除等磁盘的备注，原有错误保留。"""
+        """按各任务所属分区的磁盘状态恢复等磁盘任务（磁盘分区隔离）。
+
+        以前是所有暂存任务一起恢复：A 分区满了被暂存，结果 B 分区空闲时把 A 的
+        任务也放出来，然后又被暂存，反复抖动；worker 还会阻塞在 A 分区上拖死整池。
+        现在逐条看它自己分区的剩余空间，只有该分区恢复了才恢复该任务。
+        """
         with self._disk_lock:
             waiting = list(self._disk_waiting)
             self._disk_waiting.clear()
+        restore: list[int] = []
+        keep: list[int] = []
         for task_id in waiting:
             try:
                 task = self.db.get_task(task_id)
@@ -470,13 +494,31 @@ class DownloadManager:
                 continue
             if not task or str(task["state"] or "") != "waiting_disk":
                 continue
+            state, _free, _min = self._disk_guard(self._task_group(dict(task)))
+            if state != "ok":
+                keep.append(task_id)
+                continue
             error = str(task["error"] or "")
             if error.startswith(DISK_WAIT_PREFIX) or error.startswith(DISK_GUARD_FAIL_PREFIX):
                 error = ""
             self.db.update_task(task_id, state="queued", error=error)
             self.db.set_episode_state(int(task["drama_id"]), int(task["ep"]), "queued")
+            restore.append(task_id)
+            logger.info("磁盘恢复（%s），下载任务恢复排队 task=%s", self._task_group(dict(task)), task_id)
+        if keep:
+            with self._disk_lock:
+                # 保持原顺序：keep 在前，新加入的排在后面之前已在 waiting 的顺序不变。
+                self._disk_waiting = keep + self._disk_waiting
+        for task_id in restore:
             self.queue.put(task_id)
-            logger.info("磁盘恢复，下载任务恢复排队 task=%s", task_id)
+
+    def _disk_watch_loop(self) -> None:
+        """每 5 秒复查一次等磁盘任务；停机可打断。"""
+        while not self.stop_event.wait(5):
+            try:
+                self._restore_disk_waiting()
+            except Exception:
+                logger.debug("磁盘看护恢复任务失败", exc_info=True)
 
     def _wait_for_disk(self, drama_group: str) -> None:
         """等磁盘恢复：每 5 秒复查一次，可被停机打断；暂停期间也继续等，
@@ -497,6 +539,10 @@ class DownloadManager:
             try:
                 task_id = self._take_task(timeout=1.0)
             except queue.Empty:
+                try:
+                    self._restore_disk_waiting()
+                except Exception:
+                    logger.debug("空闲时恢复等磁盘任务失败", exc_info=True)
                 continue
             if self.stop_event.is_set():
                 break
@@ -522,9 +568,11 @@ class DownloadManager:
             if disk_state == "ok":
                 self._restore_disk_waiting()
             else:
+                # 只暂存本任务，不阻塞 worker：其它分区/盘的任务继续跑，
+                # 恢复交给 dl-disk-watch 按各分区复查（磁盘分区隔离）。
                 self._park_disk_waiting(task_id, disk_state, free_gb, min_free_gb)
                 self.queue.task_done()
-                self._wait_for_disk(drama_group)
+                self.stop_event.wait(0.2)
                 continue
             limit = self.site_limit
             registered = False
@@ -585,6 +633,7 @@ class DownloadManager:
             self.db.update_task(task_id, state="failed", error=message,
                                 finished_at=now_str(), speed=0)
             self.db.set_episode_state(int(task["drama_id"]), int(task["ep"]), "failed")
+            self.db.invalidate_stats()
         except Exception:
             logger.exception("标记下载任务失败时出错 task=%s", task_id)
 
@@ -940,7 +989,13 @@ class DownloadManager:
 
             stream_kwargs = {
                 "progress": seg_progress,
-                "should_cancel": lambda: task_id in self.canceled,
+                # 分片阶段也要能取消/暂停/停机：旧实现只看 canceled，导致
+                # 「暂停」和停机在 HLS 分片下载期间完全不生效。
+                "should_cancel": lambda: (
+                    task_id in self.canceled
+                    or task_id in self.paused_ids
+                    or self.stop_event.is_set()
+                ),
             }
             try:
                 if "max_speed_kbps" in inspect.signature(download_stream).parameters:
@@ -1190,6 +1245,8 @@ class DownloadManager:
             finished_at=now_str(),
             error=warning_text,
         )
+        # 让侧栏「已下载/更新」等统计尽快反映，一次写入 = 一次失效（后台低频重算）。
+        self.db.invalidate_stats()
 
         # 集封面：从刚下载的视频抽帧，写 -thumb.jpg
         try:

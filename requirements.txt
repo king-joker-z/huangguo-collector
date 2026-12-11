@@ -1,6 +1,8 @@
 fastapi>=0.115
 uvicorn[standard]>=0.30
 requests>=2.31
+# 测试用 FastAPI/Starlette TestClient（GZip 策略契约测试）；运行期不直接使用
+httpx>=0.27
 beautifulsoup4>=4.12
 lxml>=5.0
 Pillow>=10.0

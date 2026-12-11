@@ -128,7 +128,9 @@ class Progress:
             self.sub_done = max(0, self.sub_done)
             if self.sub_total is not None:
                 self.sub_done = min(self.sub_done, self.sub_total)
-        # 契约 2：分母是权威，分子不能超过它（失败单独计数）。
+        # 契约 2：分母是权威，分子不能超过它。done 是「真实成功数」，优先保留；
+        # failed 是附属计数，超出部分被钳掉。约束调用方：done 只能写成功数，
+        # 绝不能把「已处理」写进 done（否则真实失败会被这里钳成 0）。
         if self.total is not None:
             self.done = min(self.done, self.total)
             if self.done + self.failed > self.total:
@@ -162,6 +164,21 @@ class Progress:
         return _clamp_percent(done * 100 / self.sub_total)
 
     @property
+    def processed(self) -> int:
+        """已处理总数 = 成功 + 失败。进度条长度用它，明细用它俩分别展示。"""
+        total = self.done + self.failed
+        if self.total is not None:
+            total = min(total, self.total)
+        return max(0, total)
+
+    @property
+    def pending(self) -> int | None:
+        """剩余未处理数；None 表示总量未知。"""
+        if self.total is None:
+            return None
+        return max(0, self.total - self.processed)
+
+    @property
     def indeterminate(self) -> bool:
         return self.state in ACTIVE_STATES and self.percent is None
 
@@ -191,7 +208,11 @@ class Progress:
             indeterminate=self.indeterminate,
             terminal=self.terminal,
             tone=self.tone,
-            finished=self.state in (DONE, PARTIAL, ERROR),
+            processed=self.processed,
+            pending=self.pending,
+            # canceled 也是终态：前端按 finished 决定停止轮询，漏掉它会让
+            # 「已停止」的任务一直转圈（T7）。
+            finished=self.state in TERMINAL_STATES,
         )
         return data
 
