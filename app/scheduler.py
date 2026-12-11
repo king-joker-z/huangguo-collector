@@ -271,7 +271,9 @@ class Scheduler:
                         self.active_schedule_id = None
                 except Exception:
                     logger.exception("记录定时调度失败状态时出错")
-            self.stop_event.wait(15)
+            # B6：tick 周期 15s→60s。定时任务的精度是「分钟」，15 秒一轮纯属
+            # 空转：每轮要查 schedules、读扫描/写真忙状态、写心跳。
+            self.stop_event.wait(60)
 
     # ------------------------------------------------------- C03/C04：运行跟踪
     def _track(self, schedule_id: int, info: dict) -> None:
@@ -331,13 +333,30 @@ class Scheduler:
                 )
                 self._untrack(schedule_id)
 
+    def _enabled_schedules(self) -> list[dict]:
+        """B6：只取「启用」的定时任务。
+
+        没有任何启用项时（绝大多数时候），tick 会在这里直接返回，不再去读
+        扫描/写真忙状态、不再算时间、不再写心跳——省下的都是每个周期都在付的
+        固定开销。读列表失败时返回空列表（本轮跳过），不抛出中断循环。
+        """
+        try:
+            items = self.db.list_schedules()
+        except Exception:
+            logger.exception("读取定时调度列表失败")
+            return []
+        return [item for item in items if item.get("enabled")]
+
     def tick(self) -> None:
         self._finalize_tracked()
+        schedules = self._enabled_schedules()
+        if not schedules:
+            return
         now = datetime.now()
         # C02：扫描与写真是两条独立链路，互斥只按各自资源判断。
         scan_busy = bool(self.scan and self.scan.status().get("state") == "running")
         photo_busy = bool(self.photos and self.photos.busy())
-        for schedule in self.db.list_schedules():
+        for schedule in schedules:
             if not schedule.get("enabled"):
                 continue
             due = parse_datetime(schedule.get("next_run_at"))

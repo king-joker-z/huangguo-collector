@@ -600,19 +600,31 @@ def _landscape_poster(cover: Path, target: Path) -> bool:
         image = Image.open(cover).convert("RGB")
         ratio = max(600 / image.width, 900 / image.height)
         resized = image.resize(
-            (int(image.width * ratio) + 1, int(image.height * ratio) + 1), Image.LANCZOS
+            (int(image.width * ratio) + 1, int(image.height * ratio) + 1), Image.BICUBIC
         )
         left = (resized.width - 600) // 2
         top = (resized.height - 900) // 2
         canvas = resized.crop((left, top, left + 600, top + 900))
-        canvas = canvas.filter(ImageFilter.GaussianBlur(24))
+        # B9：原来直接在 600x900 上 GaussianBlur(24)，模糊半径大等于 1/4 边长，
+        # 是 Pillow 里最贵的一类卷积。先缩到 1/4（150x225）再 GaussianBlur(6)、
+        # 最后放大回来——模糊本身就是低通滤波，降采样后再模糊视觉上几乎一致，
+        # CPU 却降到 1/16 量级。
+        small = canvas.resize((max(1, 600 // 4), max(1, 900 // 4)), Image.BICUBIC)
+        small = small.filter(ImageFilter.GaussianBlur(6))
+        canvas = small.resize((600, 900), Image.BICUBIC)
         canvas = canvas.point(lambda value: int(value * 0.55))
         fit = image.copy()
-        fit.thumbnail((600, 900), Image.LANCZOS)
+        # B9：BICUBIC 足够，LANCZOS 在缩图上收益极小但更慢。
+        fit.thumbnail((600, 900), Image.BICUBIC)
         canvas.paste(fit, ((600 - fit.width) // 2, (900 - fit.height) // 2))
-        canvas.save(target, "JPEG", quality=86, optimize=True)
+        # B9：去掉 optimize——它要多做一遍 JPEG 最优 Huffman 表搜索，CPU 换来的
+        # 体积收益通常只有几个百分点。
+        canvas.save(target, "JPEG", quality=86)
         return True
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - 海报生成失败不能拖垮刮削
+        # B13：以前这里静默 return False，出图失败完全没痕迹，只能靠肉眼发现。
+        logger.warning("横版海报生成失败 cover=%s target=%s: %s: %s",
+                       cover, target, type(exc).__name__, exc)
         return False
 
 

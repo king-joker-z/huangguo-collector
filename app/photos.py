@@ -121,6 +121,11 @@ class PhotoManager:
         self.merge_active: set[int] = set()
         self.merge_worker: threading.Thread | None = None
         self.stop_event = threading.Event()
+        # B11：worker 级取消标志。pool.shutdown(wait=False) 之后线程池里已提交的
+        # 任务还会继续跑完，回调回来时这一代结果已经作废；靠这个标志让 worker
+        # 每轮循环都能立刻看到「该收工了」，进程退出时不再继续写库。
+        self._collect_cancelled = threading.Event()
+        self._merge_cancelled = threading.Event()
         self.scan_stop = threading.Event()
         self.tag_stop = threading.Event()
         self.scan_job = self._job("扫描写真分类")
@@ -260,6 +265,10 @@ class PhotoManager:
 
     def shutdown(self) -> None:
         """进程退出：停掉落库线程，并把当前快照最后一次写进库。"""
+        # B11：先把两个 worker 的取消标志打上，让它们下一轮循环就退出，
+        # 不要在进程收尾阶段继续提交任务/写库。
+        self._collect_cancelled.set()
+        self._merge_cancelled.set()
         self._registry_stop.set()
         thread = self._registry_thread
         if thread and thread.is_alive():
@@ -981,12 +990,18 @@ class PhotoManager:
     def _collect_worker(self) -> None:
         job = self.collect_job
         epoch = self._collect_epoch
-        set_workers = max(1, min(self.settings.get_int("photo_set_concurrency", 3, group="photo"), 6))
+        # B11：每代 worker 自己的一份取消标志（实例级 Event，换代时清空）。
+        cancelled = self._collect_cancelled
+        cancelled.clear()
+        set_workers = max(1, min(self.settings.get_int("photo_set_concurrency", 1, group="photo"), 6))
         futures = {}
         pool = ThreadPoolExecutor(max_workers=set_workers, thread_name_prefix="photo-set")
         stopped_early = False
         try:
             while True:
+                if cancelled.is_set():
+                    logger.info("写真采集 worker 收到取消标志，提前退出")
+                    break
                 with self.lock:
                     while (self.queue and len(futures) < set_workers
                            and not job.get("stopping") and self._collect_epoch == epoch):
@@ -1028,9 +1043,24 @@ class PhotoManager:
                         if self.worker is threading.current_thread():
                             self.worker = None
                         break
-                done, _ = wait(list(futures), timeout=0.5, return_when=FIRST_COMPLETED)
+                # B11：0.5s → 1.0s。这个 wait 只是「有结果就提前醒」的通知，
+                # 轮询周期拉长不影响响应性，但少一半空转唤醒。
+                done, _ = wait(list(futures), timeout=1.0, return_when=FIRST_COMPLETED)
+                stale = cancelled.is_set() or self._collect_epoch != epoch
                 for future in done:
                     set_id = futures.pop(future)
+                    if stale:
+                        # B11：这一代已作废（stop_collect 让代次 +1，或进程退出），
+                        # 迟到的结果直接丢弃：不写 job 计数，只把套图落回 partial
+                        # 等下一轮重新采集，避免旧代次污染新一轮统计。
+                        logger.debug("丢弃过期的写真采集结果 id=%s epoch=%s", set_id, epoch)
+                        try:
+                            self.store.update_set(
+                                set_id, state="partial", error="已停止，等待重新采集"
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("回写过期套图状态失败 id=%s: %s", set_id, exc)
+                        continue
                     try:
                         future.result()
                         with self.lock:
@@ -1058,6 +1088,9 @@ class PhotoManager:
                             job["current"] = self._collect_current_locked(job)
         finally:
             pool.shutdown(wait=False)
+            # B11：不等待线程池收尾，但立刻打上取消标志，让残留任务的结果和
+            # 后续循环都以「作废」身份处理。
+            cancelled.set()
             with self.lock:
                 if self.worker is threading.current_thread():
                     self.worker = None
@@ -1184,7 +1217,7 @@ class PhotoManager:
                 self.collect_job["current_total"] = len(images)
             self.collect_job["current"] = self._collect_current_locked(self.collect_job)
             self.collect_job["updated_at"] = now_str()
-        workers = max(1, min(self.settings.get_int("photo_workers", 4, group="photo"), 8))
+        workers = max(1, min(self.settings.get_int("photo_workers", 2, group="photo"), 8))
         failures: list[str] = []
 
         def fetch(item: dict) -> tuple[int, Path, int, str]:
@@ -1291,12 +1324,18 @@ class PhotoManager:
     def _merge_worker(self) -> None:
         job = self.merge_job
         epoch = self._merge_epoch
+        # B11：同采集 worker，每代自己的一份取消标志。
+        cancelled = self._merge_cancelled
+        cancelled.clear()
         workers = max(1, min(self.settings.get_int("photo_merge_concurrency", 1, group="photo"), 2))
         futures = {}
         pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="photo-pdf")
         stopped_early = False
         try:
             while True:
+                if cancelled.is_set():
+                    logger.info("写真合并 worker 收到取消标志，提前退出")
+                    break
                 with self.lock:
                     while (self.merge_queue and len(futures) < workers
                            and not job.get("stopping") and self._merge_epoch == epoch):
@@ -1331,9 +1370,21 @@ class PhotoManager:
                         if self.merge_worker is threading.current_thread():
                             self.merge_worker = None
                         break
-                done, _ = wait(list(futures), timeout=0.5, return_when=FIRST_COMPLETED)
+                # B11：0.5s → 1.0s，同上，减少空转唤醒。
+                done, _ = wait(list(futures), timeout=1.0, return_when=FIRST_COMPLETED)
+                stale = cancelled.is_set() or self._merge_epoch != epoch
                 for future in done:
                     set_id = futures.pop(future)
+                    if stale:
+                        # B11：过期回调直接丢弃（见采集 worker 同款说明）。
+                        logger.debug("丢弃过期的写真合并结果 id=%s epoch=%s", set_id, epoch)
+                        try:
+                            self.store.update_set(
+                                set_id, state="partial", error="已停止，等待重新合并"
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("回写过期套图合并状态失败 id=%s: %s", set_id, exc)
+                        continue
                     try:
                         future.result()
                         with self.lock:
@@ -1360,6 +1411,8 @@ class PhotoManager:
                             job["active"] = len(futures)
         finally:
             pool.shutdown(wait=False)
+            # B11：立刻打上取消标志，残留任务结果按作废处理。
+            cancelled.set()
             with self.lock:
                 if self.merge_worker is threading.current_thread():
                     self.merge_worker = None
@@ -1417,9 +1470,9 @@ class PhotoManager:
             self.merge_job["updated_at"] = now_str()
         parts = render_pages(
             ordered,
-            quality=self.settings.get_int("photo_pdf_quality", 82, group="photo"),
+            quality=self.settings.get_int("photo_pdf_quality", 70, group="photo"),
             dpi=self.settings.get_int("photo_pdf_dpi", 150, group="photo"),
-            workers=self.settings.get_int("photo_pdf_workers", 3, group="photo"),
+            workers=self.settings.get_int("photo_pdf_workers", 1, group="photo"),
             progress=self._merge_progress,
         )
         if self._merge_epoch != epoch:

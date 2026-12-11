@@ -372,8 +372,10 @@ class Scraper:
             image = Image.open(io.BytesIO(content))
             image.load()
             return image
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - 先按明文解，失败才走解密链路
+            # B13：图片解码是最常见的静默失败点，出图空白时完全没线索。
+            logger.debug("封面明文解码失败，尝试解密链路 bytes=%d: %s: %s",
+                         len(content), type(exc).__name__, exc)
         if not content or len(content) % 16:
             return None
         try:
@@ -385,7 +387,10 @@ class Scraper:
             image = Image.open(io.BytesIO(decrypted))
             image.load()
             return image
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            # B13：明文+解密都解不开才返回 None，调用方据此跳过该候选。
+            logger.warning("封面解密解码失败 bytes=%d: %s: %s",
+                           len(content), type(exc).__name__, exc)
             return None
 
     @staticmethod
@@ -456,14 +461,42 @@ class Scraper:
     def save_cover(self, site_id: str, cover_url: str) -> str:
         if not cover_url:
             return ""
+        target = COVERS_DIR / f"{site_id}.jpg"
+        # B8：封面已落盘且该剧记录的 cover_url 没变，说明远端图没换（本地文件
+        # mtime 也就不会变），直接跳过下载与重编码。刮削是批量跑的，省掉这几
+        # 万次 JPEG 重编码比省几毫秒 IO 有价值得多。
+        if target.exists() and target.stat().st_size > 0:
+            try:
+                row = self.db.query_one(
+                    "SELECT cover_url FROM dramas WHERE site_id=?", (str(site_id),)
+                )
+            except Exception as exc:  # noqa: BLE001 - 只做优化，查不到就当没缓存
+                logger.debug("save_cover 查询封面缓存失败 site=%s: %s", site_id, exc)
+                row = None
+            if row and (row["cover_url"] or "") == cover_url:
+                return str(target)
         content = self._fetch_image(cover_url)
-        image = self._decode_image(content) if content else None
+        # B8：这里不复用 _decode_image——它内部已经 load() 过，之后再 draft() 是
+        # 空操作。先自己 open+draft+load，才能让 JPEG 解码器直接按 1/2、1/4 抽样
+        # 输出；解不开（站点有加密图）再回退到带解密的 _decode_image。
+        image = None
+        if content:
+            try:
+                image = Image.open(io.BytesIO(content))
+                draft = getattr(image, "draft", None)
+                if draft is not None:
+                    image.draft("RGB", (600, 900))
+                image.load()
+            except Exception as exc:  # noqa: BLE001 - 加密/损坏图走解密回退
+                logger.debug("封面直解失败，回退解码链路 site=%s: %s", site_id, exc)
+                image = self._decode_image(content)
         if image is None:
             return ""
-        target = COVERS_DIR / f"{site_id}.jpg"
         try:
-            image = image.convert("RGB")
-            image.thumbnail((600, 900), Image.LANCZOS)
+            if image.mode != "RGB":
+                image = image.convert("RGB")
+            # B8：BICUBIC 与 LANCZOS 缩到 600x900 视觉差异可以忽略，CPU 少一截。
+            image.thumbnail((600, 900), Image.BICUBIC)
             image.save(target, "JPEG", quality=82, optimize=True)
         except Exception as exc:  # noqa: BLE001
             logger.warning("封面写入失败 site=%s target=%s：%s", site_id, target, exc)

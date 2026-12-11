@@ -14,6 +14,8 @@ from typing import Callable
 
 from PIL import Image, ImageOps
 
+from .heavy import heavy_slot
+
 A4_PORTRAIT = (595.28, 841.89)
 MARGIN = 18.0
 DPI = 150.0
@@ -106,21 +108,24 @@ def render_pages(image_paths: list[str | Path], quality: int = 82, dpi: int = 15
     # WebP 解码 + 缩放 + JPEG 编码都在 Pillow 的 C 层，线程可并行；
     # 单本内并行 2-4 页，比整本串行快 2-3 倍，且不会同时开多个 PDF 争 CPU。
     worker_count = max(1, min(int(workers or 1), 4, total))
-    if worker_count == 1:
-        for index, path in enumerate(paths):
-            parts[index] = render(index, path)
-            if progress:
-                progress(index + 1, total)
-    else:
-        done = 0
-        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="pdf-page") as pool:
-            futures = {pool.submit(render, index, path): index for index, path in enumerate(paths)}
-            for future in as_completed(futures):
-                index = futures[future]
-                parts[index] = future.result()
-                done += 1
+    # C3：整本渲染期间占一个全局重型名额。转码 / 语音识别同时在跑时在这里
+    # 排队，避免三件「一个就能吃满 CPU」的活叠起来把 NAS 拖死。
+    with heavy_slot():
+        if worker_count == 1:
+            for index, path in enumerate(paths):
+                parts[index] = render(index, path)
                 if progress:
-                    progress(done, total)
+                    progress(index + 1, total)
+        else:
+            done = 0
+            with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="pdf-page") as pool:
+                futures = {pool.submit(render, index, path): index for index, path in enumerate(paths)}
+                for future in as_completed(futures):
+                    index = futures[future]
+                    parts[index] = future.result()
+                    done += 1
+                    if progress:
+                        progress(done, total)
     if any(part is None for part in parts):
         raise ValueError("图片转 PDF 失败：存在未完成页面")
     return [part for part in parts if part is not None]

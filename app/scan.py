@@ -567,7 +567,7 @@ class ScanManager:
             message=f"「{label}」同步详情 0/{len(detail_ids)}",
         )
         workers = max(1, min(12, self.settings.get_int(
-            "scan_workers", 6, group=module_group(self.job.get("module") or "")
+            "scan_workers", 2, group=module_group(self.job.get("module") or "")
         )))
         for chunk in _chunks(detail_ids, 24):
             if self.cancel_event.is_set():

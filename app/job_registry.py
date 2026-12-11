@@ -71,10 +71,14 @@ class JobRegistry:
         # progress_from_job 重新推导，调用方传半成品也不会写进不一致的进度。
         data = progress_from_job(dict(progress or {})).to_dict()
         state = str(data.get("state") or "idle")
+        # B4：签名把「会落库的全部内容」都算进去（state + progress + message +
+        # payload）。只要和上次写进去的一模一样就直接短路，避免任务快照每轮
+        # 都做一次 INSERT..ON CONFLICT 把 NAS 上的 SQLite 写满。
+        payload_json = json.dumps(dict(payload or {}), ensure_ascii=False, sort_keys=True)
         signature = (
             state, data.get("phase"), data.get("done"), data.get("total"),
             data.get("failed"), data.get("percent"), data.get("message"),
-            data.get("finished_at"),
+            data.get("finished_at"), payload_json,
         )
         stamp = time.monotonic()
         with self.lock:
@@ -96,7 +100,7 @@ class JobRegistry:
                 (
                     kind, key, str(group or ""), str(title or "")[:200], state,
                     json.dumps(data, ensure_ascii=False),
-                    json.dumps(dict(payload or {}), ensure_ascii=False),
+                    payload_json,
                     now, now, finished,
                 ),
             )

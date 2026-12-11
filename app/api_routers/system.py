@@ -121,6 +121,17 @@ def _writable_probes() -> tuple[bool, bool]:
     return log_writable, cover_writable
 
 
+@router.get("/health/live")
+def health_live():
+    """极轻量存活探针：纯内存返回，不触盘、不查库。
+
+    Docker healthcheck 走这里（每 60 秒一次），避免为了「活着吗」去
+    `shutil.which`、`disk_usage` 与写探测文件；完整的 `/api/health` 仍保留
+    给前端诊断页使用。
+    """
+    return ok()
+
+
 @router.get("/health")
 def health(group: str = ""):
     settings = _settings()

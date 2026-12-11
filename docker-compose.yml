@@ -5,7 +5,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: jokermelove/huangguo-collector:2.2.1
+    image: jokermelove/huangguo-collector:2.3.0
     container_name: huangguo-collector
     restart: unless-stopped
     init: true
@@ -19,16 +19,41 @@ services:
       TZ: Asia/Shanghai
       HUANGGUO_DATA_DIR: /data
       HUANGGUO_DOWNLOAD_ROOT: /downloads
+      # A2：把 BLAS / OpenMP / 数值库的线程数钉在 2。numpy、ctranslate2
+      # (faster-whisper)、Pillow-SIMD 默认按核数开满线程，容器里再叠加任务级
+      # 并发，会出现几十个线程抢核：load 飙高而单任务反而更慢。
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      NUMEXPR_NUM_THREADS: "2"
+      # A3：uvicorn 的 --forwarded-allow-ips 默认值收敛到 127.0.0.1；
+      # 反向代理在别的容器/机器上时显式设置本变量。
+      HUANGGUO_FORWARDED_ALLOW_IPS: "${HUANGGUO_FORWARDED_ALLOW_IPS:-127.0.0.1}"
+      # D2：敏感设置（Cookie / API Key / 代理口令）加密密钥。默认不设置 =
+      # 与升级前一致按明文保存，已有数据不动；设置后启动时会先备份数据库，
+      # 再把明文记录幂等迁移成密文（失败自动回滚）。密钥一旦更换，旧密文解不开，
+      # 需要到设置页重新填写。
+      HUANGGUO_SECRET_KEY: "${HUANGGUO_SECRET_KEY:-}"
+      # D3：/api 写操作的可选 Bearer Token。默认留空 = 不鉴权（与升级前一致）；
+      # 设为非空后，外部脚本调用写接口必须带 Authorization: Bearer <token>。
+      HUANGGUO_API_TOKEN: "${HUANGGUO_API_TOKEN:-}"
     volumes:
       - ./data:/data
       - ./downloads:/downloads
     stop_grace_period: 30s
+    # A2：给容器加一层硬性资源上限，避免转码/ASR 并发把 NAS 整机拖死。
+    # cpus 是 compose 规范里的 CPU 配额字段（等价 docker run --cpus=3.0）；
+    # mem_limit 限制容器内存上限，二者都依赖宿主 cgroup 限额支持。
+    cpus: "3.0"
+    mem_limit: 3g
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/health', timeout=4)"]
-      interval: 30s
+      # A2：探针改打极轻量的 /api/health/live（纯内存返回），不再触发磁盘写入
+      # 探测，也不把聚合查询算进探针耗时；周期放宽到 60s 减少无谓唤醒。
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/health/live', timeout=4)"]
+      interval: 60s
       timeout: 5s
       retries: 3
-      start_period: 20s
+      start_period: 40s
 
 
 

@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 BACKUP_KEEP = 7
 BACKUP_HOUR = 4
 # 统计缓存：数据变更后才重算，且两次重算至少间隔这么久（避免高频轮询在 NAS 上打满核）。
-STATS_REFRESH_MIN_SECONDS = 6.0
+STATS_REFRESH_MIN_SECONDS = 30.0
 
 
 def _write_gated(method):
@@ -40,9 +40,13 @@ def _write_gated(method):
             return method(self, *args, **kwargs)
         if not self._write_lock.acquire(timeout=self.WRITE_WAIT_SECONDS):
             logger.warning(
-                "写入门闸等待超时：%s 继续执行（事务隔离降级）", method.__name__,
+                "写入门闸等待超时：%s 等待 %.1fs 未取得写锁，放弃本次写入",
+                method.__name__, self.WRITE_WAIT_SECONDS,
             )
-            return method(self, *args, **kwargs)
+            raise TimeoutError(
+                f"写入门闸等待超时：{method.__name__} 等待 "
+                f"{self.WRITE_WAIT_SECONDS:.1f}s 仍未取得写锁"
+            )
         try:
             return method(self, *args, **kwargs)
         finally:
@@ -439,6 +443,90 @@ def _credible_total(old_total: int, new_total: int, episode_count: int = 0) -> i
     return new_total
 
 
+class _ReadConnRegistry:
+    """C1：只读连接登记簿。
+
+    只读连接是线程局部的，但关闭必须能跨线程做：测试里常见的写法是
+    ``db.conn.close()`` 之后立刻删临时目录，而建过只读连接的线程（例如
+    统计刷新线程）可能早已跑完、连接还挂在 registry 里，Windows 下就会
+    因为文件占用删不掉。所以统一登记，主连接 close 时一并关掉。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # 连接与它自己的互斥锁成对登记：close_all 必须等「别的线程正在这条
+        # 连接上跑的语句」结束再关，否则边执行边 close 在 Windows 上会直接
+        # 把进程打成 STATUS_ACCESS_VIOLATION（实测统计刷新线程撞上关闭）。
+        self._conns: dict[sqlite3.Connection, threading.Lock] = {}
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def add(self, conn: sqlite3.Connection) -> bool:
+        """登记新连接；登记簿已关闭时返回 False（调用方负责关掉这条连接）。"""
+        with self._lock:
+            if self._closed:
+                return False
+            self._conns[conn] = threading.Lock()
+            return True
+
+    def lock_for(self, conn: sqlite3.Connection) -> threading.Lock | None:
+        """取这条连接的互斥锁（执行语句时必须持有）。"""
+        with self._lock:
+            return self._conns.get(conn)
+
+    def forget(self, conn: sqlite3.Connection) -> None:
+        with self._lock:
+            self._conns.pop(conn, None)
+
+    def close_all(self) -> None:
+        with self._lock:
+            self._closed = True
+            items = list(self._conns.items())
+            self._conns.clear()
+        for conn, conn_lock in items:
+            # 拿不到锁说明有语句正在跑：宁可不关（交给 GC）也不能并发 close。
+            if not conn_lock.acquire(timeout=5):
+                logger.warning("只读连接仍在使用，跳过强制关闭")
+                continue
+            try:
+                conn.close()
+            except Exception:  # 已关闭 / 状态异常，都不该影响主流程
+                pass
+            finally:
+                conn_lock.release()
+
+
+class _MainConnection(sqlite3.Connection):
+    """C1：主连接。``close()`` 时连带关闭所有只读连接。
+
+    运行时代码与测试都习惯直接 ``db.conn.close()``，只读连接必须跟着关，
+    否则文件句柄泄漏（Windows 下临时目录删不掉、备份重命名失败）。
+    """
+
+    read_registry: _ReadConnRegistry | None = None
+    db_lock = None
+
+    def close(self) -> None:
+        registry = getattr(self, "read_registry", None)
+        # 关主连接必须和「正在跑的查询」互斥：后台统计刷新线程用 self.lock 保护
+        # 主连接上的查询，直接 db.conn.close() 不拿这把锁的话，会出现边查边关，
+        # Windows 上直接是访问违例（faulthandler 实测）。RLock 可重入，
+        # Database.close() 持锁再进到这里不会自锁。
+        lock = getattr(self, "db_lock", None)
+        if lock is None:
+            if registry is not None:
+                registry.close_all()
+            super().close()
+            return
+        with lock:
+            if registry is not None:
+                registry.close_all()
+            super().close()
+
+
 class Database:
     def __init__(self, path=DB_PATH) -> None:
         self.lock = threading.RLock()
@@ -453,12 +541,27 @@ class Database:
         self._stats_built_epoch: dict[str, int] = {}
         self._stats_last_refresh: dict[str, float] = {}
         self._overview_refreshing = False
+        # 对外暴露库文件路径：HLS 签名密钥、敏感设置迁移备份都要按库所在目录定位。
+        self.path = str(path)
         try:
             path_obj = Path(path)
             self._overview_file = path_obj.parent / "cache" / "overview.json" if str(path_obj) != ":memory:" else None
+            self._stats_file = path_obj.parent / "cache" / "stats.json" if str(path_obj) != ":memory:" else None
         except (TypeError, ValueError):
             self._overview_file = None
-        self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=60)
+            self._stats_file = None
+        # C1：只读连接。单连接 + 单把 lock 的写法让读也被串行化，WAL 的并发读优势
+        # 完全没用上（一个慢聚合查询就能把所有页面请求堵住）。这里给读路径开
+        # 线程局部的只读连接：``mode=ro`` 保证写不进去，``query_only=1`` 双保险。
+        # 内存库（:memory:）没有可共享的文件，直接不启用。
+        self._read_uri = self._make_readonly_uri(path)
+        self._read_local = threading.local()
+        self._read_registry = _ReadConnRegistry()
+        self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=60,
+                                    factory=_MainConnection)
+        self.conn.read_registry = self._read_registry
+        # 让主连接 close 时能等到在跑的查询结束，见 _MainConnection.close。
+        self.conn.db_lock = self.lock
         self.conn.row_factory = sqlite3.Row
         self._txn_depth = 0
         # A06：事务深度是线程局部的（每个线程自己的嵌套层数），事务是否
@@ -608,6 +711,8 @@ class Database:
             self.conn.commit()
             self.resolve_all_duplicates()
         self._load_overview_snapshot()
+        # C2：再把上次的统计快照读回缓存，首屏不必等全量重算。
+        self._load_stats_snapshot()
 
     # ------------------------------------------------------- A01 迁移：site_id 按来源唯一
     def _migrate_site_id_unique(self) -> dict:
@@ -762,6 +867,11 @@ class Database:
         停线程时，之后再有查询仍会因连接已关而报错，但不会段错误。
         """
         with self.lock:
+            # C1：只读连接是线程局部的，必须在这里一并关掉，否则句柄泄漏。
+            try:
+                self._read_registry.close_all()
+            except Exception:
+                pass
             try:
                 self.conn.close()
             except Exception:
@@ -773,19 +883,22 @@ class Database:
         """写者门闸（D1）：事务进行中时，其它线程的单条写必须等待。
 
         同线程在 ``transaction()`` 内部写时直接重入，不重复加锁。
-        等待超过 ``WRITE_WAIT_SECONDS`` 说明出现了跨线程依赖，记录告警后
-        放行——隔离性降级好过把整个服务卡死（告警会进日志面板）。
+        等待超过 ``WRITE_WAIT_SECONDS`` 说明出现了跨线程依赖：以前会「告警后
+        放行」，让这条写并进别人的事务里（对方一回滚就静默丢数据，且会让
+        SQLite 读锁长时间堆积）。现在改为抛 ``TimeoutError``，把问题暴露成
+        可见的错误，而不是用一致性换可用性。
         """
         if self._txn_depth_local():
             yield
             return
         if not self._write_lock.acquire(timeout=self.WRITE_WAIT_SECONDS):
             logger.warning(
-                "等待数据库写入门闸超过 %.0fs，本次写操作放行（事务隔离降级）",
+                "等待数据库写入门闸超过 %.0fs，放弃本次写操作（不再降级放行）",
                 self.WRITE_WAIT_SECONDS,
             )
-            yield
-            return
+            raise TimeoutError(
+                f"等待数据库写入门闸超过 {self.WRITE_WAIT_SECONDS:.1f}s，未执行本次写操作"
+            )
         try:
             yield
         finally:
@@ -796,11 +909,35 @@ class Database:
         with self._write_turn():
             with self.lock:
                 cur = self.conn.execute(sql, tuple(params))
+                self._txn_checkpoint()
                 self._commit()
                 return cur
 
     def _txn_depth_local(self) -> int:
         return int(getattr(self._txn_local, "depth", 0) or 0)
+
+    def _txn_checkpoint(self) -> None:
+        """C4：长事务按小批提交，避免整段持写锁把写路径堵死。
+
+        只有调用方显式用 ``transaction(batch_size=N)`` 时才生效；默认事务仍
+        是「退出时一次提交、异常整段回滚」，语义完全不变。
+
+        注意代价：批提交后，之前批次的数据已经落盘，中途异常只回滚当前这一
+        批。所以只能在「每条写互不依赖、失败重跑幂等」的批量场景用（例如
+        字幕批量入队），需要整段原子性的场景（每页卡片入库）绝不能开。
+        """
+        limit = int(getattr(self._txn_local, "batch", 0) or 0)
+        if not limit or self._txn_depth_local() != 1:
+            return
+        count = int(getattr(self._txn_local, "writes", 0) or 0) + 1
+        self._txn_local.writes = count
+        if count % limit:
+            return
+        with self.lock:
+            try:
+                self.conn.commit()
+            except sqlite3.DatabaseError as exc:
+                logger.warning("长事务批提交失败（下一批继续尝试）：%s", exc)
 
     def _commit(self) -> None:
         """批量事务内不逐条提交，退出 transaction() 时一次性提交。
@@ -824,8 +961,15 @@ class Database:
             self._write_lock.release()
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, batch_size: int = 0):
         """把一批写操作包进一个事务：扫描入库每页几百条 UPDATE 不再逐条提交。
+
+        C4：``batch_size`` 为 0（默认）时行为与以前完全一致——退出时一次提交、
+        异常整段回滚。传了 ``batch_size`` 则是「长事务小批提交」：每写满
+        ``batch_size`` 条就提交一次，避免几千条的一整段一直占着写者门闸
+        （旧实现里几千条字幕入队会持锁十几秒，期间所有写操作都在排队）。
+        这种模式下前面已提交的批次是持久的，中途异常只回滚当前批，因此只
+        用于条目互不依赖的批量插入。
 
         D1：``yield`` 期间整段持有写者门闸 ``_write_lock``（读不拿它）。
         其它线程的 ``transaction()``、单条 ``execute``、以及所有直接写库的
@@ -849,6 +993,8 @@ class Database:
             with self._txn_state_lock:
                 self._txn_active += 1
             self._txn_local.depth = 1
+            self._txn_local.batch = max(0, int(batch_size or 0))
+            self._txn_local.writes = 0
             try:
                 yield
             except BaseException:
@@ -863,16 +1009,126 @@ class Database:
                     self.conn.commit()
             finally:
                 self._txn_local.depth = 0
+                self._txn_local.batch = 0
+                self._txn_local.writes = 0
                 with self._txn_state_lock:
                     self._txn_active -= 1
 
+    @staticmethod
+    def _make_readonly_uri(path) -> str | None:
+        """C1：把库文件路径转成 ``file:...?mode=ro`` 的只读 URI。
+
+        返回 None 表示无法/不需要只读连接（内存库、路径异常）。
+        """
+        text = str(path)
+        if not text or text == ":memory:" or text.startswith("file:"):
+            return None
+        try:
+            posix = Path(text).absolute().as_posix()
+        except (TypeError, ValueError, OSError):
+            return None
+        # 显式 mode=ro：即使上层的 query_only 判断被绕过，文件级也只允许读。
+        # Windows 下 URI 形如 file:D:/data/app.db?mode=ro，SQLite 直接认这种写法。
+        return "file:" + posix + "?mode=ro"
+
+    def _read_conn(self) -> sqlite3.Connection | None:
+        """C1：取本线程的只读连接（懒建；不可用时返回 None 表示回退主连接）。"""
+        if self._read_uri is None or self._read_registry.closed:
+            return None
+        conn = getattr(self._read_local, "conn", None)
+        if conn is not None:
+            return conn
+        try:
+            conn = sqlite3.connect(self._read_uri, uri=True, timeout=5,
+                                   check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            # query_only 是双保险：即使某条语句意外带了写，也会被拒绝而不是
+            # 写进另一个连接的事务里。
+            conn.execute("PRAGMA query_only=1")
+            conn.execute("PRAGMA busy_timeout=5000")
+        except sqlite3.Error as exc:
+            # 打不开（例如网络盘不支持 WAL 共享内存）就永久关掉这条优化路径：
+            # 宁可慢一点，也不能因为优化让功能坏掉。
+            logger.warning("只读连接不可用，读操作全部回退主连接：%s", exc)
+            self._read_uri = None
+            return None
+        if not self._read_registry.add(conn):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return None
+        self._read_local.conn = conn
+        self._read_local.lock = self._read_registry.lock_for(conn)
+        return conn
+
+    def _readonly_sql_ok(self, sql: str) -> bool:
+        """C1：判断这条读能否走只读连接（不能判准就一律回退主连接）。
+
+        只读连接是**另一条连接**，它看不到主连接的私有状态，因此以下情况
+        必须回退，否则会改变事务可见性语义或直接报 no such table：
+
+        - 本线程正在事务中：事务内的读必须看到自己未提交的写；
+        - 其它线程正在事务中：旧实现是单连接，这些读本来就能看到未提交数据，
+          改走只读连接会从「看得到」静默变成「看不到」；
+        - PRAGMA：本来就该读主连接的实际配置；
+        - 临时表 / 临时视图（``scoped_*`` 分区视图只在主连接上创建）；
+        - 非纯读语句（只放行 SELECT / WITH 开头的查询）。
+        """
+        if self._read_uri is None or self._read_registry.closed:
+            return False
+        if self._txn_depth_local() or self._txn_active:
+            return False
+        text = sql.lstrip()
+        if not text[:6].upper().startswith(("SELECT", "WITH")):
+            return False
+        upper = text.upper()
+        if "PRAGMA" in upper or "SQLITE_TEMP_MASTER" in upper or "TEMP." in upper:
+            return False
+        for name in self._scope_views:  # 分区临时视图只在主连接上
+            if name in text:
+                return False
+        return True
+
+    def _read_fetch(self, sql: str, params, one: bool):
+        """C1：读路径统一入口。返回 (rows, ok)；ok=False 时调用方回退主连接。"""
+        if not self._readonly_sql_ok(sql):
+            return None, False
+        conn = self._read_conn()
+        if conn is None:
+            return None, False
+        # 执行期间必须持有这条连接的锁：主连接 close 时会在同一个锁上等语句
+        # 结束再关，避免「边跑边关」把进程打崩。
+        conn_lock = getattr(self._read_local, "lock", None)
+        if conn_lock is None:
+            return None, False
+        try:
+            with conn_lock:
+                cur = conn.execute(sql, tuple(params))
+                return (cur.fetchone() if one else list(cur.fetchall())), True
+        except sqlite3.Error as exc:
+            # 只读连接上看不到的对象（如判定逻辑没覆盖到的临时对象）不应该变成
+            # 用户可见的失败：记日志后回退主连接再试一次，语义与旧实现一致。
+            logger.debug("只读连接执行失败，回退主连接：%s", exc)
+            return None, False
+
     def query(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
+        # 参数先固化成元组：只读连接失败时要拿同一份参数回主连接重试，
+        # 否则传进来的生成器已被第一次执行消耗，重试会变成「无参数」查询。
+        args = tuple(params or ())
+        rows, ok = self._read_fetch(sql, args, False)
+        if ok:
+            return rows
         with self.lock:
-            return list(self.conn.execute(sql, tuple(params)).fetchall())
+            return list(self.conn.execute(sql, args).fetchall())
 
     def query_one(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Row | None:
+        args = tuple(params or ())
+        row, ok = self._read_fetch(sql, args, True)
+        if ok:
+            return row
         with self.lock:
-            return self.conn.execute(sql, tuple(params)).fetchone()
+            return self.conn.execute(sql, args).fetchone()
 
     # --------------------------------------------------------------- settings
     def backup(self, keep: int = BACKUP_KEEP) -> Path | None:
@@ -3159,8 +3415,10 @@ class Database:
             tmp = self._overview_file.with_suffix(".tmp")
             tmp.write_text(json.dumps({"saved_at": time.time(), "data": data}, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self._overview_file)
-        except OSError:
-            pass
+        except OSError as exc:
+            # B13：概览快照写不进去以前完全静默，重启后会「莫名慢一拍」却查不到
+            # 原因，这里至少留一条 warning。
+            logger.warning("写入首页概览快照失败 path=%s: %s", self._overview_file, exc)
 
     def _refresh_overview_async(self) -> None:
         with self._stats_lock:
@@ -3188,6 +3446,53 @@ class Database:
                 return
             age = max(0.0, time.time() - saved_at)
             self._stats_cache["__overview__"] = (time.monotonic() - age, data)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _store_stats_snapshot(self, cache_key: str, data: dict) -> None:
+        """C2：统计快照落盘（默认分区的全量统计）。
+
+        启动后第一次算统计要扫 dramas / episodes / tasks 几十万行，NAS 上首页
+        会转很久；落一份快照，下次启动能先把上次的结果直接回显，再后台重算。
+        只存默认分区 ``*``：分区分组统计随筛选变化，存了也用不上。
+        """
+        if cache_key != "*" or not self._stats_file:
+            return
+        try:
+            self._stats_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._stats_file.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"saved_at": time.time(), "cache_key": cache_key, "data": data},
+                           ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp.replace(self._stats_file)
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning("写入统计快照失败 path=%s: %s", self._stats_file, exc)
+
+    def _load_stats_snapshot(self) -> None:
+        """C2：启动时把统计快照塞回缓存，首屏直接可用。
+
+        快照只当作「上一次的可用结果」：``built_epoch`` 故意设成 -1，与当前
+        epoch 不等，因此下次 ``stats()`` 一定会安排一次后台重算（不阻塞首屏），
+        不会让过期快照一直冒充当前数据。
+        """
+        if not self._stats_file or not self._stats_file.is_file():
+            return
+        try:
+            raw = json.loads(self._stats_file.read_text(encoding="utf-8"))
+            data = raw.get("data")
+            saved_at = float(raw.get("saved_at") or 0)
+            key = str(raw.get("cache_key") or "*")
+            if not isinstance(data, dict) or key != "*":
+                return
+            age = max(0.0, time.time() - saved_at)
+            now_mono = time.monotonic()
+            with self._stats_lock:
+                self._stats_cache[key] = (now_mono - age, data)
+                self._stats_built_epoch[key] = -1
+                # 允许立刻起后台刷新（否则要白等 STATS_REFRESH_MIN_SECONDS）。
+                self._stats_last_refresh[key] = now_mono - STATS_REFRESH_MIN_SECONDS
         except (OSError, ValueError, TypeError):
             pass
 
@@ -3393,6 +3698,8 @@ class Database:
         with self._stats_lock:
             self._stats_cache[cache_key] = (now_mono, copy.deepcopy(result))
             self._stats_built_epoch[cache_key] = compute_epoch
+        # C2：落一份快照，供下次启动首屏直接回显（写盘失败只记 warning）。
+        self._store_stats_snapshot(cache_key, result)
         return result
 
     def _has_active_tasks(self) -> bool:
@@ -3414,6 +3721,10 @@ class Database:
         def refresh() -> None:
             try:
                 self.stats(ttl=0, group=group, include_groups=include_groups)
+            except sqlite3.ProgrammingError:
+                # 库已经关了（进程退出 / 测试 tearDown）才会走到这里：这不是错误，
+                # 只是没必要再把异常抛到线程栈上刷屏。
+                pass
             finally:
                 with self._stats_lock:
                     self._stats_refreshing.discard(cache_key)
@@ -3448,15 +3759,19 @@ class Database:
         return True
 
     def enqueue_subtitle_jobs(self, items: list[tuple[int, int, str]]) -> int:
-        """批量入队：一个事务内完成，几千条也只提交一次。
+        """批量入队：分小批提交，几千条也不会长时间占着写者门闸。
 
-        单条 enqueue_subtitle_job 每条都要 commit 一次，几千条在 NAS 上会跑到超时。
+        单条 enqueue_subtitle_job 每条都要 commit 一次，几千条在 NAS 上会跑到超时；
+        而整段一个事务又会让写锁被占十几秒（期间所有写操作排队，页面卡住）。
+        C4：折中为每 50 条提交一次——条目之间互不依赖，重复入队由 SQL 的
+        ``WHERE state NOT IN ('queued','running')`` 保证幂等，所以中途失败只
+        损失当前未提交的那一批，重跑即可。
         """
         if not items:
             return 0
         ts = now_str()
         queued = 0
-        with self.transaction():
+        with self.transaction(batch_size=50):
             for drama_id, ep, video_path in items:
                 # 走 self.execute：事务内它是重入的，但会拿 self.lock 与读操作串行，
                 # 避免两个线程同时驱动同一个 sqlite3.Connection。

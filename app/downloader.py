@@ -16,12 +16,20 @@ from . import nfo
 from .config import COVERS_DIR, SITE_BASE, TMP_DIR, module_group
 from .db import Database, now_str
 from .groupctx import reset_group, set_group
+from .heavy import acquire_heavy, release_heavy
 from .scraper import ScrapeError, Scraper
 from .settings import Settings
 
 QUALITY_LABEL = {"hevc": "1080P HEVC", "h264": "1080P H264", "720p": "720P 压缩"}
 logger = logging.getLogger(__name__)
 CREATE_NO_WINDOW = 0x08000000
+
+# B7：转码全局闸门。一条 1080p libx264 就能吃满核数，两个任务同时转码会让
+# NAS 直接卡死（还拖累同一时刻的扫描/刮削）。这里把「真正的转码」串行化；
+# copy 直通与分段合并不占锁，所以正常下载的吞吐不受影响。
+_TRANSCODE_SEM = threading.Semaphore(1)
+# B7：连续失败熔断阈值（retry_failed 用）。整批失败时无限重试只会反复烧 CPU。
+RETRY_CIRCUIT_THRESHOLD = 20
 
 
 class CanceledError(RuntimeError):
@@ -84,6 +92,8 @@ class DownloadManager:
         # 磁盘分区隔离：单独一个看护线程按各任务所属分区复查剩余空间并恢复，
         # 不再让 worker 卡在某个低盘分区里（旧实现会让一个满盘分区拖死整个池）。
         self._disk_thread: threading.Thread | None = None
+        # B7：连续失败计数（任一次成功即清零），供 retry_failed 做熔断判断。
+        self._consecutive_failures = 0
 
     # ------------------------------------------------------------------ lifecycle
     def start(self, count: int | None = None) -> None:
@@ -140,7 +150,7 @@ class DownloadManager:
     def configured_workers(self) -> int:
         # H06：下载线程池是全局的，取全局并发设置，不要取所有分区的最大值
         #（否则在一个分区调小不起作用）。
-        return max(1, min(self.MAX_WORKERS, self.settings.get_scoped_int("concurrency", 2, group="")))
+        return max(1, min(self.MAX_WORKERS, self.settings.get_scoped_int("concurrency", 1, group="")))
 
     @property
     def site_limit(self) -> int:
@@ -160,10 +170,8 @@ class DownloadManager:
         with self.source_cond:
             self.source_cond.notify_all()
         for proc in list(self.procs.values()):
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            # B7：统一走 _kill_proc，停服务时也要 wait 回收子进程并关管道。
+            self._kill_proc(proc)
 
     def pause(self) -> None:
         self.paused.set()
@@ -315,10 +323,8 @@ class DownloadManager:
         with self.lock:
             proc = self.procs.get(task_id)
         if proc:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            # B7：统一走 _kill_proc（kill 后 wait 回收 + 关管道）。
+            self._kill_proc(proc)
         # 立刻落库：worker 可能正卡在详情采集 / 分片下载（没有 ffmpeg 进程），
         # 只加内存标记的话界面上还会一直显示「下载中」，看着就是取消无效。
         self.db.update_task(task_id, state="canceled", finished_at=now_str(), speed=0)
@@ -339,10 +345,8 @@ class DownloadManager:
         with self.lock:
             proc = self.procs.get(task_id)
         if proc:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            # B7：统一走 _kill_proc（kill 后 wait 回收 + 关管道）。
+            self._kill_proc(proc)
         self.db.update_task(task_id, state="paused", finished_at=now_str(), speed=0)
         self.db.set_episode_state(int(task["drama_id"]), int(task["ep"]), "pending")
         logger.info("下载任务已暂停 task=%s（原状态 %s）", task_id, state)
@@ -384,18 +388,42 @@ class DownloadManager:
         )
         return sum(1 for row in rows if self.cancel(int(row["id"])))
 
-    def retry_failed(self, group: str = "") -> dict:
-        """把所有 failed 任务重新入队，保留原任务画质。"""
+    def retry_failed(self, group: str = "", limit: int = 50) -> dict:
+        """把所有 failed 任务重新入队，保留原任务画质。
+
+        B7：加两道限制，避免「一键重试」把 CPU 拉满：
+        - 单次最多入队 limit 条（默认 50），剩下的留在 failed 里下一轮再重试；
+        - 熔断：本进程内连续失败已达 RETRY_CIRCUIT_THRESHOLD 次时拒绝入队，
+          因为此时多半是站点/网络整体不可用，全量重试只会反复重算重试队列。
+        """
+        with self.lock:
+            streak = self._consecutive_failures
+        if streak >= RETRY_CIRCUIT_THRESHOLD:
+            logger.warning(
+                "重试已熔断：连续失败 %s 次（阈值 %s），暂不入队。"
+                "请先确认站点/网络恢复再重试。",
+                streak, RETRY_CIRCUIT_THRESHOLD,
+            )
+            return {"queued": 0, "skipped": 0, "tripped": True, "failed_streak": streak}
+        try:
+            limit = max(0, int(limit))
+        except (TypeError, ValueError):
+            limit = 50
+        if limit <= 0:
+            return {"queued": 0, "skipped": 0, "tripped": False, "failed_streak": streak}
         if group:
             table = self.db.scope_table(group)
             rows = self.db.query(
                 f"SELECT t.drama_id,t.ep,t.quality FROM tasks t "
                 f"JOIN {table} d ON d.id=t.drama_id "
-                "WHERE t.state='failed' ORDER BY t.id"
+                "WHERE t.state='failed' ORDER BY t.id LIMIT ?",
+                (limit,),
             )
         else:
             rows = self.db.query(
-                "SELECT drama_id,ep,quality FROM tasks WHERE state='failed' ORDER BY id"
+                "SELECT drama_id,ep,quality FROM tasks WHERE state='failed' "
+                "ORDER BY id LIMIT ?",
+                (limit,),
             )
         queued = skipped = 0
         for row in rows:
@@ -412,7 +440,51 @@ class DownloadManager:
             self.db.set_episode_state(int(row["drama_id"]), int(row["ep"]), "queued")
             self.queue.put(task_id)
             queued += 1
-        return {"queued": queued, "skipped": skipped}
+        return {
+            "queued": queued, "skipped": skipped,
+            "tripped": False, "failed_streak": streak, "limit": limit,
+        }
+
+    # ------------------------------------------------------------------ 子进程收尾
+    @staticmethod
+    def _kill_proc(proc) -> None:
+        """B7：结束 ffmpeg 子进程的统一样式。
+
+        旧实现只 kill() 就 pass，既不 wait 也不关管道：Windows 上会留下僵尸
+        条目、Linux 上留僵尸进程，管道 fd 也要等 GC 才释放。长跑服务里这类
+        泄漏会累积成「句柄数涨、内存涨」。
+        """
+        try:
+            proc.kill()
+        except Exception as exc:  # 进程已退出时 kill 会抛，不算错误
+            logger.debug("kill ffmpeg 失败（可能已退出）: %s", exc)
+        try:
+            proc.wait(timeout=5)
+        except Exception as exc:
+            logger.warning("等待 ffmpeg 退出超时: %s", exc)
+        for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if stream is None:
+                continue
+            try:
+                stream.close()
+            except Exception as exc:
+                logger.debug("关闭 ffmpeg 管道失败: %s", exc)
+
+    def _acquire_transcode_gate(self, needed: bool, task_id: int,
+                                generation: int | None) -> bool:
+        """B7：转码前排队拿全局闸门。
+
+        返回 True 表示本次持锁，调用方必须在 finally 里 release。等待期间每秒
+        探一次，任务换代/被取消/服务停止都能立刻退出排队，不会出现「点了停止
+        却卡在 semaphore 上直到前一个转码结束」。
+        """
+        if not needed:
+            return False
+        while not _TRANSCODE_SEM.acquire(timeout=1.0):
+            if (not self._is_current_generation(task_id, generation)
+                    or self._is_stopped(task_id)):
+                raise CanceledError()
+        return True
 
     def _take_task(self, timeout: float = 1.0) -> int:
         """按 priority 取任务：每次取队头时，在当前队列里按 (priority DESC, id ASC) 挑最优的。
@@ -791,6 +863,9 @@ class DownloadManager:
 
         quality = task["quality"] or self.settings.get("quality", "hevc")
         last_error = ""
+        # B7：转码兜底收敛用的两个状态：本代里 copy 连败次数、本代是否已经转过码。
+        copy_failures = 0
+        transcoded_this_run = False
         for attempt in range(1, 5):
             # D01：旧代次到这里就停，不再下载、不再写库。
             if not self._is_current_generation(task_id, generation):
@@ -798,9 +873,18 @@ class DownloadManager:
             if self._is_stopped(task_id) or self.stop_event.is_set():
                 self._finish_stopped(task_id, drama, episode, generation)
                 return
+            if attempt == 4:
+                # B7：以前第 4 次还会跑一次「无音轨 + 转码」的极端降级，收益极低
+                # 却要独占转码闸门几十秒；现在直接判失败，把错误留给用户看。
+                logger.warning(
+                    "task=%s 已失败 3 次，不再做无音轨/转码极端降级，直接判定失败",
+                    task_id,
+                )
+                break
             # HEVC 原画在部分 ffmpeg/容器环境可能不兼容；第二次起自动回退 H264。
             attempt_quality = "h264" if quality == "hevc" and attempt >= 2 else quality
-            transcode_video = attempt >= 3
+            # B7：只有「copy 已连续失败 2 次且本代还没转过码」才允许转一次码。
+            transcode_video = copy_failures >= 2 and not transcoded_this_run
             include_audio = attempt < 4
             try:
                 warning = self._download_once(
@@ -810,6 +894,11 @@ class DownloadManager:
                     deep_probe=attempt >= 2,
                     generation=generation,
                 )
+                # B7：成功即清零熔断计数。
+                with self.lock:
+                    self._consecutive_failures = 0
+                if transcode_video:
+                    transcoded_this_run = True
                 if self._is_stopped(task_id) and self._is_current_generation(task_id, generation):
                     # 取消来得太晚：成品已经落盘，就当成功收尾，别把分集状态改回 pending
                     logger.info("取消晚于写入完成，保留成品 task=%s", task_id)
@@ -835,15 +924,29 @@ class DownloadManager:
                 note = "（已回退 H264）" if attempt_quality != quality else ""
                 if transcode_video:
                     note += "（视频转码兜底）"
+                    transcoded_this_run = True
+                else:
+                    # 只有 copy 直通失败才累加，转码失败不该再触发转码兜底。
+                    copy_failures += 1
                 if not include_audio:
                     note += "（无音轨兜底）"
                 self.db.update_task(task_id, error=f"第{attempt}次失败{note}: {last_error}")
                 self.db.set_episode_state(int(drama["id"]), int(episode["ep"]), "queued")
                 if attempt < 3:
-                    time.sleep(2 * attempt)
+                    # B7：指数退避 5/10 秒（上限 60）。固定 2*attempt 秒在站点
+                    # 限流时几乎等于立即重试，会把限流窗口一直撑着。
+                    delay = min(60.0, 5 * (2 ** (attempt - 1)))
+                    # 退避期间可被停止/取消打断，避免停服务要等满退避。
+                    self.stop_event.wait(delay)
+                    if self._is_stopped(task_id):
+                        self._finish_stopped(task_id, drama, episode, generation)
+                        return
         # D01：全部尝试失败后落 failed 之前也要确认还是本代，否则新一代会被误判失败。
         if not self._is_current_generation(task_id, generation):
             return
+        # B7：熔断计数（连续失败累加，成功在 _process_drama 里清零）。
+        with self.lock:
+            self._consecutive_failures += 1
         self.db.update_task(
             task_id, state="failed", error=last_error[-500:], finished_at=now_str(), speed=0
         )
@@ -1001,8 +1104,11 @@ class DownloadManager:
                 if "max_speed_kbps" in inspect.signature(download_stream).parameters:
                     stream_kwargs["max_speed_kbps"] = int(
                         self.settings.get_float("max_speed_mbps", 0) * 1024)
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                # B13：限速配置写错时以前静默失效（用户以为限速了其实没限），
+                # 这里给一条 warning。
+                logger.warning("读取限速配置失败，本次不限速: %s: %s",
+                               type(exc).__name__, exc)
             seg_info = download_stream(
                 payload, str(drama["site_id"]), int(episode["ep"]), quality,
                 seg_dir, **stream_kwargs,
@@ -1067,9 +1173,13 @@ class DownloadManager:
             if quality == "720p":
                 cmd += [
                     "-vf", "scale=-2:720",
+                    # B7：显式限线程，否则 libx264 默认按核数起线程，NAS 上直接打满。
+                    "-threads", "2",
+                    "-filter_threads", "1",
                     "-c:v", "libx264",
                     "-preset", "veryfast",
                     "-crf", "23",
+                    "-x264-params", "threads=2:lookahead_threads=1",
                 ]
                 if include_audio:
                     cmd += ["-c:a", "aac", "-b:a", "128k"]
@@ -1084,6 +1194,10 @@ class DownloadManager:
                         "-preset", "veryfast",
                         "-crf", "20",
                         "-pix_fmt", "yuv420p",
+                        # B7：同上，转码线程数固定 2，避免独占全部核心。
+                        "-threads", "2",
+                        "-filter_threads", "1",
+                        "-x264-params", "threads=2:lookahead_threads=1",
                     ]
                 else:
                     # 视频原样复制；音频统一转 AAC，避开 ADTS/AAC 头不兼容导致
@@ -1110,17 +1224,37 @@ class DownloadManager:
         prev_time = started
         last_db = 0.0
         error_lines: list[str] = []
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            env=env,
-            creationflags=creationflags,
-        )
+        # B7：真正的转码（720p 压缩 / copy 兜底转码）必须持全局闸门；分段合并
+        # 与 copy 直通不占锁，避免正常下载被单个转码任务堵住。
+        transcodes = (not local_input) and (quality == "720p" or transcode_video)
+        transcode_held = self._acquire_transcode_gate(transcodes, task_id, generation)
+        heavy_held = False
+        if transcode_held:
+            # C3：拿到转码专有闸门后再占一个全局重型名额。顺序固定为「先专有、
+            # 后全局」，而语音识别/PDF 渲染只拿全局闸门，因此不存在等待环。
+            # 目的是别让转码和识别/PDF 渲染叠在一起把 CPU 全吃满。
+            acquire_heavy()
+            heavy_held = True
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+                creationflags=creationflags,
+            )
+        except Exception:
+            # 起进程都失败时闸门必须立刻归还，否则整个下载池会永久卡死。
+            if heavy_held:
+                release_heavy()
+                heavy_held = False
+            if transcode_held:
+                _TRANSCODE_SEM.release()
+            raise
         with self.lock:
             self.procs[task_id] = proc
 
@@ -1135,10 +1269,8 @@ class DownloadManager:
                 time.sleep(5)
                 if time.time() - stall_state["last"] > self.STALL_KILL_SECONDS:
                     stall_event.set()
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                    # B7：stall 兜底也要 wait + 关管道，否则僵尸 + fd 泄漏。
+                    self._kill_proc(proc)
                     return
 
         watchdog = threading.Thread(target=stall_watchdog, name=f"stall-{task_id}", daemon=True)
@@ -1148,16 +1280,10 @@ class DownloadManager:
             for line in proc.stdout:
                 line = line.strip()
                 if not self._is_current_generation(task_id, generation):
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                    self._kill_proc(proc)
                     raise StaleGenerationError(f"任务已是新一代 task={task_id}")
                 if task_id in self.canceled or task_id in self.paused_ids:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                    self._kill_proc(proc)
                     raise CanceledError()
                 if "=" not in line:
                     if line:
@@ -1201,6 +1327,12 @@ class DownloadManager:
         finally:
             with self.lock:
                 self.procs.pop(task_id, None)
+            # B7/C3：两道闸门必须在任何退出路径上归还（先还全局、再还转码专有）。
+            if heavy_held:
+                release_heavy()
+                heavy_held = False
+            if transcode_held:
+                _TRANSCODE_SEM.release()
 
         if not self._is_current_generation(task_id, generation):
             raise StaleGenerationError(f"任务已是新一代 task={task_id}")

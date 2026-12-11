@@ -20,6 +20,14 @@ from urllib.parse import urlparse
 from .config import DEFAULT_SETTINGS
 from .db import Database
 from .groupctx import get_group
+from .secure_settings import (
+    SecretDecryptError,
+    base_key,
+    decrypt_text,
+    encrypt_text,
+    is_encrypted,
+    migrate_plaintext_secrets,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -245,11 +253,35 @@ class Settings:
         self.lock = threading.RLock()
         self._data: dict[str, str] = dict(DEFAULT_SETTINGS)
         saved = db.get_settings()
+        # D2：启动时把历史上以明文保存的 Cookie / API Key 加密（幂等，未设密钥时不动数据）。
+        migrate_plaintext_secrets(db, saved, is_sensitive_key)
+        saved = self._decrypt_saved(saved)
         self._data.update(saved)
         self._saved: set[str] = set(saved)
         # 环境变量只进内置默认值（DEFAULT_SETTINGS 已在 config 里读过它），
         # 不再事后覆盖库里保存的值。见 download_root_source。
         self._migrate_legacy_site_concurrency()
+
+    @staticmethod
+    def _decrypt_saved(saved: dict[str, str]) -> dict[str, str]:
+        """读库后解密敏感值；解不开时按「未配置」处理，且不覆盖库内原值。
+
+        内存里始终持有明文，所以读取路径（get/all/configured_keys）无需关心加密。
+        """
+        result: dict[str, str] = {}
+        for storage_key, value in saved.items():
+            if is_sensitive_key(base_key(storage_key)) and is_encrypted(value):
+                try:
+                    result[storage_key] = decrypt_text(value)
+                except SecretDecryptError:
+                    logger.warning(
+                        "敏感设置 %s 解密失败（密钥变更？），本次按未配置处理，"
+                        "库内原值保留；请重新填写", storage_key,
+                    )
+                    result[storage_key] = ""
+                continue
+            result[storage_key] = value
+        return result
 
     def _migrate_legacy_site_concurrency(self) -> None:
         """旧版默认把同站并发设成 1；升级后一次性解除，避免设 10 只跑 1。"""
@@ -279,6 +311,9 @@ class Settings:
         with self.lock:
             self._data = dict(DEFAULT_SETTINGS)
             saved = self.db.get_settings()
+            # 重新加载时同样先迁移（幂等）再解密，保证设置页刷新后拿到明文。
+            migrate_plaintext_secrets(self.db, saved, is_sensitive_key)
+            saved = self._decrypt_saved(saved)
             self._data.update(saved)
             self._saved = set(saved)
 
@@ -389,14 +424,19 @@ class Settings:
             raise ValueError(f"未知设置键：{', '.join(sorted(unknown))}，已拒绝保存")
         validated = {str(key): validate_setting(str(key), value) for key, value in values.items()}
         group_key = self._resolve_group(group)
+        # 库里存密文（敏感键 + 已启用加密时），内存里存明文：对外读写行为不变。
         storage = {
             (f"{group_key}/{key}" if group_key else key): text
             for key, text in validated.items()
         }
+        stored = {
+            storage_key: (encrypt_text(text) if is_sensitive_key(base_key(storage_key)) else text)
+            for storage_key, text in storage.items()
+        }
         with self.lock:
             try:
                 with self.db.transaction():
-                    for storage_key, text in storage.items():
+                    for storage_key, text in stored.items():
                         self.db.set_setting(storage_key, text)
             except Exception:
                 logger.exception("设置保存失败，已回滚，未改动内存中的设置")

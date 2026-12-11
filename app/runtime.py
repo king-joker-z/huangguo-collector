@@ -91,6 +91,19 @@ def _task_status(key: str) -> dict:
     return {}
 
 
+# B3：任务快照落库前先算一次内容摘要，state/progress/message 这些可见字段
+# 没变就直接跳过——连 registry.publish 都不进。registry 里还有一层签名去重，
+# 但那层要先做 progress_from_job + json.dumps 才比较，这里用最便宜的字符串
+# 比较把绝大多数重复快照挡在最外层。done/total/failed 也纳入摘要，避免
+# done 在跑而 progress 取整后没变时漏掉更新。
+_SNAPSHOT_FIELDS = ("state", "progress", "message", "done", "total", "failed")
+_task_snapshot_digest: dict[str, tuple[str, ...]] = {}
+
+
+def _snapshot_digest(data: dict) -> tuple[str, ...]:
+    return tuple(str(data.get(field) or "") for field in _SNAPSHOT_FIELDS)
+
+
 def publish_task_snapshots() -> None:
     from .domain.progress import progress_from_job
 
@@ -101,6 +114,12 @@ def publish_task_snapshots() -> None:
             logger.debug("读取任务状态失败 key=%s", key, exc_info=True)
             continue
         if not str(data.get("state") or "") or str(data.get("state")) == "idle":
+            # 任务回到 idle 就清掉摘要，否则下次重新开始时若正好和上一轮收尾
+            # 状态字段相同，会被误判为「没变」而漏发一次快照。
+            _task_snapshot_digest.pop(key, None)
+            continue
+        digest = _snapshot_digest(data)
+        if _task_snapshot_digest.get(key) == digest:
             continue
         try:
             photos.registry.publish(
@@ -109,10 +128,15 @@ def publish_task_snapshots() -> None:
             )
         except Exception:
             logger.debug("任务快照落库失败 key=%s", key, exc_info=True)
+            continue
+        _task_snapshot_digest[key] = digest
 
 
 def _task_publish_loop() -> None:
-    while not _task_publish_stop.wait(2.0):
+    # 任务快照每 2 秒落库一次，对 NAS 上的 SQLite 是纯无谓写入：
+    # 进度节点本身就慢于 2 秒，前后两次快照多半完全相同。周期放宽到 5 秒，
+    # 配合 registry.publish 的内容去重（内容没变直接跳过），写放大大幅下降。
+    while not _task_publish_stop.wait(5.0):
         publish_task_snapshots()
 
 
@@ -251,7 +275,7 @@ def desired_workers_for_group(group: str | None = None, settings_obj=None) -> in
     """当前分区应有的下载 worker 数：该分区 → 全局 → 默认 2，不取跨分区最大值。"""
     cfg = settings_obj if settings_obj is not None else settings
     try:
-        wanted = cfg.get_scoped_int("concurrency", 2, group=group)
+        wanted = cfg.get_scoped_int("concurrency", 1, group=group)
     except Exception:
         wanted = 2
     return max(1, min(DownloadManager.MAX_WORKERS, int(wanted or 2)))

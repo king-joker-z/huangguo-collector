@@ -1,6 +1,9 @@
 __pycache__/
 *.py[cod]
 .venv/
+# 运行时数据目录（数据库、封面缓存、日志、data/tmp 下的一次性调试脚本）
+# 与 HLS 签名密钥 hls.key、敏感设置迁移备份 huangguo.db.bak-* 全部不入库：
+# 这些是每台机器各自的运行状态，提交上来只会互相覆盖。
 data/
 huangguo-downloads/
 .secrets/

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import os
 import threading
@@ -83,10 +84,13 @@ app = FastAPI(title="黄果短剧采集器", version=VERSION, lifespan=lifespan)
 class SelectiveGZipMiddleware(GZipMiddleware):
     """对二进制下载/视频流直接透传，不压缩。
 
-    PDF/CBZ 本身已是压缩格式，再经 gzip(level=9) 只会白烧 CPU，并让
+    PDF/CBZ 本身已是压缩格式，再经 gzip 只会白烧 CPU，并让
     Content-Length/Range 失真（大 PDF 下载在 NAS 上尤其明显）。这里按路径
     跳过，而不是依赖新版 Starlette 才有的 exclude_content_types 参数，
     保证 fastapi>=0.115 允许的旧 Starlette 也不会在导入时炸掉。
+
+    B5：level 从默认 9 降到 4。JS/JSON 在 level 4 与 level 9 的压缩率差距
+    只有几个百分点，CPU 开销却差 3-5 倍；前端秒级轮询时这个差异非常明显。
     """
 
     async def __call__(self, scope, receive, send) -> None:
@@ -98,7 +102,7 @@ class SelectiveGZipMiddleware(GZipMiddleware):
         await super().__call__(scope, receive, send)
 
 
-app.add_middleware(SelectiveGZipMiddleware, minimum_size=600)
+app.add_middleware(SelectiveGZipMiddleware, minimum_size=600, compresslevel=4)
 
 
 class OriginGuardMiddleware:
@@ -163,8 +167,76 @@ class SlowRequestMiddleware:
                 )
 
 
+class ApiTokenMiddleware:
+    """D3：``/api`` 写操作可选 Bearer Token 鉴权（``HUANGGUO_API_TOKEN``）。
+
+    - 未设置环境变量 = 关闭，行为与升级前完全一致（默认关闭，不影响现有部署）。
+    - 只拦写操作（POST/PUT/PATCH/DELETE），读接口继续开放，避免网页端全挂。
+    - 网页端同源请求（带同源 ``Origin`` 或 ``Sec-Fetch-Site: same-origin``）放行，
+      由 OriginGuardMiddleware 负责拦跨站；外部脚本 / curl 必须带 token。
+    - 同时接受 ``Authorization: Bearer <token>`` 与 ``X-API-Token: <token>``。
+    """
+
+    _MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    @staticmethod
+    def _token() -> str:
+        return (os.environ.get("HUANGGUO_API_TOKEN") or "").strip()
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope.get("method", "").upper() not in self._MUTATING:
+            await self.app(scope, receive, send)
+            return
+        if not str(scope.get("path") or "").startswith("/api"):
+            await self.app(scope, receive, send)
+            return
+        token = self._token()
+        if not token:
+            await self.app(scope, receive, send)
+            return
+        headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+        if self._same_origin_browser(headers):
+            await self.app(scope, receive, send)
+            return
+        supplied = ""
+        auth = headers.get(b"authorization", b"").decode("latin-1")
+        if auth.lower().startswith("bearer "):
+            supplied = auth[7:].strip()
+        if not supplied:
+            supplied = headers.get(b"x-api-token", b"").decode("latin-1").strip()
+        if supplied and hmac.compare_digest(supplied, token):
+            await self.app(scope, receive, send)
+            return
+        body = '{"ok": false, "error": "需要 API Token"}'.encode("utf-8")
+        await send({
+            "type": "http.response.start", "status": 401,
+            "headers": [(b"content-type", b"application/json; charset=utf-8"),
+                        (b"content-length", str(len(body)).encode())],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+    @staticmethod
+    def _same_origin_browser(headers: dict[bytes, bytes]) -> bool:
+        from urllib.parse import urlparse
+
+        site = headers.get(b"sec-fetch-site", b"").decode("latin-1").lower()
+        if site in {"same-origin", "none"}:
+            return True
+        origin = headers.get(b"origin")
+        if not origin:
+            return False
+        origin_host = (urlparse(origin.decode("latin-1")).hostname or "").lower()
+        host_raw = headers.get(b"host", b"").decode("latin-1")
+        req_host = (urlparse("//" + host_raw).hostname or "").lower()
+        return bool(origin_host) and origin_host == req_host
+
+
 app.add_middleware(OriginGuardMiddleware)
 app.add_middleware(SlowRequestMiddleware)
+app.add_middleware(ApiTokenMiddleware)
 app.include_router(router)
 
 THUMB_DIR = COVERS_DIR.parent / "cache" / "cover_thumbs"

@@ -32,6 +32,7 @@ import requests
 from .config import DATA_DIR, TMP_DIR, module_group
 from .db import Database, now_str
 from .groupctx import reset_group, set_group
+from .heavy import acquire_heavy, release_heavy
 from .settings import Settings
 
 logger = logging.getLogger("app.subtitles")
@@ -210,8 +211,10 @@ def parse_numbered(text: str, expected: int) -> dict[int, str]:
                         result[idx] = val
                 if result:
                     return result
-        except (ValueError, TypeError):
-            pass
+        except (ValueError, TypeError) as exc:
+            # B13：字幕轨返回的 JSON 结构异常时会落到纯文本解析，这里留痕便于定位。
+            logger.debug("字幕 JSON 解析失败，回退纯文本解析: %s: %s",
+                         type(exc).__name__, exc)
     lines = [line for line in raw.splitlines() if line.strip()]
     numbered = {}
     for line in lines:
@@ -895,8 +898,10 @@ class SubtitleTranslator:
                         cues[pos - 1].target = text
                         cues[pos - 1].status = "ok"
                         done_ids.add(pos)
-            except (ValueError, OSError, TypeError):
-                pass
+            except (ValueError, OSError, TypeError) as exc:
+                # B13：断点续跑读不出来只会导致「白翻一遍」，以前完全无日志。
+                logger.warning("读取翻译断点文件失败 path=%s: %s: %s",
+                               part_path, type(exc).__name__, exc)
 
         pending: list[Cue] = []
         for cue in todo:
@@ -1135,11 +1140,17 @@ class SubtitleTranslator:
                                        int(conf.get("local_workers") or 1))
         duration = probe_duration(video) or 0.0
         workdir = Path(tempfile.mkdtemp(prefix="sub_local_", dir=str(TMP_DIR)))
+        heavy_held = False
         try:
             audio = workdir / "all.wav"
             if not extract_audio(video, audio, 0, 0, fmt="wav"):
                 raise SubtitleError(f"抽取音轨失败：{video.name}", "other")
             t0 = time.time()
+            # C3：识别本身会把所有核吃满，先拿全局重型名额；名额在 held 标记下
+            # 由外层 finally 统一归还，异常/取消都不会漏放。放在抽音轨之后拿，
+            # 是为了不把「等音频抽取」的时间也占着名额。
+            acquire_heavy()
+            heavy_held = True
             try:
                 samples = read_wav_float32(audio)
                 segments, info = model.transcribe(
@@ -1199,6 +1210,10 @@ class SubtitleTranslator:
                         video.name, len(cues), lang or "?", elapsed,
                         (total / elapsed) if total else 0)
         finally:
+            # C3：识别彻底结束（含中途抛错/取消）才归还全局重型名额。
+            if heavy_held:
+                release_heavy()
+                heavy_held = False
             shutil.rmtree(workdir, ignore_errors=True)
         for pos, cue in enumerate(cues, start=1):
             cue.index = pos
@@ -1882,9 +1897,19 @@ class SubtitleManager:
                 message=f"开始翻译 {total} 句（{source_kind}）",
             )
 
+            # B10：翻译进度回调是逐句触发的，一句一次 update_subtitle_job 等于
+            # 一句一次 SQLite 写（还带 JSON 序列化 + 锁）。这里按 2 秒节流，
+            # 与 ASR 进度同一套思路；最后一句（done == tot）必须无条件写，否则
+            # 界面会停在 99%。
+            last_tick = [0.0]
+
             def progress(done: int, tot: int, stats: dict) -> None:
                 if self._canceled(job_id):
                     raise CanceledError()
+                now_ts = time.time()
+                if done != tot and now_ts - last_tick[0] < 2.0:
+                    return
+                last_tick[0] = now_ts
                 self.db.update_subtitle_job(
                     job_id, done_cues=done, total_cues=tot,
                     message=(f"翻译 {done}/{tot} · 新译 {stats['translated']}"

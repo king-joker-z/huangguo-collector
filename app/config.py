@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "2.2.1"
+VERSION = "2.3.0"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -180,12 +180,16 @@ DEFAULT_DOWNLOAD_ROOT = os.environ.get("HUANGGUO_DOWNLOAD_ROOT") or str(
 DEFAULT_SETTINGS = {
     "download_root": DEFAULT_DOWNLOAD_ROOT,
     "quality": "hevc",            # hevc | h264 | 720p
-    "concurrency": "2",           # 同时下载集数
+    # ---- 默认并发统一收敛（批次 A4）----
+    # 弱算力 NAS 上「下载 2 × 单站不限 × 转码线程自动」很容易把 4 核打满，
+    # 表现为 load 远超核数、单任务反而变慢。默认值统一下调，需要更快时
+    # 用户可在设置页自行调高（校验上限保持不变）。
+    "concurrency": "1",           # 同时下载集数
     "min_free_gb": "3",           # 下载盘剩余低于该值时停止入队
     "site_concurrency": "0",      # 同站额外上限；0=不额外限制，实际由总并发控制
     "site_concurrency_migrated": "0",  # 旧版默认同站=1 的一次性迁移标记
     "max_speed_mbps": "0",        # 单任务限速（Mbps），0 表示不限
-    "scan_workers": "6",          # 扫描详情并发
+    "scan_workers": "2",          # 扫描详情并发
     "incremental_pages": "1",     # 定时任务增量扫描的页数（已全量过的模块）
     "request_delay": "0.15",      # 每次请求间隔(秒)
     "proxy": "",                  # http://127.0.0.1:7890 可选
@@ -213,7 +217,7 @@ DEFAULT_SETTINGS = {
     "sub_workers": "1",           # 同时翻译的批次数
     "sub_trans_engine": "google",  # google=谷歌免费接口优先（大模型兜底）/ llm=只用大模型
     "sub_trans_review": "suspect",  # off=不审校 / suspect=可疑行交大模型审 / all=全部审
-    "sub_trans_workers": "4",     # 谷歌接口并发（每行一个请求）
+    "sub_trans_workers": "2",     # 谷歌接口并发（每行一个请求）
     "sub_batch_lines": "30",      # 每次请求最多几句
     "sub_batch_chars": "1800",    # 每次请求的最大字符数
     "sub_llm_base": "",           # 留空则复用 translate_llm_*
@@ -227,18 +231,18 @@ DEFAULT_SETTINGS = {
     "sub_asr_engine": "auto",     # auto（装了本地就本地）/ local / openai / deepseek
     "sub_asr_local_model": "small",   # 本地 faster-whisper 模型：tiny/base/small/medium/large-v3
     "sub_asr_threads": "0",       # 每个识别实例的 CPU 线程数，0=自动
-    "sub_asr_workers": "2",       # 同时跑几路子幕任务（本地识别很吃 CPU，默认 2）
+    "sub_asr_workers": "1",       # 同时跑几路子幕任务（本地识别很吃 CPU，默认 1）
     "sub_asr_hf_mirror": "https://hf-mirror.com",  # 本地模型下载源
     # ---- 写真采集：套图下载后合并 PDF，成功后删除工作目录里的原图 ----
     "photo_subdir": "写真",
-    "photo_workers": "4",          # 每本套图同时下载几张图
-    "photo_set_concurrency": "3",  # 同时采集几本套图（总并发=本值×photo_workers）
+    "photo_workers": "2",          # 每本套图同时下载几张图
+    "photo_set_concurrency": "1",  # 同时采集几本套图（总并发=本值×photo_workers）
     "photo_merge_concurrency": "1",  # 同时合并几本 PDF；合并吃 CPU，默认 1
     "photo_max_pages": "0",        # 每个分类单次扫描页数上限，0=全部
     "photo_keep_images": "0",      # 1=生成 PDF 后保留原图（排障用）
-    "photo_pdf_quality": "82",     # PDF 内 JPEG 质量
+    "photo_pdf_quality": "70",     # PDF 内 JPEG 质量
     "photo_pdf_dpi": "150",        # PDF 取样 DPI；120 更快更小，150 更清晰
-    "photo_pdf_workers": "3",      # 单本 PDF 内并行转码页数，1-4；越高越快但更吃 CPU
+    "photo_pdf_workers": "1",      # 单本 PDF 内并行转码页数，1-4；越高越快但更吃 CPU
     "photo_cover_width": "600",    # 列表封面最大宽度
     "photo_batch_limit": "30",     # 未勾选具体套图时，单次批量采集上限
     "photo_auto_collect_limit": "50",  # 扫描后自动入队的上限，避免一次排几千本

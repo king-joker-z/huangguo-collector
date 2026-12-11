@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
+import os
 import re
 import secrets
 import threading
 import time
+from pathlib import Path
 from urllib.parse import quote, urljoin, urlparse
 
 import requests
@@ -17,6 +20,12 @@ from .config import SITE_BASE, USER_AGENT, module_group
 from .db import Database
 from .scraper import Scraper, ScrapeError
 from .settings import Settings
+
+logger = logging.getLogger(__name__)
+
+# 签名密钥落到数据目录（与数据库同目录），重启后复用，避免旧播放地址全部 403。
+HLS_KEY_NAME = "hls.key"
+HLS_KEY_BYTES = 24
 
 ALLOWED_SUFFIXES = (
     ".qnlycc.cn",
@@ -29,7 +38,10 @@ ALLOWED_SUFFIXES = (
 )
 URI_RE = re.compile(r'URI="([^"]+)"')
 # Range 请求只对小体积内容本地切片；大文件上游不支持 Range 时直接透传 200。
-_RANGE_SLICE_MAX_BYTES = 64 * 1024 * 1024
+# B12：64MB → 16MB。这个阈值决定「多大的文件会走本地切片缓冲」——上限越大，
+# 一次拖动进度条就可能把整个大文件读进内存/反复 seek。16MB 对 ts 分片够用，
+# 再大的直接透传，省掉一次完整读盘的 CPU 与内存峰值。
+_RANGE_SLICE_MAX_BYTES = 16 * 1024 * 1024
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 _MAX_REDIRECTS = 5
 
@@ -47,7 +59,7 @@ class HlsProxy:
         else:
             self.scrapers = {"huangguo": scrapers} if scrapers is not None else {}
         self.scraper = self.scrapers.get("huangguo")
-        self.secret = secrets.token_bytes(24)
+        self.secret = self._load_secret()
         self.cache: dict[tuple[str, int, str], tuple[float, str, str, dict]] = {}
         # 每个分片 token 对应自己的 CDN 鉴权头，避免并发播放时串用其他集的 auth。
         self.stream_headers: dict[str, tuple[float, dict[str, str]]] = {}
@@ -56,6 +68,45 @@ class HlsProxy:
         self._extra_hosts_at = 0.0
         # 分片代理线程内复用连接：原来每个分片都重新握手 TCP+TLS，每片多等 100-300ms。
         self._local = threading.local()
+
+    def _secret_file(self) -> Path | None:
+        """密钥文件位置：与数据库同目录（容器里即 /data/hls.key）。"""
+        db_path = getattr(self.db, "path", None)
+        if db_path is None or str(db_path) == ":memory:":
+            return None
+        try:
+            return Path(str(db_path)).parent / HLS_KEY_NAME
+        except (TypeError, ValueError):
+            return None
+
+    def _load_secret(self) -> bytes:
+        """读取持久化密钥，没有就生成并落盘。
+
+        之前每次启动都是随机密钥，重启后此前下发的播放地址签名全部失效（403）。
+        读取失败时退回进程内随机密钥，保证代理仍可工作，不影响可用性。
+        """
+        path = self._secret_file()
+        if path is None:
+            return secrets.token_bytes(HLS_KEY_BYTES)
+        try:
+            if path.exists():
+                key = bytes.fromhex(path.read_text(encoding="ascii").strip())
+                if len(key) == HLS_KEY_BYTES:
+                    return key
+                logger.warning("HLS 密钥文件长度异常，重新生成：%s", path)
+            key = secrets.token_bytes(HLS_KEY_BYTES)
+            # 先写临时文件再原子替换，避免并发/断电留下半个密钥文件。
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(key.hex(), encoding="ascii")
+            os.replace(tmp, path)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            return key
+        except (OSError, ValueError):
+            logger.exception("HLS 密钥持久化失败，本次使用临时密钥（重启后旧地址会失效）")
+            return secrets.token_bytes(HLS_KEY_BYTES)
 
     def _upstream_session(self) -> requests.Session:
         session = getattr(self._local, "session", None)
