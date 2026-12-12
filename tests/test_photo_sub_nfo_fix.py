@@ -473,8 +473,9 @@ class PhotoFixTests(unittest.TestCase):
         old = self.root / "old.cbz"
         old.write_bytes(b"old-cbz-bytes")
         manager.store.update_set(set_id, state="merging", pdf_path=str(old))
-        with mock.patch("app.photos.render_pages",
-                        side_effect=RuntimeError("渲染炸了")):
+        # 直通打包模式下失败点在 write_cbz_from_files（不再重编码）。
+        with mock.patch("app.photos.write_cbz_from_files",
+                        side_effect=RuntimeError("打包炸了")):
             with self.assertRaises(RuntimeError):
                 manager._merge_one(set_id)
         self.assertTrue(old.is_file())

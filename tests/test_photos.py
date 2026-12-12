@@ -11,7 +11,7 @@ from unittest import mock
 
 from PIL import Image
 
-from app import photos_pdf
+from app import photos_cbz, photos_pdf
 from app.db import Database
 from app.photos import PhotoManager
 from app.photos_cbz import page_count as cbz_page_count
@@ -399,14 +399,14 @@ class PhotoManagerTests(unittest.TestCase):
 
             merge_started = threading.Event()
             release_merge = threading.Event()
-            real_render_pages = photos_pdf.render_pages
+            real_write_cbz = photos_cbz.write_cbz_from_files
 
-            def slow_render_pages(*args, **kwargs):
+            def slow_write(*args, **kwargs):
                 merge_started.set()
                 release_merge.wait(10)
-                return real_render_pages(*args, **kwargs)
+                return real_write_cbz(*args, **kwargs)
 
-            with mock.patch("app.photos.render_pages", side_effect=slow_render_pages):
+            with mock.patch("app.photos.write_cbz_from_files", side_effect=slow_write):
                 started, _ = manager.start_collect(ids=ids)
                 self.assertTrue(started)
                 # 第一本进入合并并卡住；下载槽已经释放，第二本应该开始抓详情。

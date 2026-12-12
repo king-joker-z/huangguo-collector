@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "2.3.1"
+VERSION = "2.3.2"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -240,9 +240,14 @@ DEFAULT_SETTINGS = {
     "photo_merge_concurrency": "1",  # 同时合并几本 PDF；合并吃 CPU，默认 1
     "photo_max_pages": "0",        # 每个分类单次扫描页数上限，0=全部
     "photo_keep_images": "0",      # 1=生成 PDF 后保留原图（排障用）
-    "photo_pdf_quality": "70",     # PDF 内 JPEG 质量
+    "photo_pdf_quality": "70",     # PDF 内 JPEG 质量；CBZ 直通模式下只用于兜底转码
     "photo_pdf_dpi": "150",        # PDF 取样 DPI；120 更快更小，150 更清晰
-    "photo_pdf_workers": "1",      # 单本 PDF 内并行转码页数，1-4；越高越快但更吃 CPU
+    "photo_pdf_workers": "2",      # 单本 PDF 内并行转码页数，1-4；越高越快但更吃 CPU
+    "photo_cbz_raw": "1",          # 1=CBZ 直通打包下载到的原图（不重编码，无损且最快）；0=老的重编码
+    "photo_cbz_transcode": "1",    # 1=webp/avif/heic 这类阅读器不认的页兜底转 JPEG
+    "photo_cbz_shrink": "1",       # 1=直通时长边超阈值的页压缩；0=永远原图
+    "photo_cbz_max_side": "1800",  # 压缩阈值：长边超过它才重编码
+    "photo_cbz_quality": "85",     # 上述压缩用的 JPEG 质量
     "photo_cover_width": "600",    # 列表封面最大宽度
     "photo_batch_limit": "30",     # 未勾选具体套图时，单次批量采集上限
     "photo_auto_collect_limit": "50",  # 扫描后自动入队的上限，避免一次排几千本

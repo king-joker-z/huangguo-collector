@@ -4434,21 +4434,42 @@
           <section class="panel set-card" id="set-photo-pdf">
             <div class="set-card-head">
               <div class="set-idx">3</div>
-              <div><h2>CBZ</h2><p>每张图按 150dpi 转 JPEG，再按 001.jpg、002.jpg 打进 zip；缺图会跳过并提示，页数按实际可用图片校验。</p></div>
+              <div><h2>CBZ</h2><p>CBZ 就是一个装图片的 zip：下载到的图默认原样打包成 001.jpg、002.jpg。为控制体积，长边超过阈值的页会保比例缩到该阈值并按设定质量重编一次，小图（不足 400KB 或没超限）原样直通、不做二次编码；webp/avif 这类阅读器不认的格式另做兜底转 JPEG。缺图会跳过并提示，页数按实际可用图片校验。</p></div>
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>图片质量</label>
-                  <input type="number" min="60" max="95" step="1" data-setting="photo_pdf_quality" value="${h(s.photo_pdf_quality || '82')}">
-                  <div class="help">越高越清晰，文件也越大；82 适合大部分套图。</div>
+                <div class="field"><label>打包方式</label>
+                  <select data-setting="photo_cbz_raw">
+                    <option value="1" ${String(s.photo_cbz_raw ?? '1') === '1' ? 'selected' : ''}>直通（原图直接打包，推荐）</option>
+                    <option value="0" ${String(s.photo_cbz_raw ?? '1') === '0' ? 'selected' : ''}>重编码（统一 JPEG，慢且掉画质）</option>
+                  </select>
+                  <div class="help">直通：画质基本无损，一本 100+ 页几十秒内完成，超阈值页自动压；重编码模式把每页塞进 A4 版心（1119x1678）并砍到 q70，体积最小但最糊。</div>
                 </div>
-                <div class="field"><label>取样 DPI</label>
-                  <input type="number" min="100" max="200" step="10" data-setting="photo_pdf_dpi" value="${h(s.photo_pdf_dpi || '150')}">
-                  <div class="help">150 清晰；120 更快、体积更小；100 适合只看内容。</div>
+                <div class="field"><label>兜底转码</label>
+                  <select data-setting="photo_cbz_transcode">
+                    <option value="1" ${String(s.photo_cbz_transcode ?? '1') === '1' ? 'selected' : ''}>开启（webp/avif 转 JPEG）</option>
+                    <option value="0" ${String(s.photo_cbz_transcode ?? '1') === '0' ? 'selected' : ''}>关闭（原格式照装，兼容性自负）</option>
+                  </select>
+                  <div class="help">极空间、群晖相册对 webp 支持不全，建议开启；JPEG/PNG 本来就不会转。</div>
                 </div>
-                <div class="field"><label>单本并行转码页数</label>
-                  <input type="number" min="1" max="4" step="1" data-setting="photo_pdf_workers" value="${h(s.photo_pdf_workers || '3')}">
-                  <div class="help">WebP 转 JPEG 时一本内同时处理几页；建议 3，CPU 吃紧降到 1-2。</div>
+                <div class="field"><label>按需压缩</label>
+                  <select data-setting="photo_cbz_shrink">
+                    <option value="1" ${String(s.photo_cbz_shrink ?? '1') === '1' ? 'selected' : ''}>开启（仅压超阈值的大图）</option>
+                    <option value="0" ${String(s.photo_cbz_shrink ?? '1') === '0' ? 'selected' : ''}>关闭（全部原图直通）</option>
+                  </select>
+                  <div class="help">只在直通模式生效。已经压得很小的图不会被二次编码——那只会更大更糊。</div>
+                </div>
+                <div class="field"><label>压缩长边上限</label>
+                  <input type="number" min="0" max="8000" step="100" data-setting="photo_cbz_max_side" value="${h(s.photo_cbz_max_side || '1800')}">
+                  <div class="help">长边超过此值的页才会被缩小重编，0=不压缩。1800 足够全屏看清细节。</div>
+                </div>
+                <div class="field"><label>压缩质量</label>
+                  <input type="number" min="1" max="100" step="1" data-setting="photo_cbz_quality" value="${h(s.photo_cbz_quality || '85')}">
+                  <div class="help">仅作用于被压缩的页，85 基本看不出差别。</div>
+                </div>
+                <div class="field"><label>并行转码页数</label>
+                  <input type="number" min="1" max="4" step="1" data-setting="photo_pdf_workers" value="${h(s.photo_pdf_workers || '2')}">
+                  <div class="help">仅重编码模式与兜底转码时生效：一本内同时处理几页，建议 2。</div>
                 </div>
                 <div class="field"><label>列表封面宽度</label>
                   <input type="number" min="300" max="1200" step="50" data-setting="photo_cover_width" value="${h(s.photo_cover_width || '600')}">

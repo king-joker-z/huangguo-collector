@@ -25,7 +25,7 @@ from .domain.progress import (
 from .job_registry import JobRegistry
 from .photo_db import PhotoStore
 from .photos_cbz import page_count as cbz_page_count
-from .photos_cbz import write_cbz
+from .photos_cbz import write_cbz, write_cbz_from_files
 from .photos_pdf import render_pages
 from .settings import Settings
 
@@ -1426,6 +1426,72 @@ class PhotoManager:
                     self.merge_worker.start()
         logger.info(job.get("message") or "写真合并队列结束")
 
+    def _cbz_page_transcode(self, path: Path, ext: str) -> tuple[str, bytes]:
+        """只有阅读器普遍不认的格式（webp/avif/heic…）才转一张 JPEG 兜底。
+
+        质量取高档：直通模式的目标是无损，个别兜底页不该被 PDF 的质量设置
+        再砍一刀。绝大多数下载图是 JPEG/PNG，根本不会走到这里。
+        """
+        quality = max(92, self.settings.get_int("photo_pdf_quality", 82, group="photo"))
+        with open(path, "rb") as fh, Image.open(fh) as image:
+            image.load()
+            image = ImageOps.exif_transpose(image)
+            if image.mode not in ("RGB", "L"):
+                image = image.convert("RGB")
+            buf = io.BytesIO()
+            image.save(buf, "JPEG", quality=quality, optimize=False)
+        logger.info("CBZ 兜底转码 %s -> JPEG（原格式 %s 阅读器不通用）", path.name, ext)
+        return ".jpg", buf.getvalue()
+
+    # 小于这个体积的页不再压缩：下载站普遍预压过，二次编码反而更长。
+    _CBZ_SHRINK_MIN_BYTES = 400 * 1024
+
+    def _cbz_page_shrink(self, path: Path, ext: str, data: bytes | None) -> tuple[str, bytes] | None:
+        """只对「太大」的页限边长重编，其余原样直通。
+
+        直通保住了画质和速度，代价是体积等于原图总和；旧的重编码路线又粗暴
+        地把每页塞进 A4 版心（1119x1678）并砍到 q70。这里取中间：仅当页的
+        长边超过阈值时才把长边降到设定值，长宽比和清晰度都保住。
+
+        两条兜底：体积不足 400KB 的页直接跳过；压完不比原图小的也回退原图
+        （对已经压过的高质量图，重编码只会更大——实测 315KB -> 337KB）。
+        """
+        max_side = self.settings.get_int("photo_cbz_max_side", 1800, group="photo")
+        quality = self.settings.get_int("photo_cbz_quality", 85, group="photo")
+        if max_side <= 0 or quality <= 0:
+            return None
+        try:
+            size = len(data) if data is not None else path.stat().st_size
+            if size < self._CBZ_SHRINK_MIN_BYTES:
+                return None
+            with (io.BytesIO(data) if data is not None else open(path, "rb")) as fh:
+                with Image.open(fh) as image:
+                    if max(image.size) <= max_side:
+                        return None
+                    # JPEG 解码器按 DCT 整数倍降采样，画质几乎不变但快一倍
+                    # （6000x4000 实测 426ms/页 -> 208ms/页）。非 JPEG 没有
+                    # draft，忽略即可，后面照样按 max_side 精确缩放。
+                    if hasattr(image, "draft"):
+                        image.draft("RGB", (max_side, max_side))
+                    image.load()
+                    image = ImageOps.exif_transpose(image)
+                    if image.mode not in ("RGB", "L"):
+                        image = image.convert("RGB")
+                    ratio = max_side / max(image.size)
+                    target = (max(1, round(image.size[0] * ratio)),
+                              max(1, round(image.size[1] * ratio)))
+                    image = image.resize(target, Image.LANCZOS)
+                    buf = io.BytesIO()
+                    image.save(buf, "JPEG", quality=quality, optimize=True,
+                               progressive=True, subsampling=0)
+        except Exception:
+            logger.warning("CBZ 页面压缩失败，改按原图打包 path=%s", path, exc_info=True)
+            return None
+        shrunk = buf.getvalue()
+        if len(shrunk) >= size:
+            return None
+        return ".jpg", shrunk
+
     def _merge_progress(self, done: int, total: int) -> None:
         """P0-8：当前这一本的页数写进 sub_*，不能覆盖队列级的 done/total。
 
@@ -1468,22 +1534,51 @@ class PhotoManager:
             self.merge_job["sub_done"] = 0
             self.merge_job["sub_total"] = len(ordered)
             self.merge_job["updated_at"] = now_str()
-        parts = render_pages(
-            ordered,
-            quality=self.settings.get_int("photo_pdf_quality", 70, group="photo"),
-            dpi=self.settings.get_int("photo_pdf_dpi", 150, group="photo"),
-            workers=self.settings.get_int("photo_pdf_workers", 1, group="photo"),
-            progress=self._merge_progress,
-        )
+        def _progress(done: int, total: int) -> None:
+            self._merge_progress(done, total)
+            if self._merge_epoch != epoch:
+                raise XiurenError("已停止")
+
+        def _write_raw(tmp: Path, on_progress) -> dict:
+            """直通打包：下载到的图是什么字节，就原样塞进 zip。
+
+            CBZ 不需要 PDF 那套「按 A4 版心 + 目标 DPI 重排」的逻辑，阅读器
+            自己会缩放。省掉解码+缩放+JPEG 重编码，画质零损失，一本 127 页
+            从分钟级降到秒级，而且不再占重型闸门名额。
+            """
+            transcode = None
+            if self.settings.get_bool("photo_cbz_transcode", True, group="photo"):
+                transcode = self._cbz_page_transcode
+            shrink = None
+            if self.settings.get_bool("photo_cbz_shrink", True, group="photo"):
+                shrink = self._cbz_page_shrink
+            return write_cbz_from_files(
+                ordered, tmp, title=detail["title"], progress=on_progress,
+                transcode=transcode, shrink=shrink,
+            )
+
+        def _write_reencoded(tmp: Path, on_progress) -> dict:
+            """老路径：统一转 JPEG 并按 150 DPI 缩放。只有显式关掉直通才走这里。"""
+            parts = render_pages(
+                ordered,
+                quality=self.settings.get_int("photo_pdf_quality", 70, group="photo"),
+                dpi=self.settings.get_int("photo_pdf_dpi", 150, group="photo"),
+                workers=self.settings.get_int("photo_pdf_workers", 1, group="photo"),
+                progress=on_progress,
+            )
+            entries = [(f"{index:03d}.jpg", part[0]) for index, part in enumerate(parts, 1)]
+            return write_cbz(entries, tmp, title=detail["title"])
+
+        raw_mode = self.settings.get_bool("photo_cbz_raw", True, group="photo")
+        writer = _write_raw if raw_mode else _write_reencoded
         if self._merge_epoch != epoch:
             raise XiurenError("已停止")
-        entries = [(f"{index:03d}.jpg", part[0]) for index, part in enumerate(parts, 1)]
         # F03：先把新成品写到同目录临时路径并校验，成功后再原子替换旧成品；
         # 合并失败时旧成品必须还在，库中路径不指向已删文件。旧文件只在新成品
         # 落盘成功后才删除（且 _pdf_target 里不再提前删）。
         tmp_target = target.parent / (target.name + f".tmp-{os.getpid()}")
         try:
-            result = write_cbz(entries, tmp_target, title=detail["title"])
+            result = writer(tmp_target, _progress)
             pages = cbz_page_count(tmp_target)
             if pages != len(ordered):
                 raise XiurenError(f"CBZ 页数校验失败：{pages} != {len(ordered)}")
