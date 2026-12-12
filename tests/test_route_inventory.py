@@ -41,13 +41,9 @@ FRONTEND_PATHS = {
     "/api/overview",
     "/api/photos",
     "/api/photos/categories",
-    "/api/photos/cbz/convert",
-    "/api/photos/cbz/status",
     "/api/photos/collect",
     "/api/photos/collect/stop",
     "/api/photos/nav/refresh",
-    "/api/photos/pdf-repair",
-    "/api/photos/pdf-repair/status",
     "/api/photos/scan",
     "/api/photos/scan/stop",
     "/api/photos/status",
@@ -119,4 +115,5 @@ class RouteInventoryTests(unittest.TestCase):
 
     def test_route_count_does_not_shrink(self):
         # 2026-12 拆分层前是 119 条；补回 /covers/backfill 后 120 条。
-        self.assertGreaterEqual(len(self.paths), 120)
+        # 2.3.3 删掉 PDF 相关功能（cbz/convert、cbz/status、pdf-repair×2）后为 116 条。
+        self.assertGreaterEqual(len(self.paths), 116)

@@ -1,5 +1,26 @@
 # 更新日志（CHANGELOG）
 
+## 2.3.4（2026-12-12）—— 移除 PDF 相关功能（旧 PDF 已全部转成 CBZ）
+
+### 移除
+- **「PDF 转 CBZ」转换功能**：删除 `app/convert_photo_cbz.py`、`/api/photos/cbz/convert`、`/api/photos/cbz/status`、前端「PDF 转 CBZ」按钮与轮询，以及 `tests/test_photos_cbz.py` 里的转换用例。
+- **「PDF 叠图/错位修复」功能**：删除 `app/repair_photo_pdf.py`、`/api/photos/pdf-repair`、`/api/photos/pdf-repair/status`、前端「修复 PDF 叠图/错位」按钮与轮询，以及 `tests/test_repair_photo_pdf.py`。
+- **旧「CBZ 重编码」模式 + `app/photos_pdf.py`**：删除 `photo_cbz_raw` 设置与 `make_pdf` / `render_pages` / `write_pdf`。CBZ 现在只有「原图直通 + 按需压缩 / 兜底转码」一条路径，不再有「按 A4 版心重排再压」（画质有损、最慢）那条旧线。
+- 清理纯 PDF 设置项 `photo_pdf_quality`、`photo_pdf_dpi`；`photo_pdf_workers` 保留，现表示「单本 CBZ 内并行缩放/转码页数」。
+
+### 修复
+- **写真列表扫描的 future 爆炸**：分类内页并发时会把「剩余全部页」一次性 submit 进线程池（大分类几千页会瞬间堆上万个 future）。现在按 `workers*4` 分批提交，内存与调度压力受控。
+- **升级瞬间保存设置会 400**：2.3.4 删掉的 `photo_cbz_raw` / `photo_pdf_quality` / `photo_pdf_dpi` 若被老浏览器缓存的 app.js 一并提交，会因「未知设置键」导致整次保存失败。现在服务端直接忽略这几个已移除的键。
+
+### 性能
+- **采集图片批量落库**：每张图下载完以前要两次提交（图片路径 + `downloaded_images` 计数）。现在按「每 16 张或 0.5 秒」批量写一次（`PhotoStore.set_images_done_bulk`），断点续采的复用图片也批量写，封面/合并逻辑不变。
+- **标签同步增量**：新增设置 `photo_tag_resync_days`（默认 7，0=每次全量）——最近 N 天已同步、已有标签且已知图片数的套图在「同步标签」时直接跳过，避免刚扫描同步完又把十几万本重抓一遍；跳过的本数会写进任务日志。
+
+### 说明
+- 已生成的 CBZ 与下载逻辑不受影响；数据库里 `pdf_path` / `pdf_size` / `pdf_url` 等字段名沿用（实际指向 `.cbz`），无需迁移。
+- 老库里残留的 `photo_pdf_quality` / `photo_pdf_dpi` / `photo_cbz_raw` 配置行会被忽略，不影响运行。
+- 全量 499 条测试通过。
+
 ## 2.3.3（2026-12-12）—— 下载并发真正生效 + 写真扫描/标签并发提速
 
 ### 修复
@@ -15,6 +36,15 @@
 - 写真适配器 `XiurenPhotoScraper.get_text` 改用线程局部 `requests.Session`，并发抓取不再共享同一会话。
 - **「采集当前筛选全部」大库卡死**：`start_collect` 以前对每个 id 调用 `get_set`（连带查图片表）并逐条提交、且全程持锁；十几万本会卡很久并堵住状态轮询。现在改为一次批量取状态 + 每 500 本一条 `UPDATE ... state='queued'`（`PhotoStore.states_for_ids` / `mark_queued`）。
 
+### 性能（采集与 CBZ 合并提速，画质不变）
+- **采集不再逐张整图解码**：`download_image` 以前对每张图 `image.load()` 做完整性校验，6000×4000 大图约 0.2~0.4s/张、一本上百张就是几十秒纯 CPU。现在只解析文件头确认是有效图片（仍能拒掉 HTML/404 页面），原图字节原样落盘，**画质零影响**；真正的解码留到需要压缩/转码时再做。
+- **采集并发默认上调**：`photo_workers` 默认 2→4、`photo_set_concurrency` 默认 1→2（默认总并发 4→8 路图片下载），设置页仍可随时调高/调低。
+- **CBZ 合并按页并行缩放**：`write_cbz_from_files(..., max_workers=)` 让需要缩放/转码的页多线程并行处理（Pillow 在 C 层可真正并行，页序通过分批+按序写入保持不变），纯直通页仍流式拷贝不占内存。`photo_pdf_workers` 默认 2→4（1-8），一本 127 页从「单核逐页缩」变成「4 核并行缩」，约快 2~4 倍，`photo_cbz_quality` / 长边等画质参数完全不变。
+- **CBZ 编码参数微调**：关闭 JPEG 的 `optimize/progressive`（只影响编码耗时与一点点体积，不影响画质），编码更快。
+- **大包跳过全量 CRC 复读**：写完后 `testzip()` 会把整个 CBZ 再读一遍做 CRC，几百 MB 直通包很拖 IO；现在 >64MB 的包只校验页数，小包仍做全量 CRC。
+- **详情/图片记录批事务**：`replace_images` 以前每张图一条 INSERT 各自提交，现在详情字段+整批图片一个事务写完，减少几百次提交。
+- **旧 PDF→CBZ 转换流式化**：以前先把一个 PDF 的所有页字节一次性读进内存再打包，大 PDF × 多并发很容易把内存吃满，而且一次性把上万个任务全 submit 进线程池。现在新增 `write_cbz_stream()`，一页一页写进 zip（峰值内存只有一页），任务也分批提交（`app/convert_photo_cbz.py`）。
+
 ### 修复（写真 CBZ 专项）
 - **同名套图并发合并写坏文件**：`_merge_one` 的临时文件名以前用 `os.getpid()`，同进程两个合并线程会写到同一个临时文件、互相截断；且 `_pdf_target` 只判断 `exists()`，两本同名套图并发时都会选中同一个 `.cbz`。现在临时名带 `set_id`，目标路径用 `_merge_targets` 占位，冲突的第二本自动加 `[id]` 后缀。
 - **单页兜底转码失败会连累整本**：`write_cbz_from_files` 以前 `transcode` 抛异常会让整本 CBZ 失败（CHANGELOG 承诺的「某页解码失败不整本失败」此前只覆盖 shrink）。现在转码失败按原图打包并记 warning，其余页照常。
@@ -22,7 +52,7 @@
 - PDF→CBZ 的页数校验失败错误信息此前先删文件再统计（永远显示 0），已修正为先取实际页数再删。
 
 ### 测试
-- 全量 513 条测试通过（新增：分区并发启动合并、分区页保存并发写全局、CBZ 转码失败降级、超过 999 页补零、同名套图目标占位）。
+- 全量 514 条测试通过（新增：分区并发启动合并、分区页保存并发写全局、CBZ 转码失败降级、超过 999 页补零、同名套图目标占位、CBZ 并行缩放页序一致）。
 
 
 ## 2.3.2（2026-12-12）—— 写真 CBZ 直通打包 + 按需压缩：127 页 746MB → 17MB

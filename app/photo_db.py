@@ -419,6 +419,42 @@ class PhotoStore:
             (path, int(size or 0), content_type or "", set_id, idx),
         )
 
+    def set_images_done_bulk(self, set_id: int, rows: list[tuple]) -> None:
+        """批量写回已下载图片的路径/大小（一个事务，避免每张图一次提交）。"""
+        clean = [(int(idx), str(path), int(size or 0), str(ctype or ""))
+                 for idx, path, size, ctype in rows]
+        if not clean:
+            return
+        with self.db.transaction():
+            for idx, path, size, ctype in clean:
+                self.db.execute(
+                    "UPDATE photo_images SET path=?,bytes=?,content_type=? "
+                    "WHERE set_id=? AND idx=?",
+                    (path, size, ctype, int(set_id), idx),
+                )
+
+    def tag_sync_fresh_ids(self, ids: list[int], cutoff_stamp: str) -> set[int]:
+        """标签同步可跳过的套图：最近已同步、已有标签且已知图片数。
+
+        ``cutoff_stamp`` 是「YYYY-MM-DD HH:MM:SS」格式字符串，``last_scraped_at``
+        同格式，可直接按字符串比较。
+        """
+        out: set[int] = set()
+        clean = [int(item) for item in ids]
+        for start in range(0, len(clean), 500):
+            chunk = clean[start:start + 500]
+            marks = ",".join("?" for _ in chunk)
+            for row in self.db.query(
+                f"SELECT id,last_scraped_at,tags_json,total_images "
+                f"FROM photo_sets WHERE id IN ({marks})", chunk
+            ):
+                tags = str(row["tags_json"] or "").strip()
+                if (str(row["last_scraped_at"] or "") >= cutoff_stamp
+                        and int(row["total_images"] or 0) > 0
+                        and tags not in ("", "[]")):
+                    out.add(int(row["id"]))
+        return out
+
     def clear_image_paths(self, set_id: int) -> None:
         self.db.execute("UPDATE photo_images SET path='' WHERE set_id=?", (set_id,))
 

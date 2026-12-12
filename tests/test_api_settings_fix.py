@@ -173,7 +173,7 @@ class ApiFixTests(unittest.TestCase):
             {"folder_template": "../escape"},
             {"folder_template": "/abs"},
             {"proxy": "not-a-url"},
-            {"photo_pdf_quality": "101"},
+            {"photo_cbz_quality": "101"},
             {"sub_trans_engine": "bogus"},
         ):
             with self.assertRaises(ValueError, msg=str(values)):
@@ -187,6 +187,14 @@ class ApiFixTests(unittest.TestCase):
         self.assertEqual(self.settings.get("concurrency"), "2")
         self.assertEqual(self.db.get_settings().get("concurrency"), "2")
         self.assertEqual(self.settings.get("quality"), "hevc")
+
+    def test_removed_pdf_settings_are_ignored_on_save(self):
+        # 老浏览器缓存可能还带已删除的 PDF 设置键，不能让整次保存 400。
+        api.update_settings({
+            "photo_cbz_raw": "0", "photo_pdf_quality": "70", "photo_pdf_dpi": "150",
+            "quality": "hevc",
+        }, group="photo")
+        self.assertEqual(self.settings.get("quality", group="photo"), "hevc")
 
     def test_caller_default_beats_builtin_default(self):
         fresh = Settings(self.db)

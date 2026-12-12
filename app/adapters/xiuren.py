@@ -151,9 +151,13 @@ class XiurenPhotoScraper:
                 content, content_type = self.get_bytes(url)
                 if not content:
                     raise XiurenError("图片为空")
-                image = Image.open(io.BytesIO(content))
-                image.load()
-                image.close()
+                # 只解析文件头确认是有效图片（Image.open 会拒掉 HTML/404 页面），
+                # 不做整图解码：原图字节原样落盘，画质零影响；整图解码纯浪费 CPU
+                # （6000×4000 大图约 0.2~0.4s/张），真正解码留到需要压缩/转码时再做。
+                with Image.open(io.BytesIO(content)) as image:
+                    width, height = image.size
+                if width <= 0 or height <= 0:
+                    raise XiurenError("图片尺寸为 0")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 temp = target.with_suffix(target.suffix + ".part")
                 temp.write_bytes(content)

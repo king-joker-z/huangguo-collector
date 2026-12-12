@@ -186,14 +186,13 @@ _INT_RANGES: dict[str, tuple[int, int]] = {
     "photo_detail_workers": (1, 32),
     "photo_merge_concurrency": (1, 8),
     "photo_max_pages": (0, 100000),
-    "photo_pdf_quality": (1, 100),
-    "photo_pdf_dpi": (50, 600),
     "photo_pdf_workers": (1, 8),
     "photo_cbz_max_side": (0, 8000),   # 0=不压缩，永远原图直通
     "photo_cbz_quality": (1, 100),
     "photo_cover_width": (100, 4000),
     "photo_batch_limit": (0, 10000),
     "photo_auto_collect_limit": (0, 10000),
+    "photo_tag_resync_days": (0, 3650),
 }
 
 _FLOAT_RANGES: dict[str, tuple[float, float]] = {
@@ -204,7 +203,7 @@ _FLOAT_RANGES: dict[str, tuple[float, float]] = {
 _BOOL_KEYS = {
     "write_nfo", "write_fanart", "auto_tag_done", "hls_proxy", "translate_titles",
     "translate_sync_local", "translate_mymemory", "sub_auto", "photo_keep_images",
-    "photo_cbz_raw", "photo_cbz_transcode", "photo_cbz_shrink",
+    "photo_cbz_transcode", "photo_cbz_shrink",
     "site_concurrency_migrated",
 }
 

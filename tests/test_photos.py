@@ -1,4 +1,4 @@
-"""写真模块端到端测试：不联网，用假站点验证扫描 → 下载 → PDF → 清理原图。"""
+"""写真模块端到端测试：不联网，用假站点验证扫描 → 下载 → CBZ → 清理原图。"""
 from __future__ import annotations
 
 import io
@@ -11,11 +11,10 @@ from unittest import mock
 
 from PIL import Image
 
-from app import photos_cbz, photos_pdf
+from app import photos_cbz
 from app.db import Database
 from app.photos import PhotoManager
 from app.photos_cbz import page_count as cbz_page_count
-from app.photos_pdf import page_count
 from app.settings import Settings
 
 
@@ -115,22 +114,6 @@ def wait_until(predicate, timeout=10.0):
             return True
         time.sleep(0.05)
     return False
-
-
-class PhotoPdfTests(unittest.TestCase):
-    def test_parallel_webp_pages(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            paths = []
-            for index in range(6):
-                path = root / f"{index:04d}.webp"
-                Image.new("RGB", (600, 900), (index * 30, 80, 120)).save(path, "WEBP")
-                paths.append(path)
-            out = root / "out.pdf"
-            result = photos_pdf.make_pdf(paths, out, workers=3)
-            self.assertEqual(result["pages"], 6)
-            self.assertEqual(page_count(out), 6)
-            self.assertTrue(out.is_file())
 
 
 class PhotoManagerTests(unittest.TestCase):

@@ -3221,42 +3221,6 @@
     }, { tone: 'soft', unit: '本' });
   }
 
-  function photoPdfRepairBannerHTML() {
-    const job = state.photo.pdfRepair;
-    if (!job || job.state !== 'running') return '';
-    const repairing = job.phase === 'repair';
-    const fixTotal = (job.bad_files || 0) + (job.dim_files || 0);
-    const bits = repairing
-      ? [`已修 ${job.repaired || 0}/${fixTotal} 本`]
-      : [`已扫 ${job.scanned || 0} 本`, `叠图 ${job.bad_files || 0} 本`];
-    if (!repairing && job.dim_files) bits.push(`尺寸不符 ${job.dim_files} 本`);
-    if (job.rotated_files) bits.push(`含旋转页 ${job.rotated_files} 本`);
-    if (job.errors) bits.push(`失败 ${job.errors}`);
-    if (job.elapsed) bits.push(`已跑 ${fmtDuration(job.elapsed)}`);
-    return photoJobHTML(repairing ? '正在重写 PDF' : '正在扫描 PDF 叠图', {
-      state: 'running',
-      current_done: repairing ? (job.repaired || 0) : (job.scanned || 0),
-      current_total: repairing ? fixTotal : (job.total || 0),
-      current: bits.join(' · '),
-    }, { tone: 'soft', unit: '本' });
-  }
-
-  function photoCbzBannerHTML() {
-    const job = state.photo.cbz;
-    if (!job || job.state !== 'running') return '';
-    const bits = [`已扫 ${job.scanned || 0}/${job.total || 0} 本`];
-    if (job.converted) bits.push(`已转 ${job.converted} 本`);
-    if (job.skipped) bits.push(`跳过 ${job.skipped}`);
-    if (job.failed) bits.push(`失败 ${job.failed}`);
-    if (job.elapsed) bits.push(`已跑 ${fmtDuration(job.elapsed)}`);
-    return photoJobHTML('正在把 PDF 转成 CBZ', {
-      state: 'running',
-      current_done: job.scanned || 0,
-      current_total: job.total || 0,
-      current: bits.join(' · '),
-    }, { tone: 'soft', unit: '本' });
-  }
-
   function photoBannersHTML() {
     const p = state.photo;
     return [
@@ -3265,8 +3229,6 @@
       photoJobHTML('CBZ 合并', p.merge, { key: 'merge', unit: '本', tone: 'soft' }),
       photoJobHTML('标签同步', p.tagJob, { key: 'tag', unit: '本', tone: 'soft' }),
       photoRepairBannerHTML(),
-      photoPdfRepairBannerHTML(),
-      photoCbzBannerHTML(),
     ].join('');
   }
 
@@ -3346,8 +3308,6 @@
       <button class="btn sm" data-action="${bulkAction}">${bulkLabel}</button>
       <button class="btn sm ghost" data-action="photo-tag-sync">同步标签</button>
       <button class="btn sm ghost" data-action="photo-title-repair">修复乱码标题</button>
-      <button class="btn sm ghost" data-action="photo-pdf-repair" title="扫描已下载的 PDF：一页叠两张图、图片尺寸声明不对（NAS/Komga 里看是斜的、有重影）都会修掉">修复 PDF 叠图/错位</button>
-      <button class="btn sm ghost" data-action="photo-cbz" title="把写真目录里所有 PDF 转成 CBZ（无损），原 PDF 挪进 .trash/pdf；之后新采集的直接出 CBZ">PDF 转 CBZ</button>
       <button class="btn sm ghost" data-action="photo-stop">停止队列</button>
     </div>`;
   }
@@ -3519,8 +3479,6 @@
       await loadPhotoList();
       if (token === renderToken) startPhotoPolling();
       if (token === renderToken) syncPhotoRepair();
-      if (token === renderToken) syncPhotoPdfRepair();
-      if (token === renderToken) syncPhotoCbz();
     } catch (err) {
       if (token === renderToken) $('#view').innerHTML = emptyHTML('写真采集加载失败', err.message, '重试', 'reload');
     }
@@ -3795,118 +3753,6 @@
       markRepairProgress(job);
       updatePhotoBanners();
       if (job.state === 'running') startPhotoRepairPolling();
-    } catch (err) { /* 旧版后端没有这个接口，忽略 */ }
-  }
-
-  // PDF 叠图修复：扫全部已下载的 PDF，只重写「一页叠了两张整页图」的页面。
-  async function photoRepairPdfs() {
-    let current = null;
-    try { current = await api('/photos/pdf-repair/status'); } catch (err) { /* 旧版后端 */ }
-    if (current && current.state === 'running') {
-      state.photo.pdfRepair = current;
-      updatePhotoBanners();
-      startPhotoPdfRepairPolling();
-      toast('已经在扫描了，进度见上方', 'warn');
-      return;
-    }
-    const go = confirm('会扫描写真目录下的所有 PDF，修两类问题：\n'
-      + '1) 一页叠了两张整页大图 / 页面被旋转；\n'
-      + '2) 图片声明的宽高和 JPEG 真实宽高不一致（在 NAS、Komga 里看就是「斜着、两层重影」的元凶）。\n\n'
-      + '修完一页一张、方向摆正、尺寸声明正确，原文件就地替换，页数和页序不变。'
-      + '文件多时会跑很久，可以离开页面，进度会保留。继续？');
-    if (!go) return;
-    try {
-      const job = await api('/photos/pdf-repair', {
-        method: 'POST',
-        body: { workers: 4 },
-        timeout: 30000,
-      });
-      state.photo.pdfRepair = job;
-      updatePhotoBanners();
-      startPhotoPdfRepairPolling();
-    } catch (err) { toast(err.message, 'err'); }
-  }
-
-  function startPhotoPdfRepairPolling() {
-    pollSubscribe('photo:pdf-repair', 1500, async () => {
-      const job = await api('/photos/pdf-repair/status');
-      state.photo.pdfRepair = job;
-      updatePhotoBanners();
-      if (!job || job.state !== 'running') {
-        pollStop('photo:pdf-repair');
-        toast((job && job.message) || '扫描结束', job && job.state === 'error' ? 'err' : 'ok');
-      }
-    }, {
-      onLost: () => {
-        pollStop('photo:pdf-repair');
-        toast('PDF 修复进度连接断开，可稍后回来看结果', 'warn');
-      },
-    });
-  }
-
-  async function syncPhotoPdfRepair() {
-    try {
-      const job = await api('/photos/pdf-repair/status');
-      if (!job || !job.state || job.state === 'idle') return;
-      state.photo.pdfRepair = job;
-      updatePhotoBanners();
-      if (job.state === 'running') startPhotoPdfRepairPolling();
-    } catch (err) { /* 旧版后端没有这个接口，忽略 */ }
-  }
-
-  // PDF → CBZ：把写真目录里已下载的 PDF 全量转成 CBZ，原 PDF 挪进 .trash/pdf。
-  async function photoConvertCbz() {
-    let current = null;
-    try { current = await api('/photos/cbz/status'); } catch (err) { /* 旧版后端 */ }
-    if (current && current.state === 'running') {
-      state.photo.cbz = current;
-      updatePhotoBanners();
-      startPhotoCbzPolling();
-      toast('已经在转换了，进度见上方', 'warn');
-      return;
-    }
-    const go = confirm('会把写真目录里所有 PDF 转成同名 CBZ（一张图一页，不重新压缩，无损）：\n'
-      + '· 转好的 CBZ 就在原 PDF 旁边，原 PDF 挪进 .trash/pdf，库目录里不留重复；\n'
-      + '· 之后新采集的套图直接出 CBZ，不再生 PDF。\n\n'
-      + '文件多时会跑一阵，可以离开页面，进度会保留。继续？');
-    if (!go) return;
-    try {
-      const job = await api('/photos/cbz/convert', {
-        method: 'POST',
-        body: { workers: 4 },
-        timeout: 30000,
-      });
-      state.photo.cbz = job;
-      updatePhotoBanners();
-      startPhotoCbzPolling();
-    } catch (err) { toast(err.message, 'err'); }
-  }
-
-  function startPhotoCbzPolling() {
-    pollSubscribe('photo:cbz', 1200, async () => {
-      const job = await api('/photos/cbz/status');
-      state.photo.cbz = job;
-      updatePhotoBanners();
-      if (!job || job.state !== 'running') {
-        pollStop('photo:cbz');
-        toast((job && job.message) || '转换结束', job && job.state === 'error' ? 'err' : 'ok');
-        if (job && job.state === 'done') renderPhotosView();
-      }
-    }, {
-      onLost: () => {
-        pollStop('photo:cbz');
-        toast('CBZ 转换进度连接断开，可稍后回来看结果', 'warn');
-      },
-    });
-  }
-
-  async function syncPhotoCbz() {
-    try {
-      const job = await api('/photos/cbz/status');
-      if (!job || !job.state || job.state === 'idle') return;
-      state.photo.cbz = job;
-      updatePhotoBanners();
-      if (job.state === 'running') startPhotoCbzPolling();
     } catch (err) { /* 旧版后端没有这个接口，忽略 */ }
   }
 
@@ -4385,11 +4231,11 @@
               <div class="set-grid">
                 <div class="field"><label>每本图片并发</label>
                   <input type="number" min="1" max="8" step="1" data-setting="photo_workers" value="${h(s.photo_workers || '4')}">
-                  <div class="help">建议 4；站点抖动时降到 2。</div>
+                  <div class="help">默认 4；站点抖动或磁盘吃紧时降到 2，带宽充足可到 6-8。</div>
                 </div>
                 <div class="field"><label>同时采集套图数</label>
-                  <input type="number" min="1" max="6" step="1" data-setting="photo_set_concurrency" value="${h(s.photo_set_concurrency || '3')}">
-                  <div class="help">建议 2-3；总下载线程 = 本值 × 每本图片并发。站点限流或磁盘吃紧时降到 1。</div>
+                  <input type="number" min="1" max="6" step="1" data-setting="photo_set_concurrency" value="${h(s.photo_set_concurrency || '2')}">
+                  <div class="help">默认 2；总下载线程 = 本值 × 每本图片并发。站点限流或磁盘吃紧时降到 1。</div>
                 </div>
                 <div class="field"><label>列表扫描并发（页）</label>
                   <input type="number" min="1" max="32" step="1" data-setting="photo_scan_workers" value="${h(s.photo_scan_workers || '6')}">
@@ -4414,6 +4260,10 @@
                 <div class="field"><label>扫描后自动入队上限</label>
                   <input type="number" min="0" max="500" step="1" data-setting="photo_auto_collect_limit" value="${h(s.photo_auto_collect_limit || '50')}">
                   <div class="help">0 = 不自动入队。</div>
+                </div>
+                <div class="field"><label>标签同步跳过天数</label>
+                  <input type="number" min="0" max="3650" step="1" data-setting="photo_tag_resync_days" value="${h(s.photo_tag_resync_days ?? '7')}">
+                  <div class="help">最近 N 天已同步过、已有标签的套图在「同步标签」时自动跳过；0 = 每次都全量刷新。</div>
                 </div>
                 <div class="field span2"><label>每日全量扫描排除分类</label>
                   <div class="photo-scan-cats" style="max-height:240px">
@@ -4446,13 +4296,6 @@
             </div>
             <div class="set-card-body">
               <div class="set-grid">
-                <div class="field"><label>打包方式</label>
-                  <select data-setting="photo_cbz_raw">
-                    <option value="1" ${String(s.photo_cbz_raw ?? '1') === '1' ? 'selected' : ''}>直通（原图直接打包，推荐）</option>
-                    <option value="0" ${String(s.photo_cbz_raw ?? '1') === '0' ? 'selected' : ''}>重编码（统一 JPEG，慢且掉画质）</option>
-                  </select>
-                  <div class="help">直通：画质基本无损，一本 100+ 页几十秒内完成，超阈值页自动压；重编码模式把每页塞进 A4 版心（1119x1678）并砍到 q70，体积最小但最糊。</div>
-                </div>
                 <div class="field"><label>兜底转码</label>
                   <select data-setting="photo_cbz_transcode">
                     <option value="1" ${String(s.photo_cbz_transcode ?? '1') === '1' ? 'selected' : ''}>开启（webp/avif 转 JPEG）</option>
@@ -4465,7 +4308,7 @@
                     <option value="1" ${String(s.photo_cbz_shrink ?? '1') === '1' ? 'selected' : ''}>开启（仅压超阈值的大图）</option>
                     <option value="0" ${String(s.photo_cbz_shrink ?? '1') === '0' ? 'selected' : ''}>关闭（全部原图直通）</option>
                   </select>
-                  <div class="help">只在直通模式生效。已经压得很小的图不会被二次编码——那只会更大更糊。</div>
+                  <div class="help">已经压得很小的图不会被二次编码——那只会更大更糊。</div>
                 </div>
                 <div class="field"><label>压缩长边上限</label>
                   <input type="number" min="0" max="8000" step="100" data-setting="photo_cbz_max_side" value="${h(s.photo_cbz_max_side || '1800')}">
@@ -4475,9 +4318,9 @@
                   <input type="number" min="1" max="100" step="1" data-setting="photo_cbz_quality" value="${h(s.photo_cbz_quality || '85')}">
                   <div class="help">仅作用于被压缩的页，85 基本看不出差别。</div>
                 </div>
-                <div class="field"><label>并行转码页数</label>
-                  <input type="number" min="1" max="4" step="1" data-setting="photo_pdf_workers" value="${h(s.photo_pdf_workers || '2')}">
-                  <div class="help">仅重编码模式与兜底转码时生效：一本内同时处理几页，建议 2。</div>
+                <div class="field"><label>并行转码/缩放页数</label>
+                  <input type="number" min="1" max="8" step="1" data-setting="photo_pdf_workers" value="${h(s.photo_pdf_workers || '4')}">
+                  <div class="help">一本内同时处理几页，按需压缩与兜底转码时生效。多核 NAS 建议 4，CPU 强可到 6-8；画质不受影响。</div>
                 </div>
                 <div class="field"><label>列表封面宽度</label>
                   <input type="number" min="300" max="1200" step="50" data-setting="photo_cover_width" value="${h(s.photo_cover_width || '600')}">
@@ -5817,8 +5660,6 @@
       }
       case 'photo-tag-sync': await photoSyncTags(); break;
       case 'photo-title-repair': await photoRepairTitles(); break;
-      case 'photo-pdf-repair': await photoRepairPdfs(); break;
-      case 'photo-cbz': await photoConvertCbz(); break;
       case 'photo-stop':
         try {
           await api('/photos/collect/stop', { method: 'POST' });

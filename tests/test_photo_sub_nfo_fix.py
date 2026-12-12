@@ -513,6 +513,20 @@ class PhotoFixTests(unittest.TestCase):
         t3 = manager._pdf_target(row1, {"title": "同名套图"})
         self.assertEqual(t3, t1)
 
+    def test_tag_sync_skips_recently_synced_sets(self):
+        # 最近已同步、已有标签且已知图片数的套图，同步标签时应直接跳过。
+        scraper = FakePhotoScraper(total=3)
+        manager = self._manager(scraper)
+        set_id = self._make_set(manager)
+        manager.store.update_set(set_id, tags=["模特"], total_images=3)
+        started, _ = manager.start_sync_tags()
+        self.assertTrue(started)
+        self.assertTrue(wait_until(
+            lambda: manager.status()["tag"]["state"] in ("done", "partial", "error"),
+            timeout=10))
+        self.assertEqual(scraper.detail_calls, 0)
+        self.assertEqual(manager.status()["tag"]["state"], "done")
+
     # F04
     def test_stop_aborts_running_collect_and_recollect_works(self):
         block = threading.Event()

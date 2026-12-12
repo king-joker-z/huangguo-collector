@@ -216,9 +216,14 @@ class DanryokuPhotoScraper:
         for attempt in range(3):
             try:
                 content, content_type = self.get_bytes(url)
-                image = Image.open(io.BytesIO(content))
-                image.load()
-                image.close()
+                if not content:
+                    raise DanryokuError("图片为空")
+                # 只解析文件头确认是有效图片，不做整图解码（原图字节原样落盘，
+                # 画质零影响；整图解码留到需要压缩/转码时再做，省大量 CPU）。
+                with Image.open(io.BytesIO(content)) as image:
+                    width, height = image.size
+                if width <= 0 or height <= 0:
+                    raise DanryokuError("图片尺寸为 0")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 temp = target.with_suffix(target.suffix + ".part")
                 temp.write_bytes(content)

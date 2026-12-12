@@ -158,6 +158,30 @@ class WriteWithShrinkTests(unittest.TestCase):
         with zipfile.ZipFile(out) as zf:
             self.assertEqual(zf.read("001.jpg"), raw)
 
+    def test_parallel_shrink_keeps_order_and_output(self) -> None:
+        # 多线程并行缩放不能打乱页序，输出也要和串行一致。
+        files = []
+        for index in range(6):
+            path = self.dir / f"{index + 1:03d}.jpg"
+            _big_jpeg(path, size=(1200 + index * 100, 1800 + index * 100))
+            files.append(path)
+
+        def shrink(path: Path, ext: str, data):
+            return ".jpg", b"page-" + path.name.encode()
+
+        serial = self.dir / "serial.cbz"
+        parallel = self.dir / "parallel.cbz"
+        write_cbz_from_files(files, serial, title="t", shrink=shrink, max_workers=1)
+        write_cbz_from_files(files, parallel, title="t", shrink=shrink, max_workers=4)
+
+        with zipfile.ZipFile(serial) as a, zipfile.ZipFile(parallel) as b:
+            names_a = [n for n in a.namelist() if not n.endswith(".xml")]
+            names_b = [n for n in b.namelist() if not n.endswith(".xml")]
+            self.assertEqual(names_a, [f"{i:03d}.jpg" for i in range(1, 7)])
+            self.assertEqual(names_a, names_b)
+            for name in names_a:
+                self.assertEqual(a.read(name), b.read(name))
+
 
 if __name__ == "__main__":
     unittest.main()

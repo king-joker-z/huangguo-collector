@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "2.3.3"
+VERSION = "2.3.4"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -235,17 +235,14 @@ DEFAULT_SETTINGS = {
     "sub_asr_hf_mirror": "https://hf-mirror.com",  # 本地模型下载源
     # ---- 写真采集：套图下载后合并 PDF，成功后删除工作目录里的原图 ----
     "photo_subdir": "写真",
-    "photo_workers": "2",          # 每本套图同时下载几张图
-    "photo_set_concurrency": "1",  # 同时采集几本套图（总并发=本值×photo_workers）
+    "photo_workers": "4",          # 每本套图同时下载几张图
+    "photo_set_concurrency": "2",  # 同时采集几本套图（总并发=本值×photo_workers）
     "photo_scan_workers": "6",     # 写真列表扫描并发：同时翻几页（分类内页级并发）
     "photo_detail_workers": "8",   # 写真详情/标签同步并发：同时打开几本详情页
-    "photo_merge_concurrency": "1",  # 同时合并几本 PDF；合并吃 CPU，默认 1
+    "photo_merge_concurrency": "1",  # 同时合并几本套图；合并吃 CPU，默认 1
     "photo_max_pages": "0",        # 每个分类单次扫描页数上限，0=全部
-    "photo_keep_images": "0",      # 1=生成 PDF 后保留原图（排障用）
-    "photo_pdf_quality": "70",     # PDF 内 JPEG 质量；CBZ 直通模式下只用于兜底转码
-    "photo_pdf_dpi": "150",        # PDF 取样 DPI；120 更快更小，150 更清晰
-    "photo_pdf_workers": "2",      # 单本 PDF 内并行转码页数，1-4；越高越快但更吃 CPU
-    "photo_cbz_raw": "1",          # 1=CBZ 直通打包下载到的原图（不重编码，无损且最快）；0=老的重编码
+    "photo_keep_images": "0",      # 1=打包 CBZ 后保留原图（排障用）
+    "photo_pdf_workers": "4",      # 单本 CBZ 内并行缩放/转码页数，1-8；越高越快但更吃 CPU
     "photo_cbz_transcode": "1",    # 1=webp/avif/heic 这类阅读器不认的页兜底转 JPEG
     "photo_cbz_shrink": "1",       # 1=直通时长边超阈值的页压缩；0=永远原图
     "photo_cbz_max_side": "1800",  # 压缩阈值：长边超过它才重编码
@@ -253,6 +250,7 @@ DEFAULT_SETTINGS = {
     "photo_cover_width": "600",    # 列表封面最大宽度
     "photo_batch_limit": "30",     # 未勾选具体套图时，单次批量采集上限
     "photo_auto_collect_limit": "50",  # 扫描后自动入队的上限，避免一次排几千本
+    "photo_tag_resync_days": "7",   # 标签同步跳过最近 N 天已同步的套图；0=每次全量刷新
     "photo_scan_exclude": "",       # 定时/全量扫描排除的分类 key，逗号分隔
     "photo_hide_categories": "",     # 写真分类树/列表不展示的分类 key，逗号分隔；不影响文件
 }

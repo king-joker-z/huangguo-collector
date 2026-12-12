@@ -25,8 +25,7 @@ from .domain.progress import (
 from .job_registry import JobRegistry
 from .photo_db import PhotoStore
 from .photos_cbz import page_count as cbz_page_count
-from .photos_cbz import page_name, write_cbz, write_cbz_from_files
-from .photos_pdf import render_pages
+from .photos_cbz import write_cbz_from_files
 from .settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -810,14 +809,17 @@ class PhotoManager:
         while next_page <= limit:
             if self.scan_stop.is_set():
                 raise XiurenError("扫描已停止")
-            wave = list(range(next_page, limit + 1))
-            next_page = limit + 1
+            # 分批提交：一页一个 future，不能把一个分类几千页一次性全塞进线程池
+            # （大分类会瞬间堆出上万个 future）。每次只放 workers*4 页。
+            batch = max(1, workers * 4)
+            pages = list(range(next_page, min(limit, next_page + batch - 1) + 1))
+            next_page = pages[-1] + 1
             executor = ThreadPoolExecutor(
-                max_workers=max(1, min(workers, len(wave))),
+                max_workers=max(1, min(workers, len(pages))),
                 thread_name_prefix="photo-page",
             )
             futures = {executor.submit(self._fetch_listing_page, scraper, url, p): p
-                       for p in wave}
+                       for p in pages}
             try:
                 for future in as_completed(futures):
                     if self.scan_stop.is_set():
@@ -978,10 +980,25 @@ class PhotoManager:
         以前逐本串行 + 每本 sleep 0.08s，十几万本根本跑不完。
         """
         job = self.tag_job
+        skipped_fresh = 0
         try:
             ids = self.store.collect_ids(
                 filters={**filters, "state": filters.get("state") or "all"}, limit=limit)
+            # 增量：最近 N 天已同步过、已有标签且已知图片数的套图直接跳过，
+            # 避免「刚扫描同步完又点同步标签」把十几万本全重抓一遍。
+            resync_days = self.settings.get_int("photo_tag_resync_days", 7, group="photo")
+            if resync_days > 0 and ids:
+                from datetime import datetime, timedelta
+
+                cutoff = (datetime.now() - timedelta(days=resync_days)).strftime(
+                    "%Y-%m-%d %H:%M:%S")
+                fresh = self.store.tag_sync_fresh_ids(ids, cutoff)
+                if fresh:
+                    skipped_fresh = len(fresh)
+                    ids = [item for item in ids if item not in fresh]
             total = len(ids)
+            if skipped_fresh:
+                self._log(job, f"标签同步：{skipped_fresh} 本最近已同步，自动跳过")
             workers = self._photo_detail_workers()
             with self.lock:
                 job["total"] = total
@@ -1036,7 +1053,11 @@ class PhotoManager:
                 job["finished_at"] = now_str()
                 job["updated_at"] = now_str()
                 job["current"] = ""
-            self._log(job, f"标签同步完成：成功 {job['done']} 本，失败 {job['failed']} 本")
+            self._log(
+                job,
+                f"标签同步完成：成功 {job['done']} 本，失败 {job['failed']} 本"
+                + (f"，跳过 {skipped_fresh} 本已同步" if skipped_fresh else ""),
+            )
         except Exception as exc:
             canceled = "已停止" in str(exc) or self.tag_stop.is_set()
             if not canceled:
@@ -1120,7 +1141,7 @@ class PhotoManager:
         # B11：每代 worker 自己的一份取消标志（实例级 Event，换代时清空）。
         cancelled = self._collect_cancelled
         cancelled.clear()
-        set_workers = max(1, min(self.settings.get_int("photo_set_concurrency", 1, group="photo"), 6))
+        set_workers = max(1, min(self.settings.get_int("photo_set_concurrency", 2, group="photo"), 6))
         futures = {}
         pool = ThreadPoolExecutor(max_workers=set_workers, thread_name_prefix="photo-set")
         stopped_early = False
@@ -1295,12 +1316,14 @@ class PhotoManager:
         images = detail.get("images") or []
         if not images:
             raise XiurenError("详情页没有解析到图片")
-        self.store.update_set(
-            set_id, title=detail["title"], cover_url=detail.get("cover_url") or "",
-            published_at=detail.get("published_at") or "", tags=detail.get("tags") or [],
-            total_images=len(images), last_scraped_at=now_str(), error="",
-        )
-        self.store.replace_images(set_id, images)
+        # 详情字段与整批图片记录一个事务写完：一页几百条 INSERT 不再逐条提交。
+        with self.db.transaction():
+            self.store.update_set(
+                set_id, title=detail["title"], cover_url=detail.get("cover_url") or "",
+                published_at=detail.get("published_at") or "", tags=detail.get("tags") or [],
+                total_images=len(images), last_scraped_at=now_str(), error="",
+            )
+            self.store.replace_images(set_id, images)
         # F07：采集开始不再清空工作目录。先按库里已有的图片记录，复用工作目录里
         # 已下载好的图片（失败重试只补下载缺失的）；库里记的旧路径若还在，也拷回
         # 工作目录复用。工作目录按套图隔离（.work/<set_id>），见 F01。
@@ -1313,23 +1336,27 @@ class PhotoManager:
                 already[int(item["idx"])] = path
         todo: list[dict] = []
         done = 0
+        reuse_rows: list[tuple] = []
         for item in images:
             idx = int(item["idx"])
             path = work / f"{idx:04d}.img"
             if path.is_file() and path.stat().st_size > 0:
                 done += 1
-                self.store.set_image_done(set_id, idx, str(path), path.stat().st_size, "")
+                reuse_rows.append((idx, str(path), path.stat().st_size, ""))
                 continue
             src = already.get(idx)
             if src:
                 try:
                     shutil.copyfile(src, path)
                     done += 1
-                    self.store.set_image_done(set_id, idx, str(path), path.stat().st_size, "")
+                    reuse_rows.append((idx, str(path), path.stat().st_size, ""))
                     continue
                 except OSError:
                     pass
             todo.append(item)
+        if reuse_rows:
+            # 断点复用也批量写库：几百张复用不再逐张提交。
+            self.store.set_images_done_bulk(set_id, reuse_rows)
         if done:
             self.store.update_set(set_id, downloaded_images=done)
             logger.info("写真断点续采 id=%s：复用已下载 %d/%d 张", set_id, done, len(images))
@@ -1344,14 +1371,27 @@ class PhotoManager:
                 self.collect_job["current_total"] = len(images)
             self.collect_job["current"] = self._collect_current_locked(self.collect_job)
             self.collect_job["updated_at"] = now_str()
-        workers = max(1, min(self.settings.get_int("photo_workers", 2, group="photo"), 8))
+        workers = max(1, min(self.settings.get_int("photo_workers", 4, group="photo"), 8))
         failures: list[str] = []
+        pending_rows: list[tuple] = []
+        last_flush = time.time()
 
         def fetch(item: dict) -> tuple[int, Path, int, str]:
             idx = int(item["idx"])
             path = work / f"{idx:04d}.img"
             size, ctype = scraper.download_image(str(item["url"]), path)
             return idx, path, size, ctype
+
+        def flush_rows(force: bool = False) -> None:
+            nonlocal pending_rows, last_flush
+            if not pending_rows:
+                return
+            if not force and len(pending_rows) < 16 and time.time() - last_flush < 0.5:
+                return
+            self.store.set_images_done_bulk(set_id, pending_rows)
+            self.store.update_set(set_id, downloaded_images=done)
+            pending_rows = []
+            last_flush = time.time()
 
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="photo-img") as pool:
             futures = [pool.submit(fetch, item) for item in todo]
@@ -1360,7 +1400,7 @@ class PhotoManager:
                 try:
                     idx, path, size, ctype = future.result()
                     done += 1
-                    self.store.set_image_done(set_id, idx, str(path), size, ctype)
+                    pending_rows.append((idx, str(path), size, ctype))
                     with self.lock:
                         entry = (self.collect_job.get("sets") or {}).get(int(set_id))
                         if entry is not None:
@@ -1370,11 +1410,13 @@ class PhotoManager:
                             self.collect_job["current_done"] = done
                             self.collect_job["current_total"] = len(images)
                         self.collect_job["updated_at"] = now_str()
-                    self.store.update_set(set_id, downloaded_images=done)
+                    # 图片路径/计数批量落库（每 16 张或 0.5s 一次），不再每张两次提交。
+                    flush_rows()
                 except Exception as exc:
                     if "已停止" in str(exc):
                         raise
                     failures.append(str(exc)[:240])
+        flush_rows(force=True)
         self._check_collect_stopped(epoch)
         if failures:
             if len(failures) >= len(images):
@@ -1559,7 +1601,7 @@ class PhotoManager:
         质量取高档：直通模式的目标是无损，个别兜底页不该被 PDF 的质量设置
         再砍一刀。绝大多数下载图是 JPEG/PNG，根本不会走到这里。
         """
-        quality = max(92, self.settings.get_int("photo_pdf_quality", 82, group="photo"))
+        quality = max(92, self.settings.get_int("photo_cbz_quality", 85, group="photo"))
         with open(path, "rb") as fh, Image.open(fh) as image:
             image.load()
             image = ImageOps.exif_transpose(image)
@@ -1609,8 +1651,10 @@ class PhotoManager:
                               max(1, round(image.size[1] * ratio)))
                     image = image.resize(target, Image.LANCZOS)
                     buf = io.BytesIO()
-                    image.save(buf, "JPEG", quality=quality, optimize=True,
-                               progressive=True, subsampling=0)
+                    # optimize/progressive 只影响编码耗时与一点点体积，不影响画质；
+                    # 关掉后同样 q85 下编码快一截，体积略大（对整体影响很小）。
+                    image.save(buf, "JPEG", quality=quality, optimize=False,
+                               progressive=False, subsampling=0)
         except Exception:
             logger.warning("CBZ 页面压缩失败，改按原图打包 path=%s", path, exc_info=True)
             return None
@@ -1686,23 +1730,10 @@ class PhotoManager:
                 return write_cbz_from_files(
                     ordered, tmp, title=detail["title"], progress=on_progress,
                     transcode=transcode, shrink=shrink,
+                    max_workers=self.settings.get_int("photo_pdf_workers", 4, group="photo"),
                 )
 
-            def _write_reencoded(tmp: Path, on_progress) -> dict:
-                """老路径：统一转 JPEG 并按 150 DPI 缩放。只有显式关掉直通才走这里。"""
-                parts = render_pages(
-                    ordered,
-                    quality=self.settings.get_int("photo_pdf_quality", 70, group="photo"),
-                    dpi=self.settings.get_int("photo_pdf_dpi", 150, group="photo"),
-                    workers=self.settings.get_int("photo_pdf_workers", 1, group="photo"),
-                    progress=on_progress,
-                )
-                entries = [(page_name(index, len(parts), ".jpg"), part[0])
-                           for index, part in enumerate(parts, 1)]
-                return write_cbz(entries, tmp, title=detail["title"])
-
-            raw_mode = self.settings.get_bool("photo_cbz_raw", True, group="photo")
-            writer = _write_raw if raw_mode else _write_reencoded
+            writer = _write_raw
             if self._merge_epoch != epoch:
                 raise XiurenError("已停止")
             # F03：先把新成品写到同目录临时路径并校验，成功后再原子替换旧成品；

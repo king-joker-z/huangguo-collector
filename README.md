@@ -41,6 +41,15 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 2.3.4 移除 PDF 相关功能（旧 PDF 已全部转成 CBZ）
+- 删除「PDF 转 CBZ」转换功能：`app/convert_photo_cbz.py`、`/api/photos/cbz/convert`、`/api/photos/cbz/status` 与写真页对应按钮/轮询。
+- 删除「PDF 叠图/错位修复」功能：`app/repair_photo_pdf.py`、`/api/photos/pdf-repair`、`/api/photos/pdf-repair/status` 与写真页对应按钮/轮询。
+- 删除旧「CBZ 重编码」模式（`photo_cbz_raw`）与 `app/photos_pdf.py`：CBZ 只剩「原图直通 + 按需压缩 / 兜底转码」一条路径；`photo_pdf_workers` 保留，表示单本 CBZ 内并行缩放/转码页数。
+- 清理纯 PDF 设置项 `photo_pdf_quality`、`photo_pdf_dpi`。已生成的 CBZ 与下载逻辑不受影响，`pdf_path` 等字段名沿用（实际指向 `.cbz`）。
+- 性能：采集图片路径/计数按「每 16 张或 0.5 秒」批量落库；「同步标签」默认跳过最近 7 天已同步且有标签的套图（`photo_tag_resync_days`，0=全量）。列表扫描按 `workers*4` 分批提交页码任务，避免大分类堆出上万个 future。
+- 全量 499 条测试通过。
+- 下文 1.15.x 里关于 PDF 转换 / 修复的章节为历史存档，相关命令与接口已不存在。
+
 ## 2.3.3 下载并发真正生效 + 写真扫描/标签并发提速
 - 修「下载并发设了 10 只跑两三路」：下载 worker 池是全进程共享的，但 `concurrency` / `site_concurrency` 以前按分区保存、启动只读全局值，重启就退回默认。现在保存时始终写全局作用域，启动/reload 还把历史分区值取最大合并成一份全局值并统一分区行（幂等迁移），设置页提示改为「保存后自动生效」。
 - 写真列表扫描从逐页串行（每页还 sleep 0.12s）改为页级并发（`photo_scan_workers` 默认 6），单页失败只跳过该页；详情/标签同步改为分批并发（`photo_detail_workers` 默认 8）且随时可停；「同步标签」改为按当前筛选全量推进。

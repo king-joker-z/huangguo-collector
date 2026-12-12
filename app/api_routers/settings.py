@@ -199,6 +199,10 @@ def fs_mkdir(payload: dict = Body(...)):
 def update_settings(payload: dict = Body(...), group: str = ""):
     settings = _settings()
     payload = dict(payload or {})
+    # 2.3.4 删除了这几个旧设置键；老浏览器缓存的 app.js 仍可能带上它们，
+    # 不静默丢弃会让整次保存因「未知设置键」失败。这里直接忽略。
+    for _legacy in ("photo_cbz_raw", "photo_pdf_quality", "photo_pdf_dpi"):
+        payload.pop(_legacy, None)
     # H01 脱敏后的回写保护：GET 不再返回敏感值，前端保存时敏感字段是空串；
     # 空串表示“保持原值”，不要把它存成空而把 Cookie/Key 清掉。
     # 真想清空敏感值时，显式传 "__CLEAR__"。
