@@ -1149,8 +1149,11 @@ class SubtitleTranslator:
             # C3：识别本身会把所有核吃满，先拿全局重型名额；名额在 held 标记下
             # 由外层 finally 统一归还，异常/取消都不会漏放。放在抽音轨之后拿，
             # 是为了不把「等音频抽取」的时间也占着名额。
-            acquire_heavy()
-            heavy_held = True
+            # 返回值必须接住：没拿到（等名额期间被取消）就抛 CanceledError 退出，
+            # 否则 finally 里会多还一个名额、把闸门计数顶高。
+            heavy_held = acquire_heavy(cancel=cancel)
+            if not heavy_held:
+                raise CanceledError()
             try:
                 samples = read_wav_float32(audio)
                 segments, info = model.transcribe(

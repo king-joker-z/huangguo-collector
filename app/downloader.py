@@ -1233,8 +1233,15 @@ class DownloadManager:
             # C3：拿到转码专有闸门后再占一个全局重型名额。顺序固定为「先专有、
             # 后全局」，而语音识别/PDF 渲染只拿全局闸门，因此不存在等待环。
             # 目的是别让转码和识别/PDF 渲染叠在一起把 CPU 全吃满。
-            acquire_heavy()
-            heavy_held = True
+            # 等待期间每秒探一次取消，别让「点了停止」卡在排队上；返回值必须接住，
+            # 没拿到就归还转码专有闸门退出，否则 finally 里会多还一个 heavy 名额。
+            heavy_held = acquire_heavy(cancel=lambda: (
+                not self._is_current_generation(task_id, generation)
+                or self._is_stopped(task_id)))
+            if not heavy_held:
+                _TRANSCODE_SEM.release()
+                transcode_held = False
+                raise CanceledError()
         try:
             proc = subprocess.Popen(
                 cmd,
