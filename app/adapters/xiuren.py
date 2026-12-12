@@ -101,7 +101,9 @@ class XiurenPhotoScraper:
     # ------------------------------------------------------------------ HTTP
     def get_text(self, url: str, timeout: int = 30) -> str:
         try:
-            response = self.session.get(_abs(url), timeout=(10, timeout))
+            # 用线程局部 session：写真扫描/详情同步现在是多线程并发抓取，
+            # 共用一个 requests.Session 在并发下连接池/状态不安全。
+            response = self._thread_session().get(_abs(url), timeout=(10, timeout))
         except requests.RequestException as exc:
             raise XiurenError(f"请求失败：{exc}") from exc
         if response.status_code >= 400:

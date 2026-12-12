@@ -193,6 +193,14 @@ class ApiFixTests(unittest.TestCase):
         self.assertEqual(fresh.get("quality", "h264"), "h264")
         self.assertEqual(fresh.get("quality"), "hevc")
 
+    def test_save_concurrency_on_group_page_writes_global_pool(self):
+        # 回归：在分区页保存下载并发，必须同时落到全局值，否则重启后又退回默认。
+        api.update_settings({"concurrency": "10"}, group="duanju")
+        self.assertEqual(self.settings.get("concurrency"), "10")
+        self.assertEqual(self.settings.get("concurrency", group="duanju"), "10")
+        self.assertEqual(self.settings.get_scoped_int("concurrency", 1, group=""), 10)
+        self.assertEqual(self.downloads.configured_workers, 10)
+
     def test_saved_download_root_survives_reload(self):
         self.settings.update({"download_root": str(self.root / "library")})
         self.settings.reload()

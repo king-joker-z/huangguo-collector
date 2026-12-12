@@ -1,4 +1,4 @@
-﻿"""全局路径与默认配置。"""
+"""全局路径与默认配置。"""
 from __future__ import annotations
 
 import os
@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "2.3.2"
+VERSION = "2.3.3"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -237,6 +237,8 @@ DEFAULT_SETTINGS = {
     "photo_subdir": "写真",
     "photo_workers": "2",          # 每本套图同时下载几张图
     "photo_set_concurrency": "1",  # 同时采集几本套图（总并发=本值×photo_workers）
+    "photo_scan_workers": "6",     # 写真列表扫描并发：同时翻几页（分类内页级并发）
+    "photo_detail_workers": "8",   # 写真详情/标签同步并发：同时打开几本详情页
     "photo_merge_concurrency": "1",  # 同时合并几本 PDF；合并吃 CPU，默认 1
     "photo_max_pages": "0",        # 每个分类单次扫描页数上限，0=全部
     "photo_keep_images": "0",      # 1=生成 PDF 后保留原图（排障用）

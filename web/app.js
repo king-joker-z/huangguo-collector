@@ -3628,9 +3628,9 @@
           </div>
         </div>
         <div class="field"><label>每个分类页数上限（0 = 全部页）</label><input id="photo-scan-pages" type="number" min="0" value="0"></div>
-        <label class="checkbox-line"><input type="checkbox" id="photo-scan-details" ${detailDefault ? 'checked' : ''}> 同时同步详情与标签（慢，会逐本打开详情页）</label>
+        <label class="checkbox-line"><input type="checkbox" id="photo-scan-details" ${detailDefault ? 'checked' : ''}> 同时同步详情与标签（并发抓取，推荐）</label>
         <label class="checkbox-line"><input type="checkbox" id="photo-scan-auto"> 扫描完成后自动入队采集新套图（最多 50 本）</label>
-        <div class="scan-note" style="margin-top:12px">首次会按 ${leaves.length} 个叶子分类逐页抓列表；如果全部分类都选、页数填 0，会翻完站点全部分页，耗时较长。Danryoku 的列表不显示日期，勾选详情同步会补上发布日期与模特标签。采集时每本 4 线程下载图片，打包 CBZ 后删除原图。</div>
+        <div class="scan-note" style="margin-top:12px">首次会按 ${leaves.length} 个叶子分类逐页抓列表；如果全部分类都选、页数填 0，会翻完站点全部分页。列表页和详情页都会并发抓取（并发数在「写真设置 → 采集」里调），比以前的逐页/逐本串行快数倍。Danryoku 的列表不显示日期，勾选详情同步会补上发布日期与模特标签。</div>
       </div>
       <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="photo-scan-start">开始扫描</button></div>
     `, { wide: true });
@@ -3693,11 +3693,11 @@
 
   async function photoSyncTags() {
     const p = state.photo;
-    if (!confirm('将按当前筛选同步前 200 本的详情标签，逐本打开详情页，耗时较长。继续？')) return;
+    if (!confirm('将按当前筛选同步全部套图的详情标签（可随时点“停止”中断）。并发抓取，比逐个点快很多。继续？')) return;
     try {
       const res = await api('/photos/tags/sync', {
         method: 'POST',
-        body: { filters: { category: p.category, tag: p.tag, q: p.q, state: p.state === 'favorite' ? 'all' : p.state, source: p.source || '' }, limit: 200 },
+        body: { filters: { category: p.category, tag: p.tag, q: p.q, state: p.state === 'favorite' ? 'all' : p.state, source: p.source || '' }, limit: 0 },
       });
       toast(res.message || '已开始同步标签', 'ok');
       await refreshPhotoStatus();
@@ -4391,6 +4391,14 @@
                   <input type="number" min="1" max="6" step="1" data-setting="photo_set_concurrency" value="${h(s.photo_set_concurrency || '3')}">
                   <div class="help">建议 2-3；总下载线程 = 本值 × 每本图片并发。站点限流或磁盘吃紧时降到 1。</div>
                 </div>
+                <div class="field"><label>列表扫描并发（页）</label>
+                  <input type="number" min="1" max="32" step="1" data-setting="photo_scan_workers" value="${h(s.photo_scan_workers || '6')}">
+                  <div class="help">同时翻多少页。书籍多时调高到 8-12 可数倍加速；被站点限流时调低。</div>
+                </div>
+                <div class="field"><label>详情/标签并发（本）</label>
+                  <input type="number" min="1" max="32" step="1" data-setting="photo_detail_workers" value="${h(s.photo_detail_workers || '8')}">
+                  <div class="help">同时打开多少本详情页抓标签。扫描同步详情、批量同步标签都用它。调到 8-16 明显更快。</div>
+                </div>
                 <div class="field"><label>同时打包 CBZ 数</label>
                   <input type="number" min="1" max="2" step="1" data-setting="photo_merge_concurrency" value="${h(s.photo_merge_concurrency || '1')}">
                   <div class="help">合并很吃 CPU，建议 1；下载完会立刻释放下载槽，进入独立合并队列。</div>
@@ -4622,7 +4630,7 @@
             <div class="set-grid grid3">
               <div class="field"><label>下载并发</label>
                 <input type="number" min="1" max="16" data-setting="concurrency" value="${h(s.concurrency || '2')}">
-                <div class="help">同时下载的分集数，最多 16；改完重启生效。</div>
+                <div class="help">同时下载的分集数，最多 16；保存后自动生效。</div>
                 <div class="help" id="concurrency-runtime">当前进程 ${runtimeConc} 路，实际最多 ${runtimeEff} 集同时下载（同站 ${runtimeSite > 0 ? runtimeSite : '不限'}${runtimeSite > 0 && runtimeSite < runtimeConc ? '，正在限制总并发' : ''}）。</div>
               </div>
               <div class="field"><label>磁盘保留空间（GB）</label>
@@ -7082,7 +7090,7 @@
             const saved = $('#photo-hide-saved');
             if (saved) saved.textContent = String(hideBoxes.filter((box) => box.checked).length);
           }
-          toast(restart ? '设置已保存，下载并发重启后生效' : '设置已保存', 'ok');
+          toast(restart ? '设置已保存，下载并发会自动调整' : '设置已保存', 'ok');
           markSettingsDirty(false);
           loadStats();
         }

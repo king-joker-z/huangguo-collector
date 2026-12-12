@@ -14,7 +14,7 @@ from pathlib import Path
 from PIL import Image
 
 from app.photos_cbz import (
-    COMIC_INFO, page_count, read_cbz, sniff_image_ext, write_cbz_from_files,
+    COMIC_INFO, page_count, page_name, read_cbz, sniff_image_ext, write_cbz_from_files,
 )
 
 
@@ -127,6 +127,34 @@ class WriteFromFilesTests(unittest.TestCase):
             write_cbz_from_files([], target, title="x")
         self.assertFalse(target.exists())
         self.assertFalse(target.with_suffix(".cbz.part").exists())
+
+    def test_transcode_failure_does_not_abort_whole_book(self):
+        # 坏 webp：魔数让嗅探识别为 webp，但解码失败。单页转码失败不能整本失败。
+        bad = self.root / "001.img"
+        bad.write_bytes(b"RIFF\x00\x00\x00\x00WEBP" + b"\x00" * 64)
+        good = self.root / "002.img"
+        good.write_bytes(_jpeg())
+
+        def boom(path, ext):
+            raise ValueError("decode error")
+
+        target = self.root / "mixed.cbz"
+        result = write_cbz_from_files([bad, good], target, title="x", transcode=boom)
+        self.assertEqual(result["pages"], 2)
+        pages, _ = read_cbz(target)
+        names = [name for name, _ in pages]
+        self.assertEqual(names, ["001.webp", "002.jpg"])
+        # 坏页按原图字节兜底打包，另一页照常
+        self.assertEqual(pages[0][1], bad.read_bytes())
+
+
+class PageNameTests(unittest.TestCase):
+    def test_pads_multiple_of_total_pages(self):
+        self.assertEqual(page_name(1, 4, ".jpg"), "001.jpg")
+        # 超过 999 页时按 4 位补零，避免 1000.jpg 排到 999.jpg 前面。
+        self.assertEqual(page_name(1, 1200, ".jpg"), "0001.jpg")
+        names = sorted(page_name(i, 1200, ".jpg") for i in (999, 1000))
+        self.assertEqual(names, ["0999.jpg", "1000.jpg"])
 
 
 def zf_compress(infos: dict[str, int], name: str) -> int:

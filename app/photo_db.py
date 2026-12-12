@@ -446,6 +446,32 @@ class PhotoStore:
             params.append(int(limit))
         return [int(row["id"]) for row in self.db.query(sql, params)]
 
+    def states_for_ids(self, ids: list[int]) -> dict[int, str]:
+        """批量取 id→state，避免对每个 id 单独 get_set（那会连带查图片表）。"""
+        clean = [int(item) for item in ids]
+        out: dict[int, str] = {}
+        for start in range(0, len(clean), 500):
+            chunk = clean[start:start + 500]
+            marks = ",".join("?" for _ in chunk)
+            for row in self.db.query(
+                f"SELECT id,state FROM photo_sets WHERE id IN ({marks})", chunk
+            ):
+                out[int(row["id"])] = str(row["state"] or "")
+        return out
+
+    def mark_queued(self, ids: list[int]) -> None:
+        """把一批套图标成 queued（一条 UPDATE / 500 本，避免逐本提交）。"""
+        clean = [int(item) for item in ids]
+        ts = now_str()
+        for start in range(0, len(clean), 500):
+            chunk = clean[start:start + 500]
+            marks = ",".join("?" for _ in chunk)
+            self.db.execute(
+                f"UPDATE photo_sets SET state='queued', error='', updated_at=? "
+                f"WHERE id IN ({marks})",
+                [ts, *chunk],
+            )
+
     def relink_cbz_paths(self) -> int:
         """PDF 转成 CBZ 后，把还指着 .pdf 的记录改到同名 .cbz 上。"""
         from pathlib import Path

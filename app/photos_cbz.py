@@ -9,9 +9,12 @@ CBZ 和 PDF 的区别就是「不用排版」：一张图一个文件，阅读�
 from __future__ import annotations
 
 import io
+import logging
 import zipfile
 from pathlib import Path
 from xml.sax.saxutils import escape
+
+logger = logging.getLogger(__name__)
 
 COMIC_INFO = "ComicInfo.xml"
 
@@ -42,6 +45,16 @@ def sniff_image_ext(head: bytes, fallback: str = ".jpg") -> str:
         if head.startswith(magic):
             return ext
     return fallback
+
+
+def page_name(index: int, total: int, ext: str) -> str:
+    """页码文件名：按总页数补零。
+
+    以前固定 ``:03d``，超过 999 页时 ``1000.jpg`` 会按字典序排在 ``999.jpg``
+    前面，阅读器里页序直接乱掉。这里按总页数决定宽度（最少 3 位）。
+    """
+    width = max(3, len(str(max(1, int(total)))))
+    return f"{int(index):0{width}d}{ext}"
 
 
 def comic_info_xml(title: str, pages: int, series: str = "") -> bytes:
@@ -110,6 +123,7 @@ def write_cbz_from_files(files: list[str | Path], out_path: str | Path, title: s
     if not files:
         raise ValueError("没有可写入的页面")
     written = 0
+    total = len(files)
     temp = out.with_suffix(out.suffix + ".part")
     try:
         with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
@@ -118,19 +132,28 @@ def write_cbz_from_files(files: list[str | Path], out_path: str | Path, title: s
                     ext = sniff_image_ext(fh.read(32))
                 data = None
                 if transcode is not None and ext not in UNIVERSAL_EXTS:
-                    ext, data = transcode(path, ext)
+                    try:
+                        ext, data = transcode(path, ext)
+                    except Exception:
+                        # 单页兜底转码失败（坏图/解码不支持）不能连累整本：
+                        # 退回原图打包并留 warning，其余页照常。CHANGELOG 一直
+                        # 承诺的「某页解码失败不整本失败」此前只覆盖了 shrink。
+                        logger.warning("CBZ 兜底转码失败，按原图打包：%s", path, exc_info=True)
+                        data = None
                 if shrink is not None:
                     shrunk = shrink(path, ext, data)
                     if shrunk is not None:
                         ext, data = shrunk
                 if data is None:
                     # zf.write 是流式拷贝，不会把整本图读进内存。
-                    zf.write(path, arcname=f"{index:03d}{ext}", compress_type=zipfile.ZIP_STORED)
+                    zf.write(path, arcname=page_name(index, total, ext),
+                             compress_type=zipfile.ZIP_STORED)
                 else:
-                    zf.writestr(f"{index:03d}{ext}", data, compress_type=zipfile.ZIP_STORED)
+                    zf.writestr(page_name(index, total, ext), data,
+                                compress_type=zipfile.ZIP_STORED)
                 written += 1
                 if progress is not None:
-                    progress(written, len(files))
+                    progress(written, total)
             zf.writestr(COMIC_INFO, comic_info_xml(title or out.stem, written),
                         compress_type=zipfile.ZIP_DEFLATED)
         with zipfile.ZipFile(temp) as check:

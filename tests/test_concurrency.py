@@ -34,6 +34,17 @@ class ConcurrencySettingsTests(unittest.TestCase):
         manager = DownloadManager(self.db, self.settings, None)
         self.assertEqual(manager.configured_workers, 16)
 
+    def test_group_concurrency_is_promoted_to_global_on_startup(self):
+        # 「在分区页设了 10，重启后又退回默认」的回归：历史分区值启动时提升为全局值。
+        self.db.set_setting("concurrency", "2")
+        self.db.set_setting("film/concurrency", "10")
+        settings = Settings(self.db)
+        self.assertEqual(settings.get("concurrency"), "10")
+        self.assertEqual(settings.get("concurrency", group="film"), "10")
+        self.assertEqual(settings.get_scoped_int("concurrency", 1, group=""), 10)
+        manager = DownloadManager(self.db, settings, None)
+        self.assertEqual(manager.configured_workers, 10)
+
     def test_legacy_site_concurrency_one_is_migrated(self):
         self.db.set_setting("site_concurrency_migrated", "0")
         self.db.set_setting("site_concurrency", "1")

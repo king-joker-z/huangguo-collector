@@ -23,7 +23,7 @@ from typing import Callable
 from PIL import Image
 
 from .photos_cbz import page_count as cbz_page_count
-from .photos_cbz import write_cbz
+from .photos_cbz import page_name, write_cbz
 from .repair_photo_pdf import _jpeg_size, _pick_image, _rotate_upright, iter_pdfs
 
 logger = logging.getLogger(__name__)
@@ -47,6 +47,7 @@ def pdf_pages_to_entries(path: str | Path) -> list[tuple[str, bytes]]:
     if reader.is_encrypted:
         raise ValueError("PDF 已加密")
     entries: list[tuple[str, bytes]] = []
+    total_pages = len(reader.pages)
     for page in reader.pages:
         image = _pick_image(page)
         if image is None:
@@ -65,7 +66,7 @@ def pdf_pages_to_entries(path: str | Path) -> list[tuple[str, bytes]]:
             pil = Image.open(io.BytesIO(data))
             pil.load()
             data = _encode(pil)
-        entries.append((f"{len(entries) + 1:03d}.jpg", data))
+        entries.append((page_name(len(entries) + 1, total_pages, ".jpg"), data))
     return entries
 
 
@@ -82,9 +83,10 @@ def convert_pdf(path: str | Path, *, root: str | Path | None = None,
         raise ValueError("PDF 里没有页面")
     source_size = source.stat().st_size
     result = write_cbz(entries, target, title=source.stem)
-    if cbz_page_count(target) != len(entries):
+    written_pages = cbz_page_count(target)
+    if written_pages != len(entries):
         target.unlink(missing_ok=True)
-        raise ValueError(f"CBZ 页数校验失败：{cbz_page_count(target)} != {len(entries)}")
+        raise ValueError(f"CBZ 页数校验失败：{written_pages} != {len(entries)}")
 
     if not keep_pdf:
         base = Path(root) if root else source.parent

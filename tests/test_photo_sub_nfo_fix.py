@@ -498,6 +498,21 @@ class PhotoFixTests(unittest.TestCase):
         self.assertFalse(old.exists())
         self.assertNotEqual(Path(row["pdf_path"]).read_bytes(), b"old-cbz-bytes")
 
+    def test_same_title_merge_targets_are_reserved_not_collided(self):
+        # 两本同名套图并发合并时，第二本必须换到 [id] 文件名，不能写同一个 .cbz。
+        manager = self._manager(FakePhotoScraper(total=1))
+        row1 = {"id": 1, "title": "同名套图", "category_label": "某分类", "pdf_path": ""}
+        row2 = {"id": 2, "title": "同名套图", "category_label": "某分类", "pdf_path": ""}
+        t1 = manager._pdf_target(row1, {"title": "同名套图"})
+        t2 = manager._pdf_target(row2, {"title": "同名套图"})
+        self.assertNotEqual(t1, t2)
+        with manager.lock:
+            manager._merge_targets.discard(str(t1))
+            manager._merge_targets.discard(str(t2))
+        # 归还后原文件名可再次使用（失败重试不残留 [id] 后缀）。
+        t3 = manager._pdf_target(row1, {"title": "同名套图"})
+        self.assertEqual(t3, t1)
+
     # F04
     def test_stop_aborts_running_collect_and_recollect_works(self):
         block = threading.Event()

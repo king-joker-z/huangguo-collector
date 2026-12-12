@@ -42,6 +42,13 @@ SENSITIVE_KEYS = frozenset({
     "sub_asr_key",
 })
 
+# 下载线程池是「全进程一个」，与分区无关。这两个键必须只有一套全局值：
+# - 以前设置页按分区保存（{group}/concurrency），而进程启动时只读全局值，
+#   于是「在某个分区把下载并发设成 10」重启后又退回默认，表现为「设了 10
+#   却只跑 2~3 路」。这里把它们统一收敛到全局作用域（见 _migrate_pool_keys
+#   与 api_routers/settings.update_settings）。
+POOL_SCOPED_KEYS = ("concurrency", "site_concurrency")
+
 
 def is_sensitive_key(key: str) -> bool:
     """是否敏感键：Cookie / 各类 API Key / 可能含账号口令的代理地址。"""
@@ -175,6 +182,8 @@ _INT_RANGES: dict[str, tuple[int, int]] = {
     "sub_asr_threads": (0, 64),
     "photo_workers": (1, 16),
     "photo_set_concurrency": (1, 10),
+    "photo_scan_workers": (1, 32),
+    "photo_detail_workers": (1, 32),
     "photo_merge_concurrency": (1, 8),
     "photo_max_pages": (0, 100000),
     "photo_pdf_quality": (1, 100),
@@ -264,6 +273,8 @@ class Settings:
         # 环境变量只进内置默认值（DEFAULT_SETTINGS 已在 config 里读过它），
         # 不再事后覆盖库里保存的值。见 download_root_source。
         self._migrate_legacy_site_concurrency()
+        # H06 后续：把历史上按分区保存的下载并发键合并成一份全局值。
+        self._migrate_pool_keys()
 
     @staticmethod
     def _decrypt_saved(saved: dict[str, str]) -> dict[str, str]:
@@ -310,6 +321,57 @@ class Settings:
             if changed:
                 logger.warning("旧版同站并发=1 已自动解除：%s", ", ".join(changed))
 
+    def _migrate_pool_keys(self) -> None:
+        """把历史遗留的分区级下载并发键合并成一份全局值。
+
+        下载 worker 池是全进程共享的，而旧版设置页按分区保存
+        ``{group}/concurrency``；进程启动时 ``configured_workers`` 只读全局值，
+        于是「在某个分区把下载并发设成 10」重启后又退回默认，用户看到的就是
+        「设了 10 却只跑两三路」。这里启动时把各分区的值取最大提升到全局，
+        并把分区行统一成同一份全局值，之后读写都只有一套值（幂等，可反复执行）。
+        """
+        with self.lock:
+            for key in POOL_SCOPED_KEYS:
+                group_keys: list[str] = []
+                group_values: list[int] = []
+                for storage_key, text in list(self._data.items()):
+                    if storage_key == key or not storage_key.endswith("/" + key):
+                        continue
+                    group_keys.append(storage_key)
+                    try:
+                        group_values.append(int(float(str(text).strip() or 0)))
+                    except (TypeError, ValueError):
+                        continue
+                if not group_keys:
+                    continue
+                current: int | None = None
+                if key in self._saved:
+                    try:
+                        current = int(float(str(self._data.get(key) or 0)))
+                    except (TypeError, ValueError):
+                        current = None
+                candidates = group_values + ([current] if current is not None else [])
+                target = max(candidates) if candidates else 0
+                if current != target:
+                    self.db.set_setting(key, str(target))
+                    self._data[key] = str(target)
+                    self._saved.add(key)
+                    logger.warning(
+                        "下载并发配置已从分区值合并为全局 %s=%s（原值 %s）",
+                        key, target, group_values,
+                    )
+                # 分区行统一改成同一份全局值：否则某个分区的旧值会盖住全局值，
+                # 设置页显示的和真实并发对不上，保存该分区时还会把池子缩回去。
+                for storage_key in group_keys:
+                    try:
+                        value = int(float(str(self._data.get(storage_key) or 0)))
+                    except (TypeError, ValueError):
+                        value = None
+                    if value != target:
+                        self.db.set_setting(storage_key, str(target))
+                        self._data[storage_key] = str(target)
+                        self._saved.add(storage_key)
+
     def reload(self) -> None:
         with self.lock:
             self._data = dict(DEFAULT_SETTINGS)
@@ -319,6 +381,7 @@ class Settings:
             saved = self._decrypt_saved(saved)
             self._data.update(saved)
             self._saved = set(saved)
+            self._migrate_pool_keys()
 
     @property
     def download_root_source(self) -> str:

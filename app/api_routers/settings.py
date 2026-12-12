@@ -210,6 +210,14 @@ def update_settings(payload: dict = Body(...), group: str = ""):
                 payload[key] = ""
     try:
         settings.update(payload, group=group)
+        # 下载并发 / 同站并发是「全进程单一 worker 池」的参数，必须写全局作用域。
+        # 否则在某个分区页设的值只落到 {group}/concurrency，进程重启后
+        # configured_workers 只读全局值又退回默认——这正是「设了 10 只跑两三路」
+        # 的根因。这里显式再写一遍全局值，保证重启后依然生效。
+        pool_payload = {key: payload[key] for key in ("concurrency", "site_concurrency")
+                        if key in payload}
+        if pool_payload:
+            settings.update(pool_payload, group="")
     except ValueError as exc:
         fail(str(exc), 400)
     concurrency_result = None

@@ -25,7 +25,7 @@ from .domain.progress import (
 from .job_registry import JobRegistry
 from .photo_db import PhotoStore
 from .photos_cbz import page_count as cbz_page_count
-from .photos_cbz import write_cbz, write_cbz_from_files
+from .photos_cbz import page_name, write_cbz, write_cbz_from_files
 from .photos_pdf import render_pages
 from .settings import Settings
 
@@ -119,6 +119,8 @@ class PhotoManager:
         self.worker: threading.Thread | None = None
         self.merge_queue: list[int] = []
         self.merge_active: set[int] = set()
+        # 正在合并占用的目标路径：防止两本同名套图并发合并写到同一个 .cbz。
+        self._merge_targets: set[str] = set()
         self.merge_worker: threading.Thread | None = None
         self.stop_event = threading.Event()
         # B11：worker 级取消标志。pool.shutdown(wait=False) 之后线程池里已提交的
@@ -725,110 +727,208 @@ class PhotoManager:
             self._log(job, f"扫描{'已停止' if canceled else '失败'}：{exc}",
                       "info" if canceled else "error")
 
-    def _scan_category(self, cat: dict, max_pages: int, job: dict, new_ids: list[int],
-                       base_pages: int = 0, remaining_pages: int = 0) -> int:
-        """扫一个分类，返回实际翻过的页数。
+    def _photo_scan_workers(self) -> int:
+        """写真列表扫描并发（同时翻几页）。"""
+        return max(1, min(32, self.settings.get_int("photo_scan_workers", 6, group="photo") or 6))
 
-        ``base_pages`` 是前面分类已翻页数，``remaining_pages`` 是后面分类的预计页数：
-        每翻一页就把「已翻 / 已知总量」的估算校正一次，条不会在分类边界卡住。
-        """
-        scraper = self.scraper_for(str(cat.get("source") or ""))
-        page = 1
-        total_pages = 1
-        scanned = 0
-        while page <= total_pages:
-            if self.scan_stop.is_set():
-                raise XiurenError("扫描已停止")
-            with self.lock:
-                job["page"] = page
-                job["sub_done"] = page - 1
-                job["sub_total"] = min(total_pages, max_pages) if max_pages else total_pages
-                job["current"] = str(cat["label"])
-                job["updated_at"] = now_str()
-            cards, total_pages, total_sets = scraper.fetch_listing(str(cat["url"]), page)
-            limit = min(int(total_pages or 1), max_pages) if max_pages else int(total_pages or 1)
-            with self.lock:
-                job["pages"] = limit
-                job["sub_total"] = limit
-                job["sub_done"] = page - 1
-                # 实际页数可能比上次记录的多：抬高分母，且永远不低于已完成的分子。
-                if int(job.get("total") or 0):
-                    job["pages_total"] = max(
-                        int(job.get("pages_total") or 0), base_pages + limit + remaining_pages,
-                    )
-                    job["total"] = max(job["pages_total"], int(job.get("done") or 0))
-                job["updated_at"] = now_str()
+    def _photo_detail_workers(self) -> int:
+        """写真详情/标签同步并发（同时打开几本详情页）。"""
+        return max(1, min(32, self.settings.get_int("photo_detail_workers", 8, group="photo") or 8))
+
+    def _ingest_cards(self, cards: list[dict], cat: dict, job: dict,
+                      new_ids: list[int]) -> None:
+        """把一页卡片写进库并更新 found/new 计数；整页一个事务，减少提交次数。"""
+        if not cards:
+            return
+        key = str(cat["key"])
+        label = str(cat["label"])
+
+        def write_all() -> None:
             for card in cards:
-                set_id, created = self.store.upsert_set(
-                    card, str(cat["key"]), str(cat["label"])
-                )
+                try:
+                    set_id, created = self.store.upsert_set(card, key, label)
+                except Exception as exc:
+                    logger.warning("写真卡片入库失败 %s：%s", card.get("site_id"), exc)
+                    continue
                 with self.lock:
                     job["found"] += 1
                     if created:
                         job["new"] += 1
                         new_ids.append(set_id)
-            self.store.set_category_stats(str(cat["key"]), total_pages, total_sets)
-            scanned += 1
-            with self.lock:
-                job["sub_done"] = page
-                # 总量未知时也要让「已扫页数」随翻页上涨（P0-1：indeterminate + 计数）。
-                job["done"] = base_pages + scanned
-                job["pages_done"] = job["done"]
-                if int(job.get("total") or 0):
-                    job["total"] = max(int(job["total"]), job["done"])
-                job["updated_at"] = now_str()
-            if max_pages and page >= max_pages:
-                break
-            if page >= total_pages:
-                break
-            page += 1
-            time.sleep(0.12)
-        return scanned
+
+        try:
+            with self.db.transaction():
+                write_all()
+        except Exception as exc:
+            # 事务整体失败（例如写锁超时）：退回逐条写，尽量不丢整页。
+            logger.warning("写真卡片批量入库失败，改为逐条写：%s", exc)
+            write_all()
+
+    @staticmethod
+    def _fetch_listing_page(scraper, url: str, page: int):
+        return scraper.fetch_listing(url, page)
+
+    def _scan_category(self, cat: dict, max_pages: int, job: dict, new_ids: list[int],
+                       base_pages: int = 0, remaining_pages: int = 0) -> int:
+        """扫一个分类，返回实际翻过的页数。
+
+        以前是「一个分类一页一页串行翻，每页之间还 sleep 0.12s」：十几万本
+        要翻几千页，网络往返全叠在一起，扫一次就是几小时起步。现在先取第 1 页
+        拿到总页数，其余页用线程池并发抓取（并发数取 ``photo_scan_workers``），
+        单页失败只跳过该页，不再连累整分类。
+
+        ``base_pages`` 是前面分类已翻页数，``remaining_pages`` 是后面分类的预计页数：
+        每翻一页就把「已翻 / 已知总量」的估算校正一次，条不会在分类边界卡住。
+        """
+        scraper = self.scraper_for(str(cat.get("source") or ""))
+        url = str(cat["url"])
+        cards, total_pages, total_sets = scraper.fetch_listing(url, 1)
+        total_pages = max(1, int(total_pages or 1))
+        limit = min(total_pages, max_pages) if max_pages else total_pages
+        self._ingest_cards(cards, cat, job, new_ids)
+        self.store.set_category_stats(str(cat["key"]), total_pages, total_sets)
+        processed = 1
+        with self.lock:
+            job["page"] = 1
+            job["pages"] = limit
+            job["sub_total"] = limit
+            job["sub_done"] = 1
+            job["current"] = str(cat["label"])
+            job["done"] = base_pages + processed
+            job["pages_done"] = job["done"]
+            if int(job.get("total") or 0):
+                job["pages_total"] = max(
+                    int(job.get("pages_total") or 0), base_pages + limit + remaining_pages,
+                )
+                job["total"] = max(int(job["pages_total"]), int(job.get("done") or 0))
+            job["updated_at"] = now_str()
+        if limit <= 1:
+            return processed
+
+        workers = self._photo_scan_workers()
+        next_page = 2
+        while next_page <= limit:
+            if self.scan_stop.is_set():
+                raise XiurenError("扫描已停止")
+            wave = list(range(next_page, limit + 1))
+            next_page = limit + 1
+            executor = ThreadPoolExecutor(
+                max_workers=max(1, min(workers, len(wave))),
+                thread_name_prefix="photo-page",
+            )
+            futures = {executor.submit(self._fetch_listing_page, scraper, url, p): p
+                       for p in wave}
+            try:
+                for future in as_completed(futures):
+                    if self.scan_stop.is_set():
+                        break
+                    page_no = futures[future]
+                    try:
+                        page_cards, page_total, page_sets = future.result()
+                    except Exception as exc:
+                        logger.warning("写真列表页失败 %s p%s：%s", cat.get("key"), page_no, exc)
+                        page_cards, page_total, page_sets = [], 0, 0
+                        with self.lock:
+                            # 单页失败不再中断整个分类，但必须留痕，避免悄悄漏书。
+                            job["errors"] = (job.get("errors") or [])[-9:] + [
+                                f"{cat.get('label')} 第{page_no}页: {str(exc)[:160]}"]
+                    self._ingest_cards(page_cards, cat, job, new_ids)
+                    processed += 1
+                    total_sets = page_sets or total_sets
+                    # 站点实际页数可能比首页显示的多：扩大范围，下一轮继续补。
+                    if not max_pages and int(page_total or 0) > limit:
+                        limit = int(page_total)
+                    with self.lock:
+                        job["page"] = page_no
+                        job["pages"] = limit
+                        job["sub_total"] = limit
+                        job["sub_done"] = min(processed, limit)
+                        job["done"] = base_pages + processed
+                        job["pages_done"] = job["done"]
+                        if int(job.get("total") or 0):
+                            job["total"] = max(int(job["total"]), job["done"])
+                        job["updated_at"] = now_str()
+            finally:
+                executor.shutdown(wait=not self.scan_stop.is_set(), cancel_futures=True)
+            if self.scan_stop.is_set():
+                raise XiurenError("扫描已停止")
+        if total_sets:
+            self.store.set_category_stats(str(cat["key"]), limit, total_sets)
+        return processed
 
     def stop_scan(self) -> None:
         self.scan_stop.set()
 
     # --------------------------------------------------------------- metadata
+    def _sync_detail_one(self, set_id: int) -> None:
+        """抓一本详情页并写回标题/封面/发布日期/标签/图片。"""
+        if self.scan_stop.is_set():
+            return
+        row = self.store.get_set(set_id)
+        if not row:
+            return
+        detail = self.scraper_for(str(row.get("source") or "")).fetch_detail(str(row["url"]))
+        images = detail.get("images") or []
+        fields: dict = {
+            "title": detail["title"],
+            "cover_url": detail.get("cover_url") or row.get("cover_url") or "",
+            "published_at": detail.get("published_at") or "",
+            "tags": detail.get("tags") or [],
+            "last_scraped_at": now_str(),
+        }
+        if images:
+            # F06：详情解析出空图片列表时，不替换已有图片记录、不把总图数写成 0。
+            fields["total_images"] = int(detail.get("total_images") or 0) or len(images)
+            with self.db.transaction():
+                self.store.update_set(set_id, **fields)
+                self.store.replace_images(set_id, images)
+        else:
+            self.store.update_set(set_id, **fields)
+
     def _sync_details_for_ids(self, ids: list[int], job: dict | None = None) -> None:
-        for index, set_id in enumerate(ids, 1):
+        """并发同步一批详情/标签。
+
+        以前是「一本一本串行打开详情页」：十几万本要开十几万次详情页，
+        网络往返一叠加就是一两天。现在按 ``photo_detail_workers`` 并发
+        （默认 8），分批推进，支持随时停止，进度仍然逐本更新。
+        """
+        ids = list(dict.fromkeys(int(item) for item in ids))
+        if not ids:
+            return
+        total = len(ids)
+        workers = self._photo_detail_workers()
+        if job is not None:
+            with self.lock:
+                job["sub_total"] = total
+                job["sub_done"] = 0
+                job["updated_at"] = now_str()
+        done_total = 0
+        batch_size = max(workers * 4, 16)
+        for start in range(0, total, batch_size):
             if self.scan_stop.is_set():
                 return
-            row = self.store.get_set(set_id)
-            if not row:
-                continue
-            if job:
-                # 先写「正在做哪一本」，再写结果：详情阶段每一本都会动一次，
-                # 不会出现前半分钟没有任何进度变化。
-                with self.lock:
-                    job["current"] = f"同步标签 {index}/{len(ids)}：{row.get('title') or set_id}"
-                    job["sub_done"] = index - 1
-                    job["sub_total"] = len(ids)
-                    job["updated_at"] = now_str()
-            try:
-                detail = self.scraper_for(str(row.get("source") or "")).fetch_detail(str(row["url"]))
-                images = detail.get("images") or []
-                fields: dict = {
-                    "title": detail["title"],
-                    "cover_url": detail.get("cover_url") or row.get("cover_url") or "",
-                    "published_at": detail.get("published_at") or "",
-                    "tags": detail.get("tags") or [],
-                    "last_scraped_at": now_str(),
-                }
-                if images:
-                    # F06：详情解析出空图片列表时，不替换已有图片记录、不把总图数写成 0。
-                    fields["total_images"] = int(detail.get("total_images") or 0) or len(images)
-                    self.store.update_set(set_id, **fields)
-                    self.store.replace_images(set_id, images)
-                else:
-                    self.store.update_set(set_id, **fields)
-            except Exception as exc:
-                logger.warning("写真详情同步失败 id=%s：%s", set_id, exc)
-            if job:
-                with self.lock:
-                    job["done"] = index
-                    job["sub_done"] = index
-                    job["current"] = f"同步标签 {index}/{len(ids)}"
-                    job["updated_at"] = now_str()
+            batch = ids[start:start + batch_size]
+            with ThreadPoolExecutor(
+                max_workers=max(1, min(workers, len(batch))),
+                thread_name_prefix="photo-detail",
+            ) as pool:
+                futures = {pool.submit(self._sync_detail_one, set_id): set_id for set_id in batch}
+                for future in as_completed(futures):
+                    if self.scan_stop.is_set():
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        return
+                    set_id = futures[future]
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        logger.warning("写真详情同步失败 id=%s：%s", set_id, exc)
+                    done_total += 1
+                    if job is not None:
+                        with self.lock:
+                            job["done"] = done_total
+                            job["sub_done"] = done_total
+                            job["current"] = f"同步标签 {done_total}/{total}"
+                            job["updated_at"] = now_str()
 
     def start_sync_tags(self, filters: dict | None = None, limit: int = 0) -> tuple[bool, str]:
         with self.lock:
@@ -842,6 +942,30 @@ class PhotoManager:
         self._ensure_registry_thread()
         return True, "已开始同步写真标签"
 
+    def _tag_sync_one(self, set_id: int) -> None:
+        if self.tag_stop.is_set():
+            raise XiurenError("标签同步已停止")
+        row = self.store.get_set(set_id)
+        if not row:
+            raise XiurenError("套图不存在")
+        detail = self.scraper_for(str(row.get("source") or "")).fetch_detail(str(row["url"]))
+        images = detail.get("images") or []
+        fields = {
+            "title": detail["title"],
+            "cover_url": detail.get("cover_url") or row.get("cover_url") or "",
+            "published_at": detail.get("published_at") or "",
+            "tags": detail.get("tags") or [],
+            "last_scraped_at": now_str(),
+        }
+        if images:
+            # F06：空图片列表不替换已有记录、不把总图数写成 0（同详情同步）。
+            fields["total_images"] = int(detail.get("total_images") or 0) or len(images)
+            with self.db.transaction():
+                self.store.update_set(set_id, **fields)
+                self.store.replace_images(set_id, images)
+        else:
+            self.store.update_set(set_id, **fields)
+
     def _tag_worker(self, filters: dict, limit: int) -> None:
         """P0-3：失败的套图计入终态进度，条不会永远停在 97% 然后消失。
 
@@ -849,60 +973,57 @@ class PhotoManager:
         - 有失败时终态是 ``partial``（成功+失败都有）或 ``error``（全失败），
           前端按终态显示「完成 970 · 失败 30」，不再一律 done；
         - 停止是 ``canceled``，不是失败。
+
+        同步并发取 ``photo_detail_workers``（默认 8），分批推进，随时可停；
+        以前逐本串行 + 每本 sleep 0.08s，十几万本根本跑不完。
         """
         job = self.tag_job
         try:
-            ids = self.store.collect_ids(filters={**filters, "state": filters.get("state") or "all"}, limit=limit)
+            ids = self.store.collect_ids(
+                filters={**filters, "state": filters.get("state") or "all"}, limit=limit)
+            total = len(ids)
+            workers = self._photo_detail_workers()
             with self.lock:
-                job["total"] = len(ids)
+                job["total"] = total
                 job["unit"] = "本"
                 job["sub_unit"] = "本"
-                job["sub_total"] = len(ids)
+                job["sub_total"] = total
                 job["updated_at"] = now_str()
-            for index, set_id in enumerate(ids, 1):
+            done_total = 0
+            batch_size = max(workers * 4, 16)
+            for start in range(0, total, batch_size):
                 if self.tag_stop.is_set():
                     raise XiurenError("标签同步已停止")
-                row = self.store.get_set(set_id)
-                if not row:
-                    with self.lock:
-                        job["failed"] += 1
-                        # 进度隔离：失败分支不能写 done（旧实现 done=index 会把
-                        # 成功计数覆盖成「已处理」，失败再被契约钳成 0）。
-                        job["sub_done"] = index
-                else:
-                    with self.lock:
-                        job["current"] = str(row.get("title") or set_id)
-                        job["sub_done"] = index - 1
-                        job["updated_at"] = now_str()
-                    try:
-                        detail = self.scraper_for(str(row.get("source") or "")).fetch_detail(str(row["url"]))
-                        images = detail.get("images") or []
-                        fields = {
-                            "title": detail["title"],
-                            "cover_url": detail.get("cover_url") or row.get("cover_url") or "",
-                            "published_at": detail.get("published_at") or "",
-                            "tags": detail.get("tags") or [],
-                            "last_scraped_at": now_str(),
-                        }
-                        if images:
-                            # F06：空图片列表不替换已有记录、不把总图数写成 0（同详情同步）。
-                            fields["total_images"] = int(detail.get("total_images") or 0) or len(images)
-                            self.store.update_set(set_id, **fields)
-                            self.store.replace_images(set_id, images)
-                        else:
-                            self.store.update_set(set_id, **fields)
+                batch = ids[start:start + batch_size]
+                with ThreadPoolExecutor(
+                    max_workers=max(1, min(workers, len(batch))),
+                    thread_name_prefix="photo-tag",
+                ) as pool:
+                    futures = {pool.submit(self._tag_sync_one, set_id): set_id for set_id in batch}
+                    for future in as_completed(futures):
+                        if self.tag_stop.is_set():
+                            pool.shutdown(wait=False, cancel_futures=True)
+                            raise XiurenError("标签同步已停止")
+                        set_id = futures[future]
+                        done_total += 1
+                        try:
+                            future.result()
+                            ok = True
+                        except Exception as exc:
+                            ok = False
+                            logger.warning("写真标签同步失败 id=%s：%s", set_id, exc)
+                            with self.lock:
+                                job["errors"] = (job.get("errors") or [])[-9:] + [
+                                    f"{set_id}: {str(exc)[:200]}"]
                         with self.lock:
-                            job["done"] += 1
-                    except Exception as exc:
-                        logger.warning("写真标签同步失败 id=%s：%s", set_id, exc)
-                        with self.lock:
-                            job["failed"] += 1
-                            job["errors"] = (job.get("errors") or [])[-9:] + [f"{set_id}: {str(exc)[:200]}"]
-                with self.lock:
-                    # done 只数成功；这里把「已处理」写进 sub_done，条在失败时也会走。
-                    job["sub_done"] = index
-                    job["updated_at"] = now_str()
-                time.sleep(0.08)
+                            if ok:
+                                job["done"] += 1
+                            else:
+                                job["failed"] += 1
+                            # done 只数成功；sub_done 记「已处理」，失败时进度条也走。
+                            job["sub_done"] = done_total
+                            job["current"] = f"同步标签 {done_total}/{total}"
+                            job["updated_at"] = now_str()
             with self.lock:
                 failed = int(job.get("failed") or 0)
                 done = int(job.get("done") or 0)
@@ -938,10 +1059,15 @@ class PhotoManager:
         ids = self.store.collect_ids(ids=ids, filters=filters, limit=limit)
         if not ids:
             return False, "没有需要采集的套图"
+        ids = [int(item) for item in ids]
+        # 批量取一次状态即可：旧实现每本都 get_set（还连带查图片表），
+        # 「采集当前筛选全部」十几万本时会卡住很久并把状态轮询一起堵死。
+        states = self.store.states_for_ids(ids)
         with self.lock:
             if force:
-                self.force_ids.update(int(item) for item in ids)
+                self.force_ids.update(ids)
             added = 0
+            added_ids: list[int] = []
             for set_id in ids:
                 # F01：正在采集的套图不得重复入队——查等待队列、合并队列/进行中、
                 # 本进程正在跑的 _collect_one，以及库里的 downloading/merging 状态。
@@ -953,15 +1079,16 @@ class PhotoManager:
                     continue
                 if set_id in self._collecting and not stopping:
                     continue
-                row = self.store.get_set(set_id)
-                if row and not stopping and str(row.get("state") or "") in ("downloading", "merging"):
+                if not stopping and states.get(set_id) in ("downloading", "merging"):
                     continue
                 if set_id not in self.queue:
                     self.queue.append(int(set_id))
-                    self.store.update_set(set_id, state="queued", error="")
+                    added_ids.append(int(set_id))
                     added += 1
             if not added:
                 return False, "这些套图已经在下载或合并队列中"
+            # 批量改状态（一条 UPDATE / 500 本），不再逐本提交。
+            self.store.mark_queued(added_ids)
             worker_alive = bool(self.worker and self.worker.is_alive())
             if self.collect_job.get("state") != "running":
                 self.collect_job = self._job("采集写真套图")
@@ -1271,9 +1398,9 @@ class PhotoManager:
         # 残缺套图保留在待处理里，可再次采集补齐。
         partial_missing = missing / len(images) > 0.4 if images else False
         warning = (
-            f"缺少 {missing} 张图片，PDF 已跳过坏图（残缺，可重试补采）"
+            f"缺少 {missing} 张图片，CBZ 已跳过坏图（残缺，可重试补采）"
             if partial_missing else
-            (f"缺少 {missing} 张图片，PDF 已跳过坏图" if missing else "")
+            (f"缺少 {missing} 张图片，CBZ 已跳过坏图" if missing else "")
         )
         self._save_cover(set_id, detail, work, scraper)
         # 图片下载完就释放下载槽，CBZ 打包进入独立队列；下一本可以立刻开始下载。
@@ -1524,117 +1651,133 @@ class PhotoManager:
             raise XiurenError("缺少待合并图片")
         missing = len(images) - len(ordered)
         detail = {"title": row.get("title") or row.get("site_id"), "category_label": row.get("category_label") or ""}
-        target = self._pdf_target(row, detail)
         if self._merge_epoch != epoch:
             raise XiurenError("已停止")
-        with self.lock:
-            self.merge_job["current"] = f"合并 CBZ：{detail['title']}"
-            self.merge_job["unit"] = "本"
-            self.merge_job["sub_unit"] = "页"
-            self.merge_job["sub_done"] = 0
-            self.merge_job["sub_total"] = len(ordered)
-            self.merge_job["updated_at"] = now_str()
-        def _progress(done: int, total: int) -> None:
-            self._merge_progress(done, total)
+        # _pdf_target 会占住目标路径，防止两本同名套图并发合并时写进同一个文件；
+        # 无论成功失败都必须在 finally 里归还（含测试直接调用 _merge_one 的场景）。
+        target = self._pdf_target(row, detail)
+        try:
+            with self.lock:
+                self.merge_job["current"] = f"合并 CBZ：{detail['title']}"
+                self.merge_job["unit"] = "本"
+                self.merge_job["sub_unit"] = "页"
+                self.merge_job["sub_done"] = 0
+                self.merge_job["sub_total"] = len(ordered)
+                self.merge_job["updated_at"] = now_str()
+
+            def _progress(done: int, total: int) -> None:
+                self._merge_progress(done, total)
+                if self._merge_epoch != epoch:
+                    raise XiurenError("已停止")
+
+            def _write_raw(tmp: Path, on_progress) -> dict:
+                """直通打包：下载到的图是什么字节，就原样塞进 zip。
+
+                CBZ 不需要 PDF 那套「按 A4 版心 + 目标 DPI 重排」的逻辑，阅读器
+                自己会缩放。省掉解码+缩放+JPEG 重编码，画质零损失，一本 127 页
+                从分钟级降到秒级，而且不再占重型闸门名额。
+                """
+                transcode = None
+                if self.settings.get_bool("photo_cbz_transcode", True, group="photo"):
+                    transcode = self._cbz_page_transcode
+                shrink = None
+                if self.settings.get_bool("photo_cbz_shrink", True, group="photo"):
+                    shrink = self._cbz_page_shrink
+                return write_cbz_from_files(
+                    ordered, tmp, title=detail["title"], progress=on_progress,
+                    transcode=transcode, shrink=shrink,
+                )
+
+            def _write_reencoded(tmp: Path, on_progress) -> dict:
+                """老路径：统一转 JPEG 并按 150 DPI 缩放。只有显式关掉直通才走这里。"""
+                parts = render_pages(
+                    ordered,
+                    quality=self.settings.get_int("photo_pdf_quality", 70, group="photo"),
+                    dpi=self.settings.get_int("photo_pdf_dpi", 150, group="photo"),
+                    workers=self.settings.get_int("photo_pdf_workers", 1, group="photo"),
+                    progress=on_progress,
+                )
+                entries = [(page_name(index, len(parts), ".jpg"), part[0])
+                           for index, part in enumerate(parts, 1)]
+                return write_cbz(entries, tmp, title=detail["title"])
+
+            raw_mode = self.settings.get_bool("photo_cbz_raw", True, group="photo")
+            writer = _write_raw if raw_mode else _write_reencoded
             if self._merge_epoch != epoch:
                 raise XiurenError("已停止")
-
-        def _write_raw(tmp: Path, on_progress) -> dict:
-            """直通打包：下载到的图是什么字节，就原样塞进 zip。
-
-            CBZ 不需要 PDF 那套「按 A4 版心 + 目标 DPI 重排」的逻辑，阅读器
-            自己会缩放。省掉解码+缩放+JPEG 重编码，画质零损失，一本 127 页
-            从分钟级降到秒级，而且不再占重型闸门名额。
-            """
-            transcode = None
-            if self.settings.get_bool("photo_cbz_transcode", True, group="photo"):
-                transcode = self._cbz_page_transcode
-            shrink = None
-            if self.settings.get_bool("photo_cbz_shrink", True, group="photo"):
-                shrink = self._cbz_page_shrink
-            return write_cbz_from_files(
-                ordered, tmp, title=detail["title"], progress=on_progress,
-                transcode=transcode, shrink=shrink,
-            )
-
-        def _write_reencoded(tmp: Path, on_progress) -> dict:
-            """老路径：统一转 JPEG 并按 150 DPI 缩放。只有显式关掉直通才走这里。"""
-            parts = render_pages(
-                ordered,
-                quality=self.settings.get_int("photo_pdf_quality", 70, group="photo"),
-                dpi=self.settings.get_int("photo_pdf_dpi", 150, group="photo"),
-                workers=self.settings.get_int("photo_pdf_workers", 1, group="photo"),
-                progress=on_progress,
-            )
-            entries = [(f"{index:03d}.jpg", part[0]) for index, part in enumerate(parts, 1)]
-            return write_cbz(entries, tmp, title=detail["title"])
-
-        raw_mode = self.settings.get_bool("photo_cbz_raw", True, group="photo")
-        writer = _write_raw if raw_mode else _write_reencoded
-        if self._merge_epoch != epoch:
-            raise XiurenError("已停止")
-        # F03：先把新成品写到同目录临时路径并校验，成功后再原子替换旧成品；
-        # 合并失败时旧成品必须还在，库中路径不指向已删文件。旧文件只在新成品
-        # 落盘成功后才删除（且 _pdf_target 里不再提前删）。
-        tmp_target = target.parent / (target.name + f".tmp-{os.getpid()}")
-        try:
-            result = writer(tmp_target, _progress)
-            pages = cbz_page_count(tmp_target)
-            if pages != len(ordered):
-                raise XiurenError(f"CBZ 页数校验失败：{pages} != {len(ordered)}")
-            tmp_target.replace(target)
-        except Exception:
-            tmp_target.unlink(missing_ok=True)
-            raise
-        old = str(row.get("pdf_path") or "")
-        if old and Path(old) != target and Path(old).is_file():
+            # F03：先把新成品写到同目录临时路径并校验，成功后再原子替换旧成品；
+            # 合并失败时旧成品必须还在，库中路径不指向已删文件。旧文件只在新成品
+            # 落盘成功后才删除（且 _pdf_target 里不再提前删）。
+            # 临时名带 set_id：两本并发合并时不能共用同一个临时文件（旧实现用
+            # pid，同进程两个线程会写到同一路径，互相截断）。
+            tmp_target = target.parent / (target.name + f".tmp-{set_id}")
             try:
-                Path(old).unlink()
-            except OSError:
-                logger.warning("删除旧合并文件失败 path=%s", old)
-        keep = self.settings.get_bool("photo_keep_images", False, group="photo")
-        if keep:
-            keep_dir = target.parent / f"{target.stem}_images"
-            if keep_dir.exists():
-                shutil.rmtree(keep_dir, ignore_errors=True)
-            shutil.move(str(work), str(keep_dir))
-            self.store.replace_images(set_id, [
-                {"idx": int(item["idx"]), "url": item["url"]} for item in images
-            ])
-            for item in images:
-                path = keep_dir / f"{int(item['idx']):04d}.img"
-                if path.is_file():
-                    self.store.set_image_done(set_id, int(item["idx"]), str(path), path.stat().st_size, "")
-        else:
-            shutil.rmtree(work, ignore_errors=True)
-            self.store.clear_image_paths(set_id)
-        # F02：缺失超过 40% 时不判 done，落 partial（CBZ 可用，但残缺、可重试补采）。
-        final_state = "partial" if (images and missing / len(images) > 0.4) else "done"
-        self.store.update_set(
-            set_id, state=final_state, pdf_path=str(target), pdf_size=int(result["size"]),
-            page_count=pages, downloaded_images=len(ordered),
-            error=(f"缺少 {missing} 张图片，已跳过坏图（残缺，可重试补采）" if missing else ""),
-            collected_at=now_str(),
-        )
-        logger.info("写真合并完成 id=%s title=%s pages=%d missing=%d cbz=%s size=%d",
-                    set_id, detail["title"], pages, missing, target, result["size"])
-        return str(target)
+                result = writer(tmp_target, _progress)
+                pages = cbz_page_count(tmp_target)
+                if pages != len(ordered):
+                    raise XiurenError(f"CBZ 页数校验失败：{pages} != {len(ordered)}")
+                tmp_target.replace(target)
+            except Exception:
+                tmp_target.unlink(missing_ok=True)
+                raise
+            old = str(row.get("pdf_path") or "")
+            if old and Path(old) != target and Path(old).is_file():
+                try:
+                    Path(old).unlink()
+                except OSError:
+                    logger.warning("删除旧合并文件失败 path=%s", old)
+            keep = self.settings.get_bool("photo_keep_images", False, group="photo")
+            if keep:
+                keep_dir = target.parent / f"{target.stem}_images"
+                if keep_dir.exists():
+                    shutil.rmtree(keep_dir, ignore_errors=True)
+                shutil.move(str(work), str(keep_dir))
+                self.store.replace_images(set_id, [
+                    {"idx": int(item["idx"]), "url": item["url"]} for item in images
+                ])
+                for item in images:
+                    path = keep_dir / f"{int(item['idx']):04d}.img"
+                    if path.is_file():
+                        self.store.set_image_done(set_id, int(item["idx"]), str(path), path.stat().st_size, "")
+            else:
+                shutil.rmtree(work, ignore_errors=True)
+                self.store.clear_image_paths(set_id)
+            # F02：缺失超过 40% 时不判 done，落 partial（CBZ 可用，但残缺、可重试补采）。
+            final_state = "partial" if (images and missing / len(images) > 0.4) else "done"
+            self.store.update_set(
+                set_id, state=final_state, pdf_path=str(target), pdf_size=int(result["size"]),
+                page_count=pages, downloaded_images=len(ordered),
+                error=(f"缺少 {missing} 张图片，已跳过坏图（残缺，可重试补采）" if missing else ""),
+                collected_at=now_str(),
+            )
+            logger.info("写真合并完成 id=%s title=%s pages=%d missing=%d cbz=%s size=%d",
+                        set_id, detail["title"], pages, missing, target, result["size"])
+            return str(target)
+        finally:
+            with self.lock:
+                self._merge_targets.discard(str(target))
 
     def _pdf_target(self, row: dict, detail: dict) -> Path:
         """合并文件的落点。采集器现在产 CBZ；历史 PDF 会在转换时被替换掉。
 
         注意（F03）：这里只计算目标路径，绝不删除旧成品；旧文件在新成品
         写好并校验通过后，由 _merge_one 负责删除。
+
+        同名不同本：目标已存在**或正被另一本合并占用**时都加 ``[id]`` 后缀，
+        避免两本同名套图并发合并写到同一个 .cbz（旧实现只判断 exists，
+        并发时两本都看到“不存在”就选了同一个文件名）。
         """
         category = _safe_name(row.get("category_label") or detail.get("category_label") or "未分类", 60)
         title = _safe_name(detail.get("title") or row.get("title") or row.get("site_id"), 110)
         folder = self.root / category
         folder.mkdir(parents=True, exist_ok=True)
-        target = folder / f"{title}.cbz"
-        old = str(row.get("pdf_path") or "")
-        if target.exists() and str(target) != old:
-            target = folder / f"{title} [{row.get('id')}].cbz"
-        return target
+        with self.lock:
+            old = str(row.get("pdf_path") or "")
+            target = folder / f"{title}.cbz"
+            if str(target) != old and (target.exists() or str(target) in self._merge_targets):
+                target = folder / f"{title} [{row.get('id')}].cbz"
+            self._merge_targets.add(str(target))
+            return target
 
     def _save_cover(self, set_id: int, detail: dict, work: Path, scraper=None) -> None:
         url = str(detail.get("cover_url") or "").strip()

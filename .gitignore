@@ -6,6 +6,7 @@ __pycache__/
 # 这些是每台机器各自的运行状态，提交上来只会互相覆盖。
 data/
 huangguo-downloads/
+.testtmp/
 .secrets/
 _tools/
 *.log
