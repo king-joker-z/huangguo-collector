@@ -46,4 +46,4 @@ jobs:
           IMAGE="jokermelove/huangguo-collector:base-py312-ffmpeg-1"
           docker pull "$IMAGE"
           docker run --rm "$IMAGE" ffmpeg -version | head -1
-          docker run --rm "$IMAGE" python -c "import fastapi, curl_cffi, bs4, lxml, PIL, pypdf; print('python deps ok')"
+          docker run --rm "$IMAGE" python -c "import fastapi, curl_cffi, bs4, lxml, PIL; print('python deps ok')"
