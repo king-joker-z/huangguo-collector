@@ -1,5 +1,10 @@
 # syntax=docker/dockerfile:1
-# 运行镜像：只叠加应用代码。依赖已在 base 镜像里，普通发版只产生 1–2MB 新层。
+# 运行镜像：只叠加应用层 + 少量「额外依赖」层。
+#
+# base 镜像（base-py312-ffmpeg-1）已冻结、只手动重建：
+#   - 普通发版只改 app/ 与 web/，只产生 1–2MB 新层；
+#   - 新增/升级 Python 依赖写 requirements-extra.txt，在下面这一层安装（很小），
+#     永远不会触发 base 重建、不会再让客户端重下约 170MB。
 FROM jokermelove/huangguo-collector:base-py312-ffmpeg-1
 
 # 版本由 CI 从 app/config.py 读出后传入；本地 docker build 不传则为 dev。
@@ -13,6 +18,15 @@ ENV HUANGGUO_DATA_DIR=/data \
     PORT=8765
 
 WORKDIR /app
+
+# 额外依赖层：文件不变则整层复用；改了也只下这一小层，不动 base。
+COPY requirements-extra.txt ./
+RUN if grep -qvE '^[[:space:]]*(#|$)' requirements-extra.txt; then \
+        pip install --no-cache-dir -r requirements-extra.txt; \
+    else \
+        echo "no extra deps"; \
+    fi
+
 COPY app ./app
 COPY web ./web
 COPY docker/entrypoint.sh /entrypoint.sh

@@ -1,5 +1,19 @@
 # 更新日志（CHANGELOG）
 
+## 2.3.5（2026-12-12）—— 构建：base 冻结，以后不再重下 170MB
+
+### 构建
+- **base 镜像冻结**：`base-py312-ffmpeg-1` 不再自动重建；`base.yml` 改为仅手动触发，并**拒绝覆盖已存在的标签**（避免同一 tag 内容漂移，让所有客户端被迫重下整层）。
+- **应用层新增「额外依赖层」**：`requirements-extra.txt` 里新增/升级的 Python 包在应用镜像里安装（很小，通常 0~几 MB），**不触发 base 重建**。以后修 bug、加功能、升级单个依赖、回滚，NAS 都只下「应用层 + 小依赖层」几 MB。
+- 示例：`pypdf>=4.0` 已从 base 挪到 `requirements-extra.txt`（在应用层安装，需要时可用，且不触发 base 重建）。
+- `requirements.txt` 标注为「冻结的 base 依赖」，不要直接改；运行期依赖一律写 `requirements-extra.txt`。
+- `docker.yml` 测试步骤同步安装 `requirements-extra.txt` 中的依赖。
+- NAS 升级：`docker compose pull && docker compose up -d`（compose 只保留 `image:`，不要 `build:`）。
+
+### 说明
+- 仅构建分层调整，运行时代码/接口无变化（版本号除外）；全量 499 条测试通过（`python -m unittest discover -s tests -t .`）。
+- 2.3.4 因删 pypdf 触发的那次 base 重建是一次性的；之后不会再发生。
+
 ## 2.3.4（2026-12-12）—— 移除 PDF 相关功能（旧 PDF 已全部转成 CBZ）
 
 ### 移除
@@ -19,6 +33,7 @@
 ### 说明
 - 已生成的 CBZ 与下载逻辑不受影响；数据库里 `pdf_path` / `pdf_size` / `pdf_url` 等字段名沿用（实际指向 `.cbz`），无需迁移。
 - 老库里残留的 `photo_pdf_quality` / `photo_pdf_dpi` / `photo_cbz_raw` 配置行会被忽略，不影响运行。
+- **构建：base 冻结，以后不再重下 170MB**：`base-py312-ffmpeg-1` 已冻结，`base.yml` 改为「仅手动触发 + 拒绝覆盖已有标签」；新增/升级依赖统一写 `requirements-extra.txt`，在应用镜像里装一小层。以后发版（修 bug、升级单个 Python 包、回滚）只下「应用层 + 小依赖层」几 MB。2.3.4 因删 pypdf 触发的那次 base 重建属于一次性。
 - 全量 499 条测试通过。
 
 ## 2.3.3（2026-12-12）—— 下载并发真正生效 + 写真扫描/标签并发提速

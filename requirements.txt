@@ -1,3 +1,6 @@
+# ⚠️ 这是「冻结的 base 镜像」依赖清单（对应 base-py312-ffmpeg-1）。
+# 不要在这里新增/修改依赖：base 一旦重建，所有客户端都要重下约 170MB。
+# 运行期新增或升级依赖请写到 requirements-extra.txt（在应用层安装，不会动 base）。
 fastapi>=0.115
 uvicorn[standard]>=0.30
 requests>=2.31

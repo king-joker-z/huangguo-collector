@@ -23,6 +23,11 @@ jobs:
           cache: pip
       - name: Install dependencies
         run: pip install -r requirements.txt
+      - name: Install extra dependencies
+        run: |
+          if grep -qvE '^[[:space:]]*(#|$)' requirements-extra.txt; then
+            pip install -r requirements-extra.txt
+          fi
       - name: Install ffmpeg
         run: |
           sudo apt-get update
@@ -55,8 +60,8 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # base 镜像由 base.yml 在同一 push 里构建；应用镜像必须等它可用再 build。
-      # base 标签不可变，只有依赖变化时才换新标签，所以正常发版这里会瞬间通过。
+      # base 镜像已冻结（由 base.yml 手动构建，标签不可变）；普通发版这里只是确认它可拉取，秒过。
+      # 真要升级 Python 依赖时，先手动跑 base.yml 换新标签，再同步 Dockerfile 的 FROM 与本文件的 BASE。
       - name: Wait for base image
         run: |
           set -euo pipefail

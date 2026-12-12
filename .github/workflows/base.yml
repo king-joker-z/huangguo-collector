@@ -1,16 +1,20 @@
-name: Build base image
+name: Build base image (manual, immutable)
 
+# base 镜像已冻结：普通发版只把 app/web 叠加上去（约 5MB），NAS 不会重下那一层。
+#
+# 只有确实要改 Python 依赖 / Python 版本时才手动运行本 workflow，并且**必须**
+# 先把下面 BASE 改成新的版本号（-2、-3…），同时同步修改：
+#   - Dockerfile 的 FROM
+#   - .github/workflows/docker.yml 里的 BASE
+# 否则会覆盖旧标签，导致所有客户端重新下载约 170MB 的依赖层。
 on:
-  push:
-    branches: [main]
-    paths:
-      - requirements.txt
-      - Dockerfile.base
-      - .github/workflows/base.yml
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  BASE: jokermelove/huangguo-collector:base-py312-ffmpeg-1
 
 jobs:
   base:
@@ -19,6 +23,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # base 标签不可变：已存在就拒绝重建，逼迫改新标签，避免 tag 内容漂移。
+      - name: Refuse to overwrite existing immutable base tag
+        run: |
+          set -euo pipefail
+          if docker manifest inspect "$BASE" >/dev/null 2>&1; then
+            echo "::error::$BASE 已存在；base 标签不可变。请把 base.yml / Dockerfile / docker.yml 里的标签改成新的 -2/-3 再重建。"
+            exit 1
+          fi
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -36,14 +49,13 @@ jobs:
           file: ./Dockerfile.base
           platforms: linux/amd64
           push: true
-          tags: jokermelove/huangguo-collector:base-py312-ffmpeg-1
+          tags: ${{ env.BASE }}
           cache-from: type=gha,scope=base
           cache-to: type=gha,mode=max,scope=base
 
       - name: Smoke test base
         run: |
           set -euo pipefail
-          IMAGE="jokermelove/huangguo-collector:base-py312-ffmpeg-1"
-          docker pull "$IMAGE"
-          docker run --rm "$IMAGE" ffmpeg -version | head -1
-          docker run --rm "$IMAGE" python -c "import fastapi, curl_cffi, bs4, lxml, PIL; print('python deps ok')"
+          docker pull "$BASE"
+          docker run --rm "$BASE" ffmpeg -version | head -1
+          docker run --rm "$BASE" python -c "import fastapi, curl_cffi, bs4, lxml, PIL; print('python deps ok')"

@@ -1,11 +1,11 @@
-﻿version: "3.9"
+version: "3.9"
 
 services:
   huangguo:
     build:
       context: .
       dockerfile: Dockerfile
-    image: jokermelove/huangguo-collector:2.3.4
+    image: jokermelove/huangguo-collector:2.3.5
     container_name: huangguo-collector
     restart: unless-stopped
     init: true

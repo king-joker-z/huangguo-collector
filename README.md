@@ -1451,12 +1451,12 @@ huangguo-collector/
 
 镜像已发布到 Docker Hub（`linux/amd64`，适配 Z4 Pro）：
 
-- **镜像**：`jokermelove/huangguo-collector:1.11.12`（另有 `latest`）
+- **镜像**：`jokermelove/huangguo-collector:2.3.5`（另有 `latest`）
 - **GitHub**：<https://github.com/king-joker-z/huangguo-collector>
 - **Actions**：推送到 `main` 自动构建并推送 Docker Hub，也可在 Actions 页手动 `Run workflow`
 
 ```sh
-docker pull jokermelove/huangguo-collector:1.11.12
+docker pull jokermelove/huangguo-collector:2.3.5
 ```
 
 ### 方式 A：极空间直接拉取镜像（推荐）
@@ -1482,7 +1482,7 @@ docker compose -f docker-compose.zspace.yml up -d
 本机有 Docker 时：
 
 ```sh
-docker build --platform linux/amd64 -t jokermelove/huangguo-collector:1.11.12 .
+docker build --platform linux/amd64 -t jokermelove/huangguo-collector:2.3.5 .
 # 或
 docker compose up -d --build
 ```
@@ -1497,6 +1497,20 @@ docker compose -f docker-compose.zspace.yml up -d
 ```
 
 `data` 和 `downloads` 卷会保留；`HUANGGUO_DATA_DIR` / `HUANGGUO_DOWNLOAD_ROOT` 在容器内生效。
+
+### 镜像体积 / 为什么不再重下 170MB
+
+镜像固定拆成「冻结 base + 额外依赖层 + 应用层」：
+
+- **base**（`jokermelove/huangguo-collector:base-py312-ffmpeg-1`）：ffmpeg + 全部 Python 依赖，压缩后约 170MB。**已冻结，只有手动运行 `Build base image` workflow 才会重建**，普通发版绝不碰它。
+- **额外依赖层**：`requirements-extra.txt` 里的包（默认空）。以后新增/升级 Python 依赖都写这里，只在应用镜像里装一小层，**不会重建 base**。
+- **应用层**：`app/` + `web/`，约 5MB。
+
+所以以后不管是修 bug、加功能、甚至升级某个 Python 包，NAS 都只下「应用层 + 小依赖层」（几 MB），**不会再重下 170MB**；回滚到旧版本也一样，因为 base 层没变。
+
+升级命令：`docker compose pull && docker compose up -d`（compose 只保留 `image:`，不要 `build:`）。
+
+> 只有真的要换 Python 大版本、整体升级依赖时才手动跑 `Build base image` workflow，并把标签改成 `-2/-3…` 同步改 `Dockerfile` / `docker.yml`；那一版才会有一次约 170MB 的下载。
 
 然后把 compose 里的 `image:` 改成对应仓库地址、删掉 `build:`，极空间直接 `docker compose up -d` 即可。
 
@@ -1522,7 +1536,7 @@ docker exec huangguo-collector df -h /data /downloads
 ```
 - 本服务没有登录认证，**只建议局域网使用**，不要把 8765 端口直接暴露到公网；需要外网访问请套反向代理 + 认证。
 - 720P 压缩转码使用 CPU，极空间上并发不要开太高（建议 2）。
-- 升级：替换项目/镜像后重新 `docker compose up -d --build`，`data` 和 `downloads` 卷会保留。
+- 升级：替换 compose 里的镜像 tag 后 `docker compose pull && docker compose up -d`（依赖不变时只下几 MB 应用层），`data` 和 `downloads` 卷会保留。
 - 备份：备份 `/data` 即可保留媒体库元数据、标签、订阅和定时任务；视频在 `/downloads`。
 
 ## 13. 免责声明
