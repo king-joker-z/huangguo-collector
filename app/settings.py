@@ -212,6 +212,8 @@ _INT_RANGES: dict[str, tuple[int, int]] = {
 _FLOAT_RANGES: dict[str, tuple[float, float]] = {
     "min_free_gb": (0.0, 100000.0),
     "request_delay": (0.0, 120.0),
+    "comic_scan_interval": (0.0, 10.0),
+    "comic_block_cooldown": (0.0, 600.0),
 }
 
 _BOOL_KEYS = {

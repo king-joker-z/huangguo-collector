@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "2.3.8"
+VERSION = "2.3.9"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -233,7 +233,9 @@ DEFAULT_SETTINGS = {
     # 留空时，容器里若存在 /漫画 挂载会自动使用 /漫画；否则沿用下面的根目录+子目录。
     "comic_root": "",
     "comic_subdir": "漫画",
-    "comic_scan_workers": "6",    # 列表页并发；只读列表，不打开详情
+    "comic_scan_workers": "3",    # 列表页并发；默认 3，配合扫描间隔避免 Cloudflare 限流
+    "comic_scan_interval": "0.65",  # 同一时刻只放行一页，全局最小间隔（秒）
+    "comic_block_cooldown": "60",   # 403/429 后同一 host 的全局冷却（秒）
     "comic_chapter_workers": "3", # 详情页章节图片清单并发
     "comic_page_workers": "4",    # 单本漫画图片下载并发
     "comic_book_concurrency": "2",# 同时采集的漫画本数

@@ -116,6 +116,33 @@ class ComicManager:
             job.update(fields)
             job["updated_at"] = now_str()
 
+    def _fetch_listing_page(self, url: str, page: int):
+        """取一页列表；Wnacg 支持页级重试，避免一次 403/429 就把整类中断。"""
+        retries = max(0, int(getattr(self.scraper, "page_retries", 0) or 0))
+        base_delay = max(0.0, float(getattr(self.scraper, "page_retry_delay", 0.0) or 0.0))
+        attempts = retries + 1
+        for attempt in range(attempts):
+            try:
+                return self.scraper.fetch_listing(url, page)
+            except Exception as exc:
+                if attempt >= attempts - 1:
+                    raise
+                text = str(exc)
+                blocked = "403" in text or "429" in text
+                delay = (base_delay * 4 if blocked else base_delay) * (attempt + 1)
+                logger.warning(
+                    "漫画列表第 %s 页失败（第 %s/%s 次），%s 秒后重试：%s",
+                    page, attempt + 1, attempts, round(delay, 1), exc,
+                )
+                remaining = max(0.5, delay)
+                while remaining > 0:
+                    if self.scan_stop.is_set():
+                        raise RuntimeError("漫画扫描已停止")
+                    chunk = min(1.0, remaining)
+                    time.sleep(chunk)
+                    remaining -= chunk
+        raise RuntimeError("漫画列表重试次数耗尽")
+
     @property
     def root(self) -> Path:
         explicit = (
@@ -279,6 +306,12 @@ class ComicManager:
         new_total = 0
         found_total = 0
         try:
+            # 每次扫描按当前设置重置列表页最小间隔；扫描中被 403/429 时
+            # WnacgScraper 会自适应再拉大，但下一次手动扫描从设置值起步。
+            scraper = self.scraper
+            if hasattr(scraper, "scan_interval"):
+                base = self.settings.get_float("comic_scan_interval", 0.65, group="comic")
+                scraper.scan_interval = max(0.0, min(3.0, float(base or 0.0)))
             cats = [c for c in self.store.categories() if c["key"] in set(keys)]
             plan: list[tuple[dict, int, int, bool]] = []
             for cat in cats:
@@ -299,7 +332,7 @@ class ComicManager:
             first_cache: dict[str, tuple[list[dict], int]] = {}
             for cat, start, _end, _full in plan:
                 if int(cat.get("total_pages") or 0) <= 0 or start == 1:
-                    cards, total = self.scraper.fetch_listing(cat["url"], 1)
+                    cards, total = self._fetch_listing_page(cat["url"], 1)
                     first_cache[cat["key"]] = (cards, total)
                     self.store.set_scan_progress(cat["key"], total_pages=total)
                     cat["total_pages"] = total
@@ -356,7 +389,7 @@ class ComicManager:
                                 future = None
                                 result = first_cache[cat["key"]]
                             else:
-                                future = pool.submit(self.scraper.fetch_listing, cat["url"], page)
+                                future = pool.submit(self._fetch_listing_page, cat["url"], page)
                                 result = None
                             futures[page] = (future, result)
                         for page in chunk:
@@ -368,6 +401,7 @@ class ComicManager:
                             except Exception as exc:
                                 failed_page = page
                                 errors.append(f"{label} 第{page}页失败：{exc}")
+                                logger.warning("漫画列表扫描失败 %s 第%s页：%s", label, page, exc)
                                 break
                             if total and total != int(cat.get("total_pages") or 0):
                                 cat["total_pages"] = total
@@ -431,7 +465,11 @@ class ComicManager:
                 else (
                     f"漫画扫描完成：新增 {new_total} 本"
                     if not errors and not incomplete
-                    else f"漫画扫描完成：新增 {new_total} 本，{len(errors)} 页失败，{len(incomplete)} 个分类还需续扫"
+                    else (
+                        f"漫画扫描中断：新增 {new_total} 本，{len(errors)} 条失败记录；断点已保留，下次扫描从失败页继续"
+                        if errors
+                        else f"漫画扫描完成：新增 {new_total} 本，{len(incomplete)} 个分类还需续扫"
+                    )
                 )
             )
             with self.lock:

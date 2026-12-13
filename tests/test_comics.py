@@ -19,7 +19,8 @@ from app.comic_db import ComicStore
 from app.comics import ComicManager
 from app.db import Database
 from app.settings import Settings
-from app.adapters.wnacg import WnacgScraper
+from app.adapters import wnacg as wnacg_module
+from app.adapters.wnacg import WnacgError, WnacgScraper
 
 
 class FakeWnacg:
@@ -32,6 +33,9 @@ class FakeWnacg:
         self.calls: list[tuple] = []
         self.downloads: list[str] = []
         self.fail_pages: set[tuple[int, int]] = set()
+        self.fail_once: set[tuple[int, int]] = set()
+        self.page_retries = 0
+        self.page_retry_delay = 0.0
 
     def fetch_categories(self):
         self.calls.append(("categories",))
@@ -53,6 +57,9 @@ class FakeWnacg:
         total = self.total_pages[min(cate - 1, len(self.total_pages) - 1)]
         if (cate, int(page)) in self.fail_pages:
             raise RuntimeError(f"模拟第 {page} 页限流")
+        if (cate, int(page)) in self.fail_once:
+            self.fail_once.discard((cate, int(page)))
+            raise RuntimeError(f"模拟第 {page} 页瞬时失败")
         if page > total:
             return [], total
         aid = cate * 10000 + page
@@ -269,6 +276,20 @@ class ComicManagerTests(unittest.TestCase):
         self.assertIn(("https://www.wnacg.com/albums-index-cate-1.html", 2), list_calls)
         self.assertNotIn("还需续扫", status["scan"]["message"])
 
+    def test_scan_retries_transient_page_failure(self):
+        self.scraper.page_retries = 2
+        self.scraper.page_retry_delay = 0.01
+        self.scraper.fail_once = {(1, 2)}
+        status = self._scan("auto")
+        self.assertEqual(status["scan"]["state"], "done")
+        self.assertTrue(all(cat["complete"] for cat in self.manager.store.categories()))
+        calls = [
+            c for c in self.scraper.calls
+            if c[0] == "list" and c[2] == 2
+            and c[1] == "https://www.wnacg.com/albums-index-cate-1.html"
+        ]
+        self.assertEqual(len(calls), 2)
+
     def test_scan_failure_resumes_from_breakpoint(self):
         self.scraper.fail_pages = {(1, 2)}
         status = self._scan("auto")
@@ -405,6 +426,54 @@ class ComicSchedulerTests(unittest.TestCase):
             self.assertEqual(fake.kwargs.get("mode"), "auto")
             self.assertTrue(fake.kwargs.get("auto_collect"))
             db.conn.close()
+
+
+class WnacgPacingTests(unittest.TestCase):
+    def test_listing_uses_scan_interval_as_min_delay(self):
+        scraper = WnacgScraper()
+        scraper.scan_interval = 0.65
+        scraper.get_text = mock.Mock(return_value="<html><body></body></html>")
+        scraper.fetch_listing("https://www.wnacg.com/albums-index-cate-1.html", 2)
+        kwargs = scraper.get_text.call_args.kwargs
+        self.assertAlmostEqual(kwargs["min_delay"], 0.65)
+
+    def test_403_penalizes_host_and_slows_next_pages(self):
+        class FakeResponse:
+            status_code = 403
+
+        class FakeSession:
+            def get(self, *args, **kwargs):
+                return FakeResponse()
+
+        scraper = WnacgScraper()
+        scraper.scan_interval = 0.65
+        scraper._thread_session = lambda: FakeSession()
+        with mock.patch.object(wnacg_module, "rate_wait"), \
+                mock.patch.object(wnacg_module, "rate_penalty") as penalty:
+            with self.assertRaises(WnacgError):
+                scraper.get_text("https://www.wnacg.com/albums-index-page-2-cate-1.html")
+            penalty.assert_called_once()
+            self.assertGreaterEqual(scraper.scan_interval, 1.0)
+
+
+    def test_200_cloudflare_challenge_is_treated_as_block(self):
+        class FakeResponse:
+            status_code = 200
+            content = b"<html><title>Just a moment...</title><body>cf-chl</body></html>"
+
+        class FakeSession:
+            def get(self, *args, **kwargs):
+                return FakeResponse()
+
+        scraper = WnacgScraper()
+        scraper.scan_interval = 0.65
+        scraper._thread_session = lambda: FakeSession()
+        with mock.patch.object(wnacg_module, "rate_wait"), \
+                mock.patch.object(wnacg_module, "rate_penalty") as penalty:
+            with self.assertRaises(WnacgError):
+                scraper.get_text("https://www.wnacg.com/albums-index-page-2-cate-1.html")
+            penalty.assert_called_once()
+            self.assertGreaterEqual(scraper.scan_interval, 1.0)
 
 
 if __name__ == "__main__":

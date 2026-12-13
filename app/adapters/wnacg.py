@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import re
 import threading
 import time
@@ -31,10 +32,11 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from ..config import USER_AGENT
-from ..ratelimit import host_of, wait as rate_wait
+from ..ratelimit import host_of, penalty as rate_penalty, wait as rate_wait
 
 BASE = "https://www.wnacg.com"
 SOURCE = "wnacg"
+logger = logging.getLogger(__name__)
 
 # 导航解析失败时的固定兜底；顺序与站点顶部三个 li 一致。
 DEFAULT_CATEGORIES = [
@@ -118,11 +120,17 @@ class WnacgScraper:
     source = SOURCE
     site_base = BASE
     check_url = BASE + "/"
+    # 列表页被限流/风控时，页级重试交给 ComicManager；403/429 会按更长的
+    # 退避等待，避免一次请求失败就让整个分类停在第 116 页左右。
+    page_retries = 2
+    page_retry_delay = 2.0
 
     def __init__(self, settings=None) -> None:
         self.settings = settings
         self.local = threading.local()
         self.session = self._new_session()
+        # 列表页的最小发送间隔；ComicManager 每次扫描开始会按设置覆盖。
+        self.scan_interval = 0.65
         self._apply_network_settings()
 
     # ---------------------------------------------------------------- HTTP
@@ -136,7 +144,9 @@ class WnacgScraper:
         })
         retry = Retry(
             total=2, connect=2, read=2, backoff_factor=0.4,
-            status_forcelist=(429, 500, 502, 503, 504), allowed_methods=("GET",),
+            # 429/403 不在这里盲重试：先交给 get_text 做全局冷却，避免多线程
+            # 在Cloudflare已经限流时继续补刀。
+            status_forcelist=(500, 502, 503, 504), allowed_methods=("GET",),
         )
         adapter = HTTPAdapter(max_retries=retry, pool_connections=16, pool_maxsize=16)
         session.mount("http://", adapter)
@@ -162,25 +172,69 @@ class WnacgScraper:
         if cookie:
             session.headers["Cookie"] = cookie
 
-    def get_text(self, url: str, timeout: int = 30) -> str:
+    def _slow_down_after_block(self, host: str, url: str, reason) -> None:
+        """403/429/挑战页：同一 host 全局冷却，并拉大本次扫描的列表间隔。"""
+        cooldown = 60.0
+        if self.settings:
+            cooldown = self.settings.get_float("comic_block_cooldown", 60.0, group="comic")
+        rate_penalty(host, max(0.0, cooldown))
+        try:
+            current = float(getattr(self, "scan_interval", 0.65) or 0.65)
+        except (TypeError, ValueError):
+            current = 0.65
+        self.scan_interval = min(2.0, max(0.65, current) + 0.4)
+        logger.warning(
+            "wnacg 请求被限流：%s %s；全站冷却 %.0f 秒，列表间隔提高到 %.2f 秒/页",
+            reason, url, max(0.0, cooldown), self.scan_interval,
+        )
+
+    @staticmethod
+    def _looks_like_challenge(text: str) -> bool:
+        head = (text or "")[:5000].lower()
+        return any(marker in head for marker in (
+            "cf-chl", "just a moment", "checking your browser",
+            "enable javascript and cookies to continue",
+        ))
+
+    def get_text(self, url: str, timeout: int = 30, min_delay: float = 0.0) -> str:
         delay = self.settings.get_float("request_delay", 0.15) if self.settings else 0.0
-        rate_wait(host_of(_abs(url)), delay)
+        try:
+            delay = max(delay, float(min_delay or 0.0))
+        except (TypeError, ValueError):
+            pass
+        host = host_of(_abs(url))
+        rate_wait(host, delay)
         try:
             response = self._thread_session().get(
                 _abs(url), timeout=(10, int(timeout)), allow_redirects=True,
             )
         except requests.RequestException as exc:
             raise WnacgError(f"请求失败：{exc}") from exc
+        if response.status_code in (403, 429):
+            # 所有扫描线程共享同一 host 的冷却窗，避免一个线程被拦后其余线程
+            # 继续并发撞墙。冷却期间 rate_wait 会把队列整体推到冷却结束。
+            self._slow_down_after_block(host, url, f"HTTP {response.status_code}")
         if response.status_code >= 400:
             raise WnacgError(f"HTTP {response.status_code}: {url}")
         raw = response.content
         # 站点是 UTF-8；旧页面/代理偶尔会返回 Big5，按顺序兜底。
+        text = ""
         for encoding in ("utf-8-sig", "big5", "gb18030"):
             try:
-                return raw.decode(encoding)
+                text = raw.decode(encoding)
+                break
             except UnicodeDecodeError:
                 continue
-        return raw.decode("utf-8", errors="replace")
+        if not text:
+            text = raw.decode("utf-8", errors="replace")
+        # Cloudflare 有时以 200 返回挑战页而不是 403；如果直接交给解析器，
+        # 会得到 0 张卡片并被误判成「分类只有 1 页/全量完成」。
+        headers = getattr(response, "headers", {}) or {}
+        if str(headers.get("cf-mitigated", "")).lower() == "challenge" \
+                or self._looks_like_challenge(text):
+            self._slow_down_after_block(host, url, "Cloudflare challenge")
+            raise WnacgError(f"Cloudflare 挑战页：{url}")
+        return text
 
     def get_bytes(self, url: str, timeout: int = 30) -> tuple[bytes, str]:
         try:
@@ -289,7 +343,11 @@ class WnacgScraper:
 
     def fetch_listing(self, category_url: str, page: int = 1) -> tuple[list[dict], int]:
         """一次请求返回当前页卡片和分类总页数；不额外请求详情页。"""
-        html = self.get_text(self.page_url(category_url, page))
+        try:
+            delay = max(0.0, float(getattr(self, "scan_interval", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            delay = 0.0
+        html = self.get_text(self.page_url(category_url, page), min_delay=delay)
         soup = BeautifulSoup(html, "lxml")
         blocks = soup.select(".grid ul li.gallary_item") or soup.select("li.gallary_item")
         cards: list[dict] = []

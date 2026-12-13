@@ -77,6 +77,34 @@ class RateLimitTests(unittest.TestCase):
             thread.join(timeout=10)
         self.assertGreaterEqual(time.monotonic() - started, 0.09)
 
+    def test_penalty_blocks_all_threads_even_without_delay(self):
+        """403/429 冷却期间，即使单次 delay=0 也要等冷却结束。"""
+        ratelimit.penalty("blocked.test", 0.15)
+        started = time.monotonic()
+        ratelimit.wait("blocked.test", 0)
+        self.assertGreaterEqual(time.monotonic() - started, 0.12)
+        self.assertGreaterEqual(ratelimit.blocked_for("blocked.test"), 0.0)
+
+    def test_penalty_does_not_let_sleeping_threads_send_during_cooldown(self):
+        """线程已预约了发送时刻，冷却中途生效时不能按旧预约点放行。"""
+        # 先预约 0.2 秒后的发送位；第二个线程会睡在这个预约点上。
+        ratelimit.wait("late-block.test", 0.2)
+        threaded = False
+
+        def work():
+            nonlocal threaded
+            ratelimit.wait("late-block.test", 0.03)
+            threaded = True
+
+        started = time.monotonic()
+        thread = threading.Thread(target=work)
+        thread.start()
+        time.sleep(0.01)
+        ratelimit.penalty("late-block.test", 0.4)
+        thread.join(timeout=3)
+        self.assertTrue(threaded)
+        self.assertGreaterEqual(time.monotonic() - started, 0.3)
+
     def test_host_of_and_reset(self):
         self.assertEqual(ratelimit.host_of("https://a.test/x"), "a.test")
         self.assertEqual(ratelimit.pending_hosts(), {})
