@@ -4079,7 +4079,7 @@
             <option value="full">全量：三类从头重新扫一遍（很慢）</option>
             <option value="incremental">增量：只扫前三页拿新增</option>
           </select>
-          <div class="help">首次使用请选「自动」，会按分类断点续扫；扫描只读列表页，不在列表阶段打开详情页。全量完成后自动切到前三页。扫描按「设置 → 漫画 → 扫描最小间隔」全局限速，默认 0.65 秒/页；遇到 403/429 会全站冷却 60 秒并自动降速续扫，连续失败才在断点处保留，不是卡死。</div>
+          <div class="help">首次使用请选「自动」，会按分类断点续扫；扫描只读列表页，不在列表阶段打开详情页。全量完成后自动切到前三页。扫描按「设置 → 漫画 → 扫描最小间隔」全局限速，默认 1.5 秒/页；遇到 403/429 会全站冷却 60 秒并自动降速续扫，连续失败才在断点处保留，不是卡死。</div>
         </div>
         <div class="field"><label>分类（只扫勾选的）</label>
           <div class="photo-scan-cats">
@@ -4224,7 +4224,7 @@
             <div class="set-card-head"><div class="set-idx">2</div><div><h2>采集</h2><p>列表扫描一次拿整页，不在列表阶段打开详情；采集时才读详情和阅读器页表。总下载并发 = 同时采集本数 × 每章图片并发。</p></div></div>
             <div class="set-card-body"><div class="set-grid">
               <div class="field"><label>列表扫描并发（页）</label><input type="number" min="1" max="16" step="1" data-setting="comic_scan_workers" value="${h(s.comic_scan_workers || '3')}"><div class="help">默认 3；扫描间隔才是总闸，并发只决定排队线程数。风控时降到 2。</div></div>
-              <div class="field"><label>扫描最小间隔（秒）</label><input type="number" min="0" max="10" step="0.05" data-setting="comic_scan_interval" value="${h(s.comic_scan_interval || '0.65')}"><div class="help">全站所有扫描线程共享；默认 0.65（约 92 页/分钟，首次全量约 1.5 小时）。被 403/429 时自动再拉大。</div></div>
+              <div class="field"><label>扫描最小间隔（秒）</label><input type="number" min="0" max="10" step="0.05" data-setting="comic_scan_interval" value="${h(s.comic_scan_interval || '1.5')}"><div class="help">全站所有扫描线程共享；默认 1.5（约 40 页/分钟，首次全量约 3.5 小时）。实测 0.65 秒会在第 56 页触发 429，1.5 秒连续 450+ 页稳定；被 403/429 时会自动再拉大。</div></div>
               <div class="field"><label>403/429 冷却（秒）</label><input type="number" min="0" max="600" step="1" data-setting="comic_block_cooldown" value="${h(s.comic_block_cooldown || '60')}"><div class="help">触发站点保护后，所有漫画请求一起暂停这么久，再慢速续扫。</div></div>
               <div class="field"><label>章节清单并发（话）</label><input type="number" min="1" max="16" step="1" data-setting="comic_chapter_workers" value="${h(s.comic_chapter_workers || '3')}"><div class="help">合集有多话时，同时读几个阅读器页表。单行本通常只有 1 话。</div></div>
               <div class="field"><label>每章图片并发</label><input type="number" min="1" max="16" step="1" data-setting="comic_page_workers" value="${h(s.comic_page_workers || '6')}"><div class="help">一本内的图片同时下载数。</div></div>

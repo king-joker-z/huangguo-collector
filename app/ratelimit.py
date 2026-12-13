@@ -41,21 +41,27 @@ def wait(host: str, delay: float) -> None:
         delay = 0.0
     if not host:
         return
+    reserved = False
     while True:
         with _lock:
             now = time.monotonic()
             blocked = _blocked_until.get(host, 0.0)
             if blocked > now:
-                # 冷却期间不占预约位；冷却结束后所有线程再重新排队，
-                # 避免已经睡在旧预约点上的线程在冷却中醒来继续发请求。
+                # 冷却期间不占预约位；冷却结束后重新排队。已经预约过
+                # 的线程也要丢掉旧预约，不能在冷却中按旧时刻放行。
+                reserved = False
                 pause = blocked - now
-            else:
+            elif not reserved:
                 slot = max(now, _next_at.get(host, 0.0))
                 if delay > 0:
                     _next_at[host] = slot + delay
                 else:
                     _next_at[host] = max(_next_at.get(host, 0.0), slot)
+                reserved = True
                 pause = slot - now
+            else:
+                # 已经睡到自己的预约时刻，且没有冷却，放行。
+                pause = 0
         if pause <= 0:
             return
         time.sleep(pause)

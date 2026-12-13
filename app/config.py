@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "2.3.9"
+VERSION = "2.3.10"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -234,7 +234,7 @@ DEFAULT_SETTINGS = {
     "comic_root": "",
     "comic_subdir": "漫画",
     "comic_scan_workers": "3",    # 列表页并发；默认 3，配合扫描间隔避免 Cloudflare 限流
-    "comic_scan_interval": "0.65",  # 同一时刻只放行一页，全局最小间隔（秒）
+    "comic_scan_interval": "1.5",   # 实测 0.65 第 56 页、1.05 第 143 页触发 429；1.45 连续 450+ 页稳定，默认取 1.5
     "comic_block_cooldown": "60",   # 403/429 后同一 host 的全局冷却（秒）
     "comic_chapter_workers": "3", # 详情页章节图片清单并发
     "comic_page_workers": "4",    # 单本漫画图片下载并发

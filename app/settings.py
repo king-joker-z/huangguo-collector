@@ -294,6 +294,8 @@ class Settings:
         self._migrate_legacy_site_concurrency()
         # H06 后续：把历史上按分区保存的下载并发键合并成一份全局值。
         self._migrate_pool_keys()
+        # 2.3.10：旧默认 0.65 秒/6 并发在实测中会触发 429，自动升级一次。
+        self._migrate_comic_scan_tuning()
 
     @staticmethod
     def _decrypt_saved(saved: dict[str, str]) -> dict[str, str]:
@@ -391,6 +393,43 @@ class Settings:
                         self._data[storage_key] = str(target)
                         self._saved.add(storage_key)
 
+    def _migrate_comic_scan_tuning(self) -> None:
+        """2.3.10：把旧版漫画扫描默认值升级为实测安全值。
+
+        设置页保存时会提交整页字段，所以旧默认 ``comic_scan_interval=0.65``
+        和 ``comic_scan_workers=6`` 很可能已经写进库；只改内置默认不会生效。
+        这里只迁移「恰好等于旧默认」的值，用户自定义的其它值保留；迁移只做
+        一次，之后用户再改回 0.65/6 也不会被覆盖。
+        """
+        marker = "comic_scan_tuning_migrated_v2310"
+        with self.lock:
+            if str(self._data.get(marker) or "").strip() == "1":
+                return
+            changed: list[str] = []
+            for storage_key, text in list(self._data.items()):
+                key = base_key(storage_key)
+                if key not in ("comic_scan_interval", "comic_scan_workers"):
+                    continue
+                try:
+                    number = float(str(text).strip())
+                except (TypeError, ValueError):
+                    continue
+                if key == "comic_scan_interval" and abs(number - 0.65) < 1e-6:
+                    target = "1.5"
+                elif key == "comic_scan_workers" and abs(number - 6.0) < 1e-6:
+                    target = "3"
+                else:
+                    continue
+                self._data[storage_key] = target
+                self.db.set_setting(storage_key, target)
+                self._saved.add(storage_key)
+                changed.append(f"{storage_key}={text}→{target}")
+            self._data[marker] = "1"
+            self.db.set_setting(marker, "1")
+            self._saved.add(marker)
+            if changed:
+                logger.warning("旧版漫画扫描限速已升级：%s", "，".join(changed))
+
     def reload(self) -> None:
         with self.lock:
             self._data = dict(DEFAULT_SETTINGS)
@@ -401,6 +440,7 @@ class Settings:
             self._data.update(saved)
             self._saved = set(saved)
             self._migrate_pool_keys()
+            self._migrate_comic_scan_tuning()
 
     @property
     def download_root_source(self) -> str:

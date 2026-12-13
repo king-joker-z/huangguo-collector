@@ -105,6 +105,22 @@ class RateLimitTests(unittest.TestCase):
         self.assertTrue(threaded)
         self.assertGreaterEqual(time.monotonic() - started, 0.3)
 
+    def test_wait_returns_after_reserved_slot_instead_of_looping(self):
+        """预约一个未来时刻后必须放行，不能每睡一次又预约下一次。"""
+        finished = threading.Event()
+
+        def work():
+            ratelimit.wait("loop.test", 0.03)
+            ratelimit.wait("loop.test", 0.03)
+            finished.set()
+
+        started = time.monotonic()
+        thread = threading.Thread(target=work)
+        thread.start()
+        self.assertTrue(finished.wait(2), "wait 在两个预约后仍未返回")
+        self.assertLess(time.monotonic() - started, 0.5)
+        thread.join(timeout=1)
+
     def test_host_of_and_reset(self):
         self.assertEqual(ratelimit.host_of("https://a.test/x"), "a.test")
         self.assertEqual(ratelimit.pending_hosts(), {})

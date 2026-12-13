@@ -476,5 +476,27 @@ class WnacgPacingTests(unittest.TestCase):
             self.assertGreaterEqual(scraper.scan_interval, 1.0)
 
 
+class ComicScanTuningMigrationTests(unittest.TestCase):
+    def test_old_defaults_migrate_once_and_respect_later_user_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "comic-tuning.db")
+            db.set_setting("comic_scan_interval", "0.65")
+            db.set_setting("comic/comic_scan_workers", "6")
+            settings = Settings(db)
+            self.assertAlmostEqual(
+                settings.get_float("comic_scan_interval", 0.0, group="comic"), 1.5
+            )
+            self.assertEqual(
+                settings.get_int("comic_scan_workers", 0, group="comic"), 3
+            )
+            # 迁移只做一次：用户升级后主动改回 0.65，下次启动不再覆盖。
+            settings.update({"comic_scan_interval": "0.65"})
+            settings2 = Settings(db)
+            self.assertAlmostEqual(
+                settings2.get_float("comic_scan_interval", 0.0, group="comic"), 0.65
+            )
+            db.conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -284,6 +284,7 @@ class ComicManager:
                 state="running", started_at=now_str(), unit="页",
                 message="准备扫描漫画列表", current="准备读取分类分页",
                 engine="全量" if mode == "full" else ("增量" if mode == "incremental" else "自动"),
+                updated_at=now_str(),
             )
             self.scan_thread = threading.Thread(
                 target=self._scan_run,
@@ -298,6 +299,7 @@ class ComicManager:
         with self.lock:
             if self.scan_job.get("state") == "running":
                 self.scan_job["message"] = "正在停止漫画扫描…"
+                self.scan_job["updated_at"] = now_str()
 
     def _scan_run(self, keys: list[str], mode: str, max_pages: int,
                   auto_collect: bool) -> None:
@@ -305,12 +307,34 @@ class ComicManager:
         errors: list[str] = []
         new_total = 0
         found_total = 0
+        heartbeat_stop = threading.Event()
+
+        def _heartbeat_loop() -> None:
+            # 页面请求偶尔会卡在 Cloudflare/网络上，心跳只写日志，不伪装进度；
+            # UI 仍会根据 updated_at 显示「上游可能较慢」，但 docker logs 能看出还活着。
+            while not heartbeat_stop.wait(20):
+                with self.lock:
+                    if job.get("state") != "running":
+                        return
+                    current = str(job.get("current") or job.get("message") or "")
+                    done = int(job.get("done") or 0)
+                    total = int(job.get("total") or 0)
+                    new_count = int(job.get("new_count") or 0)
+                logger.info(
+                    "漫画扫描心跳：%s（%s/%s 页，新增 %s 本，任务仍在运行）",
+                    current, done, total, new_count,
+                )
+
+        heartbeat = threading.Thread(
+            target=_heartbeat_loop, name="comic-scan-heartbeat", daemon=True,
+        )
+        heartbeat.start()
         try:
             # 每次扫描按当前设置重置列表页最小间隔；扫描中被 403/429 时
             # WnacgScraper 会自适应再拉大，但下一次手动扫描从设置值起步。
             scraper = self.scraper
             if hasattr(scraper, "scan_interval"):
-                base = self.settings.get_float("comic_scan_interval", 0.65, group="comic")
+                base = self.settings.get_float("comic_scan_interval", 1.5, group="comic")
                 scraper.scan_interval = max(0.0, min(3.0, float(base or 0.0)))
             cats = [c for c in self.store.categories() if c["key"] in set(keys)]
             plan: list[tuple[dict, int, int, bool]] = []
@@ -360,8 +384,13 @@ class ComicManager:
             with self.lock:
                 job["total"] = total_pages
                 job["phase"] = "列表"
+                job["updated_at"] = now_str()
+            logger.info(
+                "漫画扫描开始：模式=%s，分类=%s，计划 %s 页",
+                mode, len(plan), total_pages,
+            )
             done_pages = 0
-            scan_workers = max(1, min(12, self.settings.get_int("comic_scan_workers", 6, group="comic") or 6))
+            scan_workers = max(1, min(12, self.settings.get_int("comic_scan_workers", 3, group="comic") or 3))
             for cat, start, end, full in plan:
                 if self.scan_stop.is_set():
                     break
@@ -371,6 +400,8 @@ class ComicManager:
                 with self.lock:
                     job["current"] = label
                     job["message"] = f"扫描 {label}：第 {start}-{end} 页"
+                    job["updated_at"] = now_str()
+                logger.info("漫画扫描分类开始：%s 第 %s-%s 页", label, start, end)
                 cat_new = 0
                 cat_found = 0
                 failed_page = 0
@@ -419,6 +450,13 @@ class ComicManager:
                                 job["updated_count"] = int(job.get("updated_count") or 0) + updated_count
                                 job["current"] = f"{label} 第{page}页"
                                 job["message"] = f"{label}：第 {page}/{end} 页"
+                                job["updated_at"] = now_str()
+                            if done_pages == 1 or done_pages % 20 == 0:
+                                logger.info(
+                                    "漫画扫描进度：%s 第%s页，总 %s/%s 页，新增 %s 本",
+                                    label, page, done_pages, total_pages,
+                                    int(job.get("new_count") or 0),
+                                )
                             if full:
                                 complete = page >= int(cat.get("total_pages") or end)
                                 cat["complete"] = complete
@@ -435,12 +473,17 @@ class ComicManager:
                     pool.shutdown(wait=False, cancel_futures=True)
                 if failed_page:
                     errors.append(f"{label} 从第 {failed_page} 页中断，下次从该页继续")
+                    logger.warning("漫画扫描分类中断：%s 第 %s 页", label, failed_page)
                 else:
                     self.store.set_scan_progress(cat["key"], last_scan_at=now_str())
                     if full and last_page >= int(cat.get("total_pages") or end):
                         cat["complete"] = True
                         cat["next_page"] = last_page + 1
                         self.store.set_scan_progress(cat["key"], complete=True, next_page=last_page + 1)
+                    logger.info(
+                        "漫画扫描分类完成：%s 最后第 %s 页，本类新增 %s 本",
+                        label, last_page, cat_new,
+                    )
                 # 分类计数只在每类结束时算一次，避免每页都 COUNT 全表。
                 try:
                     self.store.update_category_count(cat["key"])
@@ -457,6 +500,7 @@ class ComicManager:
                     if started:
                         with self.lock:
                             job["auto_queued"] = len(self.queue)
+                            job["updated_at"] = now_str()
             state = "canceled" if self.scan_stop.is_set() else ("partial" if errors else "done")
             incomplete = [cat for cat in cats if not cat.get("complete")]
             message = (
@@ -476,14 +520,20 @@ class ComicManager:
                 job.update(
                     state=state, message=message, finished_at=now_str(),
                     found=found_total, new_count=new_total, errors=errors[-30:],
+                    updated_at=now_str(),
                 )
+            logger.info("漫画扫描结束：%s", message)
         except Exception as exc:
             logger.exception("漫画扫描失败")
             with self.lock:
                 job.update(
                     state="error", message=f"漫画扫描失败：{exc}", finished_at=now_str(),
                     errors=(list(job.get("errors") or []) + [str(exc)])[-30:],
+                    updated_at=now_str(),
                 )
+        finally:
+            heartbeat_stop.set()
+            heartbeat.join(timeout=2)
 
     # ---------------------------------------------------------------- 采集
     def start_collect(self, ids: list[int] | None = None, state: str = "",

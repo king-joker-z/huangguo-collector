@@ -130,7 +130,9 @@ class WnacgScraper:
         self.local = threading.local()
         self.session = self._new_session()
         # 列表页的最小发送间隔；ComicManager 每次扫描开始会按设置覆盖。
-        self.scan_interval = 0.65
+        # 实测 0.65 秒在第 56 页触发 429，1.05 在第 143 页再次触发；
+        # 1.45 秒连续 450+ 页无 429，因此默认取 1.5 秒。
+        self.scan_interval = 1.5
         self._apply_network_settings()
 
     # ---------------------------------------------------------------- HTTP
@@ -143,7 +145,10 @@ class WnacgScraper:
             "Referer": BASE + "/",
         })
         retry = Retry(
-            total=2, connect=2, read=2, backoff_factor=0.4,
+            # 列表页的页级重试由 ComicManager 负责；网络层只保留一次连接/5xx
+            # 重试，读超时不再叠 3 次。否则一次卡住的读超时能静默拖 2 分钟，
+            # UI 看起来像「上游较慢然后没了」。
+            total=1, connect=1, read=0, backoff_factor=0.4,
             # 429/403 不在这里盲重试：先交给 get_text 做全局冷却，避免多线程
             # 在Cloudflare已经限流时继续补刀。
             status_forcelist=(500, 502, 503, 504), allowed_methods=("GET",),
@@ -179,10 +184,10 @@ class WnacgScraper:
             cooldown = self.settings.get_float("comic_block_cooldown", 60.0, group="comic")
         rate_penalty(host, max(0.0, cooldown))
         try:
-            current = float(getattr(self, "scan_interval", 0.65) or 0.65)
+            current = float(getattr(self, "scan_interval", 1.5) or 1.5)
         except (TypeError, ValueError):
-            current = 0.65
-        self.scan_interval = min(2.0, max(0.65, current) + 0.4)
+            current = 1.5
+        self.scan_interval = min(3.0, max(1.5, current) + 0.4)
         logger.warning(
             "wnacg 请求被限流：%s %s；全站冷却 %.0f 秒，列表间隔提高到 %.2f 秒/页",
             reason, url, max(0.0, cooldown), self.scan_interval,
@@ -347,7 +352,7 @@ class WnacgScraper:
             delay = max(0.0, float(getattr(self, "scan_interval", 0.0) or 0.0))
         except (TypeError, ValueError):
             delay = 0.0
-        html = self.get_text(self.page_url(category_url, page), min_delay=delay)
+        html = self.get_text(self.page_url(category_url, page), timeout=20, min_delay=delay)
         soup = BeautifulSoup(html, "lxml")
         blocks = soup.select(".grid ul li.gallary_item") or soup.select("li.gallary_item")
         cards: list[dict] = []
