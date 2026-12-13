@@ -214,13 +214,15 @@ class ComicStore:
         return len(targets)
 
     # ---------------------------------------------------------------- 列表
-    def upsert_listing(self, cards: list[dict], category_key: str, category_label: str) -> tuple[int, int]:
-        """整页写入；返回 (新增数, 更新数)。
+    def upsert_listing(self, cards: list[dict], category_key: str, category_label: str,
+                       return_ids: bool = False):
+        """整页写入；返回 (新增数, 更新数)；return_ids=True 时附带新增 id 列表。
 
         列表页已经有标题/封面/时间/页数/话数，不需要为了列表再打开详情页。
         """
         new_count = 0
         updated_count = 0
+        new_ids: list[int] = []
         ts = now_str()
         with self.db.transaction():
             for card in cards:
@@ -255,7 +257,7 @@ class ComicStore:
                     )
                     updated_count += 1
                 else:
-                    self.db.execute(
+                    cur = self.db.execute(
                         """INSERT INTO comic_books(
                                source,site_id,category_key,category_label,title,url,
                                cover_url,published_at,page_count,chapter_count,
@@ -263,8 +265,12 @@ class ComicStore:
                            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         values,
                     )
+                    if return_ids:
+                        new_ids.append(int(cur.lastrowid))
                     new_count += 1
         self.invalidate_caches()
+        if return_ids:
+            return new_count, updated_count, new_ids
         return new_count, updated_count
 
     def update_category_count(self, key: str) -> None:
@@ -416,11 +422,13 @@ class ComicStore:
         params.append(int(book_id))
         self.db.execute(f"UPDATE comic_books SET {','.join(fields)} WHERE id=?", params)
 
-    def mark_done(self, book_id: int, cbz_path: str, cbz_size: int, pages: int) -> None:
+    def mark_done(self, book_id: int, cbz_path: str, cbz_size: int, pages: int,
+                  error: str = "", state: str = "done") -> None:
         self.db.execute(
-            """UPDATE comic_books SET state='done',cbz_path=?,cbz_size=?,page_count=?,
-                   downloaded_pages=?,error='',collected_at=?,updated_at=? WHERE id=?""",
-            (str(cbz_path), int(cbz_size), int(pages), int(pages), now_str(), now_str(), int(book_id)),
+            """UPDATE comic_books SET state=?,cbz_path=?,cbz_size=?,page_count=?,
+                   downloaded_pages=?,error=?,collected_at=?,updated_at=? WHERE id=?""",
+            (str(state or "done"), str(cbz_path), int(cbz_size), int(pages),
+             int(pages), str(error)[:500], now_str(), now_str(), int(book_id)),
         )
         self.invalidate_caches()
 
@@ -454,15 +462,19 @@ class ComicStore:
         # 每次收尾都手动改计数更不容易错；status 轮询由 3 秒缓存兜底。
         total = int((self.db.query_one("SELECT COUNT(*) AS n FROM comic_books") or {})["n"])
         done = int((self.db.query_one("SELECT COUNT(*) AS n FROM comic_books WHERE state='done'") or {})["n"])
+        partial = int((self.db.query_one("SELECT COUNT(*) AS n FROM comic_books WHERE state='partial'") or {})["n"])
         failed = int((self.db.query_one("SELECT COUNT(*) AS n FROM comic_books WHERE state='failed'") or {})["n"])
         queued = int((self.db.query_one("SELECT COUNT(*) AS n FROM comic_books WHERE state='queued'") or {})["n"])
         downloading = int((self.db.query_one("SELECT COUNT(*) AS n FROM comic_books WHERE state='downloading'") or {})["n"])
         merging = int((self.db.query_one("SELECT COUNT(*) AS n FROM comic_books WHERE state='merging'") or {})["n"])
-        size = int((self.db.query_one("SELECT COALESCE(SUM(cbz_size),0) AS n FROM comic_books WHERE state='done'") or {})["n"])
+        size = int((self.db.query_one(
+            "SELECT COALESCE(SUM(cbz_size),0) AS n FROM comic_books WHERE state IN ('done','partial')"
+        ) or {})["n"])
         categories = int((self.db.query_one("SELECT COUNT(*) AS n FROM comic_categories WHERE enabled=1") or {})["n"])
         done_cats = int((self.db.query_one("SELECT COUNT(*) AS n FROM comic_categories WHERE complete=1") or {})["n"])
         result = {
-            "total": total, "done": done, "undone": max(0, total - done),
+            "total": total, "done": done, "partial": partial,
+            "undone": max(0, total - done - partial),
             "failed": failed, "queued": queued, "downloading": downloading,
             "merging": merging, "cbz_bytes": size, "categories": categories,
             "categories_complete": done_cats,

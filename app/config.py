@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "2.3.10"
+VERSION = "2.3.16"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -44,6 +44,8 @@ SOURCES = {
 PHOTO_SOURCES = {
     "xiuren": {"label": "秀人网", "base": "https://www.xiurenai.com"},
     "danryoku": {"label": "Danryoku", "base": "https://danryoku.com"},
+    # 绅士漫画的 Cosplay 分区：列表/详情/阅读器沿用 wnacg 适配器，但落盘走写真模块。
+    "wnacg_cos": {"label": "绅士漫画", "base": "https://www.wnacg.com"},
 }
 
 # 一级模块分区：导航首页按 group 分成不同入口，互不影响。
@@ -238,6 +240,8 @@ DEFAULT_SETTINGS = {
     "comic_block_cooldown": "60",   # 403/429 后同一 host 的全局冷却（秒）
     "comic_chapter_workers": "3", # 详情页章节图片清单并发
     "comic_page_workers": "4",    # 单本漫画图片下载并发
+    "comic_missing_page_tolerance": "1",  # 源站单页坏图时允许缺页打包的绝对页数下限；0=严格
+    "comic_missing_page_ratio": "1",      # 另按总页数放宽的百分比（1=1%）；仅 tolerance>0 时生效
     "comic_book_concurrency": "2",# 同时采集的漫画本数
     "comic_pdf_workers": "2",     # CBZ 内页转码/缩放并发
     "comic_batch_limit": "30",
@@ -274,6 +278,10 @@ DEFAULT_SETTINGS = {
     "photo_workers": "4",          # 每本套图同时下载几张图
     "photo_set_concurrency": "2",  # 同时采集几本套图（总并发=本值×photo_workers）
     "photo_scan_workers": "6",     # 写真列表扫描并发：同时翻几页（分类内页级并发）
+    # 绅士漫画 Cosplay 只有一条分类入口，但站点按请求频率限流：所有页请求
+    # 共享 1.5 秒间隔后，6 个页级 worker 也只是排队，不会把发送速率打高。
+    "photo_wnacg_scan_interval": "1.5",   # Wnacg Cosplay 列表/详情最小发送间隔（秒）
+    "photo_wnacg_block_cooldown": "60",   # Wnacg 403/429 全站冷却（秒）
     "photo_detail_workers": "8",   # 写真详情/标签同步并发：同时打开几本详情页
     "photo_merge_concurrency": "1",  # 同时合并几本套图；合并吃 CPU，默认 1
     "photo_max_pages": "0",        # 每个分类单次扫描页数上限，0=全部

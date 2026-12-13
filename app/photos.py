@@ -11,11 +11,13 @@ import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
+from queue import Empty, Full, Queue
 from typing import Any
 
 from PIL import Image, ImageOps
 
 from .adapters.danryoku import DanryokuPhotoScraper
+from .adapters.wnacg_cosplay import WnacgCosplayPhotoScraper
 from .adapters.xiuren import XiurenError, XiurenPhotoScraper
 from .config import COVERS_DIR, PHOTO_SOURCES
 from .db import Database, now_str
@@ -33,6 +35,7 @@ logger = logging.getLogger(__name__)
 PHOTO_SCRAPERS = {
     "xiuren": XiurenPhotoScraper,
     "danryoku": DanryokuPhotoScraper,
+    "wnacg_cos": WnacgCosplayPhotoScraper,
 }
 
 
@@ -402,6 +405,22 @@ class PhotoManager:
         key = str(source or "")
         return self.scrapers.get(key) or self.scraper
 
+    @staticmethod
+    def _fetch_detail(scraper, url: str, summary: bool = False) -> dict:
+        """优先用适配器的轻量详情接口。
+
+        Wnacg Cosplay 的完整详情要再打开阅读器拿几十张 page_url；扫描时勾选
+        「同步详情」如果对几万本都走完整详情，会把阅读器也翻一遍。这里让
+        ``fetch_summary`` 只读详情页，真正采集仍走 ``fetch_detail``。
+        """
+        if summary:
+            light = getattr(scraper, "fetch_summary", None)
+            # 只认适配器自己实现的绑定方法；Mock 会自动生成任意属性，
+            # 不能把 Mock 的 fetch_summary 当成真接口调用。
+            if callable(light) and getattr(light, "__self__", None) is scraper:
+                return light(url)
+        return scraper.fetch_detail(url)
+
     def sources(self) -> list[dict]:
         out: list[dict] = []
         for key, scraper in self.scrapers.items():
@@ -543,16 +562,102 @@ class PhotoManager:
     def _scan_worker(self, categories: list[str], pages: int, details: bool,
                      auto_collect: bool, incremental: bool,
                      exclude: list[str] | None = None) -> None:
-        """P0-1：扫描拆成两个显式阶段，进度分两层。
+        """扫描列表；details=True 时边翻页边抓新增套图的详情/标签。
 
-        - ``phase=list``：整体 ``done/total`` = 已翻页数 / 已知总页数；总页数未知
-          （有分类从没扫过）时 ``total=0`` → 前端画 indeterminate，不假装 0% 或 100%；
-          当前分类的页码走 ``page/pages``（``sub_done/sub_total``）。
-        - ``phase=detail``：``done/total`` = 已同步详情本数 / 本次新增本数。
-        以前两个阶段挤在一个条里：分类没扫完一直是 0/8，扫完后条显示 100% 但还在
-        逐本抓详情，用户看到的就是「假死」。
+        - 整体 ``done/total`` 仍是列表页进度；总页数未知时 ``total=0``，前端画
+          indeterminate。当前分类的页码走 ``page/pages``（``sub_done/sub_total``）。
+        - 详情不再等全部分类扫完才另起一轮：每页入库的新套图会立刻进入详情队列，
+          由 ``photo_detail_workers`` 个线程并行消费，和后面的列表页重叠执行。
+          详情进度写在 ``detail_done/detail_total/detail_failed``，不再把扫描整体
+          进度切到第二个阶段，避免用户看到「扫完一遍再扫一遍」。
         """
         job = self.scan_job
+        detail_queue: Queue | None = None
+        detail_threads: list[threading.Thread] = []
+
+        def finish_detail_pipeline() -> None:
+            """列表扫完后等详情队列消费完；停止时尽快收线程。"""
+            nonlocal detail_queue
+            queue = detail_queue
+            threads = list(detail_threads)
+            if queue is None:
+                return
+            detail_queue = None
+            detail_threads.clear()
+            if not self.scan_stop.is_set():
+                # 每个消费者一个哨兵：FIFO 下所有详情项都在哨兵之前，不会被漏掉。
+                for _ in threads:
+                    while True:
+                        try:
+                            queue.put(None, timeout=0.2)
+                            break
+                        except Full:
+                            if self.scan_stop.is_set():
+                                break
+                    if self.scan_stop.is_set():
+                        break
+            timeout = 5 if self.scan_stop.is_set() else None
+            for thread in threads:
+                thread.join(timeout=timeout)
+                if thread.is_alive():
+                    logger.warning("写真详情队列线程未能在停止后退出")
+
+        def enqueue_details(ids: list[int]) -> None:
+            """把本页新增套图放进详情队列；队满时反压列表扫描，不堆上万 future。"""
+            queue = detail_queue
+            if queue is None:
+                return
+            for set_id in ids:
+                if self.scan_stop.is_set():
+                    return
+                with self.lock:
+                    job["detail_total"] = int(job.get("detail_total") or 0) + 1
+                    job["updated_at"] = now_str()
+                while True:
+                    try:
+                        queue.put(int(set_id), timeout=0.2)
+                        break
+                    except Full:
+                        if self.scan_stop.is_set():
+                            return
+
+        if details:
+            workers = self._photo_detail_workers()
+            detail_queue = Queue(maxsize=max(16, workers * 8))
+            for index in range(workers):
+                thread = threading.Thread(
+                    target=self._scan_detail_consumer,
+                    args=(detail_queue, job),
+                    name=f"photo-scan-detail-{index + 1}",
+                    daemon=True,
+                )
+                thread.start()
+                detail_threads.append(thread)
+
+        heartbeat_stop = threading.Event()
+
+        def _heartbeat_loop() -> None:
+            # 列表页或详情页卡在网络上时，至少每 20 秒留一行日志，配合前端
+            # updated_at 的「上游可能较慢」判断，避免看起来完全没动静。
+            while not heartbeat_stop.wait(20):
+                with self.lock:
+                    if job.get("state") != "running":
+                        return
+                    current = str(job.get("current") or job.get("message") or "")
+                    done = int(job.get("done") or 0)
+                    total = int(job.get("total") or 0)
+                    new_count = int(job.get("new") or 0)
+                    detail_done = int(job.get("detail_done") or 0)
+                    detail_total = int(job.get("detail_total") or 0)
+                logger.info(
+                    "写真扫描心跳：%s（%s/%s 页，新增 %s 本，标签 %s/%s，任务仍在运行）",
+                    current, done, total, new_count, detail_done, detail_total,
+                )
+
+        heartbeat = threading.Thread(
+            target=_heartbeat_loop, name="photo-scan-heartbeat", daemon=True,
+        )
+        heartbeat.start()
         new_ids: list[int] = []
         try:
             self.ensure_nav()
@@ -605,6 +710,9 @@ class PhotoManager:
                 job["pages"] = 0
                 job["sub_done"] = 0
                 job["sub_total"] = 0
+                job["detail_done"] = 0
+                job["detail_total"] = 0
+                job["detail_failed"] = 0
                 job["message"] = (
                     f"开始扫描 {len(leaves)} 个分类"
                     + ("" if unknown_total else f"，约 {estimated_total} 页")
@@ -631,6 +739,7 @@ class PhotoManager:
                     scanned = self._scan_category(
                         cat, max_pages, job, new_ids,
                         base_pages=pages_done, remaining_pages=remaining,
+                        on_created=enqueue_details if details else None,
                     )
                 except Exception as exc:
                     if self.scan_stop.is_set():
@@ -666,21 +775,13 @@ class PhotoManager:
                     job["updated_at"] = now_str()
                 self._log(job, f"扫描失败：{failed_cats}/{len(plan)} 个分类全部失败", "error")
                 return
-            if details and new_ids:
-                with self.lock:
-                    job["phase"] = "detail"
-                    job["unit"] = "本"
-                    job["sub_unit"] = "本"
-                    job["total"] = len(new_ids)
-                    job["done"] = 0
-                    job["sub_done"] = 0
-                    job["sub_total"] = len(new_ids)
-                    job["page"] = 0
-                    job["pages"] = 0
-                    job["updated_at"] = now_str()
-                self._sync_details_for_ids(new_ids, job)
+            if details:
+                # 详情队列和列表页并行消费；这里只等队列收尾，不再切到第二个
+                # 扫描阶段重新扫一遍列表。详情失败已经在 _scan_detail_consumer
+                # 里计入 failed，这里保留分类失败数取较大值。
+                finish_detail_pipeline()
             if self.scan_stop.is_set():
-                # T2：细节阶段被停止不能报 done（_sync_details_for_ids 静默 return）。
+                # 详情队列被停止时不能报 done。
                 with self.lock:
                     job["state"] = "canceled"
                     job["phase"] = ""
@@ -693,13 +794,19 @@ class PhotoManager:
                 # 且不把 done 强行顶到 total，避免 failed 被进度契约钳成 0（T3）。
                 job["state"] = "done"
                 job["phase"] = ""
-                # 分类失败数 + 详情阶段失败数，别把详情失败覆盖掉。
+                # 分类失败数 + 详情失败数，别把详情失败覆盖掉。
                 job["failed"] = max(failed_cats, int(job.get("failed") or 0))
                 if not job["failed"]:
                     job["done"] = int(job.get("total") or job.get("done") or 0)
                 job["finished_at"] = now_str()
                 job["updated_at"] = now_str()
-            self._log(job, f"扫描完成：{job['found']} 本，新增 {job['new']} 本")
+            tag_note = ""
+            if int(job.get("detail_total") or 0):
+                tag_note = (
+                    f"；标签 {int(job.get('detail_done') or 0)}/{int(job.get('detail_total') or 0)}"
+                    + (f"，失败 {int(job.get('detail_failed') or 0)}" if int(job.get('detail_failed') or 0) else "")
+                )
+            self._log(job, f"扫描完成：{job['found']} 本，新增 {job['new']} 本{tag_note}")
             if auto_collect and new_ids:
                 # F05：自动入队只采本次扫描新增的套图（按 new_ids），不按
                 # state=new 全库取前 50 本；本次无新增时不自动开始下载旧积压。
@@ -712,6 +819,9 @@ class PhotoManager:
                         ids.append(set_id)
                 if limit:
                     ids = ids[:limit]
+                else:
+                    # 0 在设置页表示「不自动入队」，不能继续用全部新增。
+                    ids = []
                 if ids:
                     started, message = self.start_collect(ids=ids)
                     self._log(job, f"扫描完成，自动入队 {len(ids)} 本：{message}")
@@ -727,6 +837,12 @@ class PhotoManager:
                     job["errors"] = (job.get("errors") or [])[-9:] + [str(exc)[:300]]
             self._log(job, f"扫描{'已停止' if canceled else '失败'}：{exc}",
                       "info" if canceled else "error")
+        finally:
+            try:
+                finish_detail_pipeline()
+            finally:
+                heartbeat_stop.set()
+                heartbeat.join(timeout=2)
 
     def _photo_scan_workers(self) -> int:
         """写真列表扫描并发（同时翻几页）。"""
@@ -737,7 +853,7 @@ class PhotoManager:
         return max(1, min(32, self.settings.get_int("photo_detail_workers", 8, group="photo") or 8))
 
     def _ingest_cards(self, cards: list[dict], cat: dict, job: dict,
-                      new_ids: list[int]) -> None:
+                      new_ids: list[int], on_created=None) -> None:
         """把一页卡片写进库并更新 found/new 计数；整页一个事务，减少提交次数。
 
         注意：**事务内不要拿 self.lock**。shutdown 的顺序是「先 _write_lock
@@ -778,13 +894,15 @@ class PhotoManager:
                 job["found"] += found
                 job["new"] += len(created_ids)
                 new_ids.extend(created_ids)
+            if on_created and created_ids:
+                on_created(list(created_ids))
 
     @staticmethod
     def _fetch_listing_page(scraper, url: str, page: int):
         return scraper.fetch_listing(url, page)
 
     def _scan_category(self, cat: dict, max_pages: int, job: dict, new_ids: list[int],
-                       base_pages: int = 0, remaining_pages: int = 0) -> int:
+                       base_pages: int = 0, remaining_pages: int = 0, on_created=None) -> int:
         """扫一个分类，返回实际翻过的页数。
 
         以前是「一个分类一页一页串行翻，每页之间还 sleep 0.12s」：十几万本
@@ -800,7 +918,7 @@ class PhotoManager:
         cards, total_pages, total_sets = scraper.fetch_listing(url, 1)
         total_pages = max(1, int(total_pages or 1))
         limit = min(total_pages, max_pages) if max_pages else total_pages
-        self._ingest_cards(cards, cat, job, new_ids)
+        self._ingest_cards(cards, cat, job, new_ids, on_created=on_created)
         self.store.set_category_stats(str(cat["key"]), total_pages, total_sets)
         processed = 1
         with self.lock:
@@ -850,7 +968,7 @@ class PhotoManager:
                             # 单页失败不再中断整个分类，但必须留痕，避免悄悄漏书。
                             job["errors"] = (job.get("errors") or [])[-9:] + [
                                 f"{cat.get('label')} 第{page_no}页: {str(exc)[:160]}"]
-                    self._ingest_cards(page_cards, cat, job, new_ids)
+                    self._ingest_cards(page_cards, cat, job, new_ids, on_created=on_created)
                     processed += 1
                     total_sets = page_sets or total_sets
                     # 站点实际页数可能比首页显示的多：扩大范围，下一轮继续补。
@@ -874,6 +992,37 @@ class PhotoManager:
             self.store.set_category_stats(str(cat["key"]), limit, total_sets)
         return processed
 
+    def _scan_detail_consumer(self, queue: Queue, job: dict) -> None:
+        """扫描详情队列消费者：与列表翻页同时进行，逐本写回标签/日期。"""
+        while True:
+            if self.scan_stop.is_set():
+                return
+            try:
+                set_id = queue.get(timeout=0.2)
+            except Empty:
+                continue
+            if set_id is None:
+                queue.task_done()
+                return
+            failed = False
+            try:
+                self._sync_detail_one(int(set_id))
+            except Exception as exc:
+                failed = True
+                logger.warning("写真扫描详情失败 id=%s：%s", set_id, exc)
+                with self.lock:
+                    job["detail_failed"] = int(job.get("detail_failed") or 0) + 1
+                    job["failed"] = int(job.get("failed") or 0) + 1
+                    job["errors"] = (job.get("errors") or [])[-9:] + [
+                        f"{set_id}: {str(exc)[:160]}"]
+            finally:
+                with self.lock:
+                    job["detail_done"] = int(job.get("detail_done") or 0) + 1
+                    job["updated_at"] = now_str()
+                queue.task_done()
+                if failed:
+                    logger.debug("写真扫描详情失败已计入 failed：id=%s", set_id)
+
     def stop_scan(self) -> None:
         self.scan_stop.set()
 
@@ -892,7 +1041,9 @@ class PhotoManager:
         row = self.store.get_set(set_id)
         if not row:
             return
-        detail = self.scraper_for(str(row.get("source") or "")).fetch_detail(str(row["url"]))
+        detail = self._fetch_detail(
+            self.scraper_for(str(row.get("source") or "")), str(row["url"]), summary=True,
+        )
         images = detail.get("images") or []
         fields: dict = {
             "title": detail["title"],
@@ -901,6 +1052,11 @@ class PhotoManager:
             "tags": detail.get("tags") or [],
             "last_scraped_at": now_str(),
         }
+        summary_total = int(detail.get("total_images") or 0)
+        if not images and summary_total > 0:
+            # 轻量详情只给总页数（如 Wnacg Cosplay），不拿 page_url；
+            # 先更新总图数，真正采集时再 replace_images。
+            fields["total_images"] = summary_total
         if images:
             # F06：详情解析出空图片列表时，不替换已有图片记录、不把总图数写成 0。
             fields["total_images"] = int(detail.get("total_images") or 0) or len(images)
@@ -991,7 +1147,9 @@ class PhotoManager:
         row = self.store.get_set(set_id)
         if not row:
             raise XiurenError("套图不存在")
-        detail = self.scraper_for(str(row.get("source") or "")).fetch_detail(str(row["url"]))
+        detail = self._fetch_detail(
+            self.scraper_for(str(row.get("source") or "")), str(row["url"]), summary=True,
+        )
         images = detail.get("images") or []
         fields = {
             "title": detail["title"],
@@ -1000,6 +1158,9 @@ class PhotoManager:
             "tags": detail.get("tags") or [],
             "last_scraped_at": now_str(),
         }
+        summary_total = int(detail.get("total_images") or 0)
+        if not images and summary_total > 0:
+            fields["total_images"] = summary_total
         if images:
             # F06：空图片列表不替换已有记录、不把总图数写成 0（同详情同步）。
             fields["total_images"] = int(detail.get("total_images") or 0) or len(images)
@@ -1356,7 +1517,28 @@ class PhotoManager:
             raise XiurenError(f"磁盘剩余 {free / 1024 ** 3:.1f}GB，低于保留值 {min_free / 1024 ** 3:.1f}GB")
         self.store.update_set(set_id, state="downloading", downloaded_images=0, error="")
         scraper = self.scraper_for(str(row.get("source") or ""))
-        detail = scraper.fetch_detail(str(row["url"]))
+        # 扫描勾选「同步详情」时，Xiuren/Danryoku 已经把完整图片 URL 写进
+        # photo_images；采集再打开一次详情页纯属重复请求。只有图片记录完整
+        # 且不是强制重采时才复用；Wnacg 轻量详情没有 page_url，仍会
+        # fetch_detail，但适配器内部会复用刚扫描过的详情页缓存。
+        row_images = [
+            image for image in (row.get("images") or [])
+            if str(image.get("url") or "").strip()
+        ]
+        row_total = int(row.get("total_images") or 0)
+        if not force and row_images and row_total and len(row_images) >= row_total:
+            detail = {
+                "title": row.get("title") or "",
+                "cover_url": row.get("cover_url") or "",
+                "published_at": row.get("published_at") or "",
+                "tags": row.get("tags") or [],
+                "images": [
+                    {"idx": int(image["idx"]), "url": str(image["url"])}
+                    for image in row_images
+                ],
+            }
+        else:
+            detail = scraper.fetch_detail(str(row["url"]))
         self._check_collect_stopped(epoch)
         images = detail.get("images") or []
         if not images:

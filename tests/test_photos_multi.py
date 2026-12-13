@@ -170,6 +170,11 @@ class MultiPhotoSourceTests(unittest.TestCase):
         self.manager.ensure_nav()
         self.manager.start_scan(categories=["dr-cat"], pages=1, details=True)
         wait_until(lambda: self.manager.status()["scan"]["state"] in ("done", "error"))
+        scan = self.manager.status()["scan"]
+        self.assertEqual(scan["state"], "done")
+        self.assertEqual(scan["detail_total"], 1)
+        self.assertEqual(scan["detail_done"], 1)
+        self.assertEqual(scan["detail_failed"], 0)
         self.assertEqual(self.manager.photo_stats(source="danryoku")["total"], 1)
         self.assertEqual(self.manager.photo_stats(source="xiuren")["total"], 0)
         self.assertEqual([tag["name"] for tag in self.manager.store.tags(source="danryoku")], ["Dan模特"])

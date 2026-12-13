@@ -125,6 +125,97 @@ class FakeWnacg:
         return str(target)
 
 
+class FlakyPageFakeWnacg(FakeWnacg):
+    """第 4 页第一次返回空图，刷新阅读器页表后恢复。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.album_calls = 0
+
+    def fetch_detail(self, url: str) -> dict:
+        detail = super().fetch_detail(url)
+        detail["page_count"] = 4
+        detail["chapters"][0]["page_count"] = 4
+        return detail
+
+    def fetch_album_pages(self, detail: dict, max_workers: int = 1) -> dict:
+        self.album_calls += 1
+        aid = int(detail["aid"])
+        if self.album_calls == 1:
+            pages = [
+                f"https://img5.qy0.ru/{aid}/0001.jpg",
+                f"https://img5.qy0.ru/{aid}/empty-0002.jpg",
+                f"https://img5.qy0.ru/{aid}/0003.jpg",
+                f"https://img5.qy0.ru/{aid}/0004.jpg",
+            ]
+        else:
+            pages = [
+                f"https://img5.qy0.ru/{aid}/0001.jpg",
+                f"https://img5.qy0.ru/{aid}/fixed-0002.jpg",
+                f"https://img5.qy0.ru/{aid}/0003.jpg",
+                f"https://img5.qy0.ru/{aid}/0004.jpg",
+            ]
+        return {
+            "chapters": [{"aid": aid, "sid": aid, "title": "第1話", "page_count": 4,
+                          "pages": pages, "start_index": 1}],
+            "pages": pages, "total_pages": len(pages),
+        }
+
+    def download_image(self, url: str, target: Path):
+        if "empty-" in url:
+            raise RuntimeError("图片为空")
+        return super().download_image(url, target)
+
+
+class BrokenPageFakeWnacg(FlakyPageFakeWnacg):
+    """源站第 2 页永久损坏，刷新页表也拿不到。"""
+
+    def fetch_album_pages(self, detail: dict, max_workers: int = 1) -> dict:
+        self.album_calls += 1
+        aid = int(detail["aid"])
+        pages = [
+            f"https://img5.qy0.ru/{aid}/0001.jpg",
+            f"https://img5.qy0.ru/{aid}/empty-0002.jpg",
+            f"https://img5.qy0.ru/{aid}/0003.jpg",
+            f"https://img5.qy0.ru/{aid}/0004.jpg",
+        ]
+        return {
+            "chapters": [{"aid": aid, "sid": aid, "title": "第1話", "page_count": 4,
+                          "pages": pages, "start_index": 1}],
+            "pages": pages, "total_pages": len(pages),
+        }
+
+
+class RefreshFailsFakeWnacg(BrokenPageFakeWnacg):
+    """首轮有 1 个坏页，但刷新阅读器页表本身失败；应保留首轮并打包。"""
+
+    def fetch_album_pages(self, detail: dict, max_workers: int = 1) -> dict:
+        self.album_calls += 1
+        if self.album_calls > 1:
+            raise RuntimeError("模拟刷新页表失败")
+        return super().fetch_album_pages(detail, max_workers)
+
+
+class RecoverableBrokenPageFakeWnacg(BrokenPageFakeWnacg):
+    """第一次采集第 2 页坏图，之后源站修复；用于验证只补缺页。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fixed = False
+
+    def fetch_album_pages(self, detail: dict, max_workers: int = 1) -> dict:
+        if not self.fixed:
+            return super().fetch_album_pages(detail, max_workers)
+        self.album_calls += 1
+        aid = int(detail["aid"])
+        pages = [f"https://img5.qy0.ru/{aid}/{index:04d}.jpg" for index in range(1, 5)]
+        return {
+            "chapters": [{"aid": aid, "sid": aid, "title": "第1話", "page_count": 4,
+                          "pages": pages, "start_index": 1}],
+            "pages": pages, "total_pages": len(pages),
+        }
+
+
 def wait_until(predicate, timeout=12.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -307,6 +398,131 @@ class ComicManagerTests(unittest.TestCase):
         self.assertNotIn(("https://www.wnacg.com/albums-index-cate-1.html", 1), list_calls)
         self.assertIn(("https://www.wnacg.com/albums-index-cate-1.html", 2), list_calls)
         self.assertTrue(all(cat["complete"] for cat in self.manager.store.categories()))
+
+    def test_auto_collect_only_queues_books_from_this_scan(self):
+        self.manager.ensure_categories()
+        old_id, _ = self.manager.store.upsert_listing([{
+            "source": "wnacg", "site_id": "wnacg_old", "title": "旧积压",
+            "url": "https://www.wnacg.com/photos-index-aid-99999.html",
+        }], "wnacg_cate_1", "汉化分类 1")
+        self.settings.update({"comic_auto_collect_limit": "2"}, group="comic")
+        self.scraper.total_pages = (1, 1, 1)
+        started, _ = self.manager.start_scan(mode="full", auto_collect=True)
+        self.assertTrue(started)
+        self.assertTrue(wait_until(
+            lambda: self.manager.status()["scan"]["state"] in ("done", "partial", "error"), 20,
+        ))
+        # 自动入队只取本次扫描新增的前 2 本，不能把旧积压重新塞回队列。
+        self.assertEqual(self.manager.store.get_book(old_id)["state"], "new")
+        self.assertEqual(self.manager.status()["scan"]["auto_queued"], 2)
+
+    def test_auto_collect_limit_zero_disables_queue(self):
+        self.settings.update({"comic_auto_collect_limit": "0"}, group="comic")
+        self.scraper.total_pages = (1, 1, 1)
+        started, _ = self.manager.start_scan(mode="full", auto_collect=True)
+        self.assertTrue(started)
+        self.assertTrue(wait_until(
+            lambda: self.manager.status()["scan"]["state"] in ("done", "partial", "error"), 20,
+        ))
+        # UI 明确 0 = 不自动采集；不能被 `or 30` 偷偷恢复成 30。
+        self.assertEqual(self.manager.status()["scan"].get("auto_queued") or 0, 0)
+        self.assertEqual(self.manager.store.stats()["undone"], 3)
+
+    def test_refreshes_reader_pages_when_one_image_is_empty(self):
+        flaky = FlakyPageFakeWnacg()
+        self.manager.scraper = flaky
+        self._scan("auto")
+        items, _total, _pages = self.manager.store.list_books(per_page=1)
+        book_id = int(items[0]["id"])
+        started, _ = self.manager.start_collect(ids=[book_id], force=True)
+        self.assertTrue(started)
+        self.assertTrue(wait_until(lambda: self.manager.store.get_book(book_id)["state"] == "done", 20))
+        book = self.manager.store.get_book(book_id)
+        self.assertEqual(book["page_count"], 4)
+        self.assertTrue(Path(book["cbz_path"]).is_file())
+        # 第一次页表第 2 页是空图；刷新后拿到 fixed 地址，只补下这一页。
+        self.assertGreaterEqual(flaky.album_calls, 2)
+        self.assertTrue(any("fixed-0002" in url for url in flaky.downloads))
+        with zipfile.ZipFile(book["cbz_path"]) as zf:
+            pages = [n for n in zf.namelist() if n.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))]
+        self.assertEqual(len(pages), 4)
+
+    def test_tolerates_one_permanently_broken_page_and_marks_partial(self):
+        self.settings.update({"comic_missing_page_tolerance": "1"}, group="comic")
+        self.manager.scraper = BrokenPageFakeWnacg()
+        self._scan("auto")
+        items, _total, _pages = self.manager.store.list_books(per_page=1)
+        book_id = int(items[0]["id"])
+        started, _ = self.manager.start_collect(ids=[book_id], force=True)
+        self.assertTrue(started)
+        self.assertTrue(wait_until(
+            lambda: self.manager.store.get_book(book_id)["state"] == "partial", 20,
+        ))
+        book = self.manager.store.get_book(book_id)
+        self.assertTrue(book["cbz_path"] and Path(book["cbz_path"]).is_file())
+        self.assertEqual(book["page_count"], 3)
+        self.assertIn("缺页 1/4", book["error"])
+        self.assertIn("第2页", book["error"])
+        # 缺页打包保留工作目录，后续点重试只补坏页，不用重下另外 3 页。
+        self.assertTrue(self.manager._detail_work(book_id).is_dir())
+        with zipfile.ZipFile(book["cbz_path"]) as zf:
+            pages = [n for n in zf.namelist() if n.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))]
+        self.assertEqual(len(pages), 3)
+
+    def test_partial_retry_only_downloads_missing_page(self):
+        self.settings.update({"comic_missing_page_tolerance": "1"}, group="comic")
+        fake = RecoverableBrokenPageFakeWnacg()
+        self.manager.scraper = fake
+        self._scan("auto")
+        items, _total, _pages = self.manager.store.list_books(per_page=1)
+        book_id = int(items[0]["id"])
+        aid = int(str(items[0]["site_id"]).rsplit("_", 1)[-1])
+        self.assertTrue(self.manager.start_collect(ids=[book_id], force=True)[0])
+        self.assertTrue(wait_until(
+            lambda: self.manager.store.get_book(book_id)["state"] == "partial", 20,
+        ))
+        self.assertTrue(self.manager._detail_work(book_id).is_dir())
+
+        fake.fixed = True
+        fake.downloads.clear()
+        # 模拟 UI 点「补缺页」：即使 force=true，partial 也必须保留已下载页。
+        self.assertTrue(self.manager.start_collect(ids=[book_id], force=True)[0])
+        self.assertTrue(wait_until(
+            lambda: self.manager.store.get_book(book_id)["state"] == "done", 20,
+        ))
+        self.assertEqual(fake.downloads, [f"https://img5.qy0.ru/{aid}/0002.jpg"])
+        self.assertFalse(self.manager._detail_work(book_id).exists())
+        self.assertEqual(self.manager.store.get_book(book_id)["page_count"], 4)
+
+    def test_missing_limit_scales_with_book_size(self):
+        self.settings.update({
+            "comic_missing_page_tolerance": "1",
+            "comic_missing_page_ratio": "1",
+        }, group="comic")
+        self.assertEqual(self.manager._missing_limit(19), 1)
+        self.assertEqual(self.manager._missing_limit(185), 2)
+        self.assertEqual(self.manager._missing_limit(193), 2)
+        self.assertEqual(self.manager._missing_limit(211), 3)
+        self.assertEqual(self.manager._missing_limit(1000), 10)
+        self.settings.update({"comic_missing_page_ratio": "0"}, group="comic")
+        self.assertEqual(self.manager._missing_limit(211), 1)
+        self.settings.update({"comic_missing_page_tolerance": "0"}, group="comic")
+        self.assertEqual(self.manager._missing_limit(211), 0)
+
+    def test_packs_when_refresh_page_table_fails(self):
+        self.settings.update({"comic_missing_page_tolerance": "1"}, group="comic")
+        self.manager.scraper = RefreshFailsFakeWnacg()
+        self._scan("auto")
+        items, _total, _pages = self.manager.store.list_books(per_page=1)
+        book_id = int(items[0]["id"])
+        self.assertTrue(self.manager.start_collect(ids=[book_id], force=True)[0])
+        self.assertTrue(wait_until(
+            lambda: self.manager.store.get_book(book_id)["state"] == "partial", 20,
+        ))
+        book = self.manager.store.get_book(book_id)
+        self.assertTrue(book["cbz_path"] and Path(book["cbz_path"]).is_file())
+        self.assertEqual(book["page_count"], 3)
+        self.assertIn("缺页 1/4", book["error"])
 
     def test_collect_writes_isolated_cbz(self):
         self._scan("auto")

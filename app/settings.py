@@ -201,6 +201,7 @@ _INT_RANGES: dict[str, tuple[int, int]] = {
     "comic_scan_workers": (1, 16),
     "comic_chapter_workers": (1, 8),
     "comic_page_workers": (1, 16),
+    "comic_missing_page_tolerance": (0, 20),
     "comic_book_concurrency": (1, 8),
     "comic_pdf_workers": (1, 8),
     "comic_batch_limit": (0, 10000),
@@ -214,6 +215,9 @@ _FLOAT_RANGES: dict[str, tuple[float, float]] = {
     "request_delay": (0.0, 120.0),
     "comic_scan_interval": (0.0, 10.0),
     "comic_block_cooldown": (0.0, 600.0),
+    "comic_missing_page_ratio": (0.0, 10.0),
+    "photo_wnacg_scan_interval": (0.0, 10.0),
+    "photo_wnacg_block_cooldown": (0.0, 600.0),
 }
 
 _BOOL_KEYS = {

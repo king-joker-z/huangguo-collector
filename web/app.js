@@ -2257,9 +2257,10 @@
       const pages = Number(item.page_count || 0);
       const downloaded = Number(item.downloaded_pages || 0);
       const error = item.error ? `<small class="bad">${h(item.error)}</small>` : '';
+      const retryPartial = kind === 'failed' && item.state === 'partial';
       const action = kind === 'failed'
-        ? `<button class="btn sm pri" data-action="comic-collect" data-id="${item.id}">重试</button>`
-        : (kind === 'pending' ? `<button class="btn sm" data-action="comic-collect" data-id="${item.id}">采集</button>` : '');
+        ? `<button class="btn sm pri" data-action="comic-collect" data-id="${item.id}" data-force="${retryPartial ? 'false' : 'true'}">${retryPartial ? '补缺页' : '重试'}</button>`
+        : (kind === 'pending' ? `<button class="btn sm" data-action="comic-collect" data-id="${item.id}" data-force="true">采集</button>` : '');
       return `<div class="tc-dl ${kind === 'failed' ? 'failed' : (kind === 'active' ? 'downloading' : '')}">
         <span class="tc-dl-state">${h(COMIC_STATE_LABEL[item.state] || item.state || '')}</span>
         <div class="tc-dl-title"><span>${h(item.title || item.site_id || `#${item.id}`)}</span><small>${h(item.category_label || '')}</small>${error}</div>
@@ -2272,10 +2273,11 @@
   async function loadComicTaskCenter(initial = false) {
     const p = state.comic;
     try {
-      const [status, undone, failed] = await Promise.all([
+      const [status, undone, failed, partial] = await Promise.all([
         api('/comics/status'),
         api('/comics?state=undone&per_page=100&sort=updated'),
         api('/comics?state=failed&per_page=50&sort=updated'),
+        api('/comics?state=partial&per_page=50&sort=updated'),
       ]);
       p.stats = status.stats || p.stats;
       p.scan = status.scan;
@@ -2284,7 +2286,13 @@
       const allUndone = undone.items || [];
       const active = allUndone.filter((item) => ['queued', 'downloading', 'merging'].includes(item.state));
       const pending = allUndone.filter((item) => item.state === 'new');
-      const fails = (failed.items || []).length ? failed.items : allUndone.filter((item) => item.state === 'failed');
+      const fails = [
+        ...(failed.items || []),
+        ...(partial.items || []),
+      ];
+      if (!fails.length) {
+        fails.push(...allUndone.filter((item) => ['failed', 'partial'].includes(item.state)));
+      }
       if ($('#ct-kpis')) $('#ct-kpis').innerHTML = comicStatsHTML(p.stats);
       if ($('#ct-banners')) $('#ct-banners').innerHTML = comicBannersHTML();
       if ($('#ct-root')) $('#ct-root').textContent = `下载根：${status.root || p.root || '未设置'}`;
@@ -2328,7 +2336,7 @@
           <div class="tc-dls" id="ct-pending"><div class="empty-line">读取中…</div></div>
         </section>
         <section class="panel tc-panel">
-          <div class="panel-head"><div class="ph-title"><h2>失败重试</h2><span class="hint">详情/页表或图片失败</span></div></div>
+          <div class="panel-head"><div class="ph-title"><h2>失败 / 缺页重试</h2><span class="hint">详情/页表、图片失败或源站坏页</span></div></div>
           <div class="tc-dls" id="ct-failed"><div class="empty-line">读取中…</div></div>
         </section>
       </div>`;
@@ -3368,6 +3376,10 @@
     if (terminal && (!key || !photoTerminalVisible(key, job))) return '';
     const tone = terminal ? (progress.tone || '') : (options.tone || 'busy');
     const message = (terminal ? job.message : (job.current || job.message)) || '准备中…';
+    const tagTotal = Number(job.detail_total || 0);
+    const tagInfo = !terminal && tagTotal
+      ? ` · 标签 ${Number(job.detail_done || 0)}/${tagTotal}${Number(job.detail_failed || 0) ? `（失败 ${Number(job.detail_failed || 0)}）` : ''}`
+      : '';
     const extra = Number(job.queue || progress.queue || 0) ? ` · 队列 ${job.queue || progress.queue}` : '';
     const sub = terminal ? '' : progressSubline(progress);
     // 运行中补一句「最后一次进度更新」：超过 45 秒没动就直说，别让用户猜是不是卡死。
@@ -3380,7 +3392,7 @@
       ${terminal ? '' : '<div class="photo-pulse"></div>'}
       <div class="photo-banner-text">
         <b>${h(title)}</b>
-        <span>${h(message)}${h(extra)}</span>
+        <span>${h(message)}${h(tagInfo)}${h(extra)}</span>
         ${subline ? `<small class="dim">${h(subline)}</small>` : ''}
       </div>
       ${progressHTML(progress, { unit: options.unit || '' })}
@@ -3648,7 +3660,7 @@
         ? '待采集、合成中、失败与部分合成的写真套图；这里只看还没出 CBZ 的。'
         : scope === 'done'
           ? 'CBZ 已生成、可直接打开的写真套图；按分类或发布时间继续筛。'
-          : '秀人网 + Danryoku · 按分类抓套图，打包 CBZ 后自动删除原图';
+          : '秀人网 + Danryoku + 绅士漫画 Cosplay · 按分类抓套图，打包 CBZ 后自动删除原图';
       $('#view').innerHTML = `
         <div class="page-head photo-head">
           <div><h1>${title}</h1><p>${subtitle}</p></div>
@@ -3779,9 +3791,11 @@
   function comicStatsHTML(stats = {}) {
     const p = state.comic;
     const scope = p.scope || 'all';
+    const partial = Number(stats.partial || 0);
+    const packed = Number(stats.done || 0) + partial;
     return `<div class="photo-kpis">
       <div><b>${stats.total || 0}</b><span>漫画</span></div>
-      <div class="ok"><b>${stats.done || 0}</b><span>已打包 CBZ</span></div>
+      <div class="ok"><b>${packed}</b><span>已打包 CBZ</span></div>
       <div class="warn"><b>${stats.undone || 0}</b><span>未打包</span></div>
       <div class="${Number(stats.failed) ? 'bad' : ''}"><b>${stats.failed || 0}</b><span>失败</span></div>
       <div><b>${stats.categories_complete || 0}/${stats.categories || 0}</b><span>分类已全量</span></div>
@@ -3790,7 +3804,7 @@
     <div class="photo-synth-switch">
       <a class="photo-synth ok ${scope === 'done' ? 'on' : ''}" href="#/comics/done">
         <span class="photo-synth-icon">✓</span>
-        <span class="photo-synth-body"><b>${stats.done || 0}</b><em>已打包漫画</em><small>CBZ 已生成，可直接打开</small></span>
+        <span class="photo-synth-body"><b>${packed}</b><em>已打包漫画</em><small>CBZ 已生成${partial ? `，其中 ${partial} 本缺页待补` : ''}</small></span>
       </a>
       <a class="photo-synth miss ${scope === 'undone' ? 'on' : ''}" href="#/comics/undone">
         <span class="photo-synth-icon">○</span>
@@ -3897,7 +3911,7 @@
         ${error}
         <div class="photo-actions">
           <button class="btn sm" data-action="comic-detail" data-id="${item.id}">详情</button>
-          <button class="btn sm ${item.state === 'done' ? '' : 'pri'}" data-action="comic-collect" data-id="${item.id}" ${busy ? 'disabled' : ''}>${item.state === 'done' ? '重新采集' : '采集'}</button>
+          <button class="btn sm ${item.state === 'done' ? '' : 'pri'}" data-action="comic-collect" data-id="${item.id}" data-force="${item.state === 'partial' ? 'false' : 'true'}" ${busy ? 'disabled' : ''}>${item.state === 'done' ? '重新采集' : item.state === 'partial' ? '补缺页' : '采集'}</button>
           ${cbz}
           <button class="photo-fav ${item.favorite ? 'on' : ''}" data-action="comic-fav" data-id="${item.id}" title="${item.favorite ? '取消收藏' : '收藏'}">${item.favorite ? '★' : '☆'}</button>
         </div>
@@ -4136,7 +4150,7 @@
           <button class="btn ghost" data-action="comic-sync" data-id="${book.id}">同步详情</button>
           <button class="photo-fav ${book.favorite ? 'on' : ''}" data-action="comic-fav" data-id="${book.id}">${book.favorite ? '★ 已收藏' : '☆ 收藏'}</button>
           ${book.has_cbz ? `<a class="btn" href="/api/comics/${book.id}/cbz" target="_blank" rel="noopener">下载 CBZ</a>` : ''}
-          <button class="btn pri" data-action="comic-collect" data-id="${book.id}">${book.state === 'done' ? '重新采集' : '采集这本'}</button>
+          <button class="btn pri" data-action="comic-collect" data-id="${book.id}" data-force="${book.state === 'partial' ? 'false' : 'true'}">${book.state === 'done' ? '重新采集' : book.state === 'partial' ? '补缺页' : '采集这本'}</button>
           <button class="btn ghost" data-close>关闭</button>
         </div>
       `, { wide: true });
@@ -4228,6 +4242,8 @@
               <div class="field"><label>403/429 冷却（秒）</label><input type="number" min="0" max="600" step="1" data-setting="comic_block_cooldown" value="${h(s.comic_block_cooldown || '60')}"><div class="help">触发站点保护后，所有漫画请求一起暂停这么久，再慢速续扫。</div></div>
               <div class="field"><label>章节清单并发（话）</label><input type="number" min="1" max="16" step="1" data-setting="comic_chapter_workers" value="${h(s.comic_chapter_workers || '3')}"><div class="help">合集有多话时，同时读几个阅读器页表。单行本通常只有 1 话。</div></div>
               <div class="field"><label>每章图片并发</label><input type="number" min="1" max="16" step="1" data-setting="comic_page_workers" value="${h(s.comic_page_workers || '6')}"><div class="help">一本内的图片同时下载数。</div></div>
+              <div class="field"><label>允许缺页上限</label><input type="number" min="0" max="20" step="1" data-setting="comic_missing_page_tolerance" value="${h(s.comic_missing_page_tolerance ?? '1')}"><div class="help">0=严格；1=至少允许 1 页坏图，仍把剩余页打包并标「部分完成」，重试时只补缺页。默认 1。</div></div>
+              <div class="field"><label>允许缺页比例（%）</label><input type="number" min="0" max="10" step="0.1" data-setting="comic_missing_page_ratio" value="${h(s.comic_missing_page_ratio ?? '1')}"><div class="help">按总页数自动放宽，默认 1%；例如 200 页允许 2 页坏图，避免几百页只坏一两页就整本失败。上限为 0 时本项不生效。</div></div>
               <div class="field"><label>同时采集漫画数</label><input type="number" min="1" max="4" step="1" data-setting="comic_book_concurrency" value="${h(s.comic_book_concurrency || '2')}"><div class="help">总下载线程 = 本值 × 每章图片并发。站点限流或磁盘吃紧时降到 1。</div></div>
               <div class="field"><label>批量采集兜底上限</label><input type="number" min="1" max="1000" step="1" data-setting="comic_batch_limit" value="${h(s.comic_batch_limit || '30')}"><div class="help">仅接口未传 limit 时使用；页面「采集选中」不受此限制。</div></div>
               <div class="field"><label>扫描后自动入队上限</label><input type="number" min="0" max="500" step="1" data-setting="comic_auto_collect_limit" value="${h(s.comic_auto_collect_limit || '30')}"><div class="help">0 = 扫描后不自动采集。</div></div>
@@ -4290,7 +4306,10 @@
     }
     const selected = new Set(p.category ? [p.category] : leaves.map((item) => item.key));
     // Danryoku 的列表页不显示日期，默认勾上详情同步，扫描时就补发布日期和标签。
-    const detailDefault = leaves.some((item) => item.source === 'danryoku' && selected.has(item.key));
+    // 同时选了 Wnacg Cosplay 时默认不勾：Cosplay 有 900+ 页、上万本，
+    // 每本再开详情页性价比低，且更容易触发站点 429；采集时会自动补标签。
+    const hasWnacgCos = leaves.some((item) => item.source === 'wnacg_cos' && selected.has(item.key));
+    const detailDefault = !hasWnacgCos && leaves.some((item) => item.source === 'danryoku' && selected.has(item.key));
     const modal = openModal(`
       ${modalHead('扫描写真套图')}
       <div class="mbody">
@@ -4302,7 +4321,7 @@
         <div class="field"><label>每个分类页数上限（0 = 全部页）</label><input id="photo-scan-pages" type="number" min="0" value="0"></div>
         <label class="checkbox-line"><input type="checkbox" id="photo-scan-details" ${detailDefault ? 'checked' : ''}> 同时同步详情与标签（并发抓取，推荐）</label>
         <label class="checkbox-line"><input type="checkbox" id="photo-scan-auto"> 扫描完成后自动入队采集新套图（最多 50 本）</label>
-        <div class="scan-note" style="margin-top:12px">首次会按 ${leaves.length} 个叶子分类逐页抓列表；如果全部分类都选、页数填 0，会翻完站点全部分页。列表页和详情页都会并发抓取（并发数在「写真设置 → 采集」里调），比以前的逐页/逐本串行快数倍。Danryoku 的列表不显示日期，勾选详情同步会补上发布日期与模特标签。</div>
+        <div class="scan-note" style="margin-top:12px">首次会按 ${leaves.length} 个叶子分类逐页抓列表；如果全部分类都选、页数填 0，会翻完站点全部分页。详情/标签不再是等全部分类扫完再跑第二轮：每页新套图会立刻进入详情队列，和后续列表页并发抓取（并发数在「写真设置 → 采集」里调），扫描横幅会同时显示「页进度 + 标签 x/y」。Danryoku 的列表不显示日期，勾选详情同步会补上发布日期与模特标签；Wnacg Cosplay 列表已含日期和页数，默认不勾详情，采集时会自动补标签。Cosplay 所有页请求共享 1.5 秒最小间隔，6 个 worker 也是排队发送，遇到 429 会冷却后从断点续扫。</div>
       </div>
       <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="photo-scan-start">开始扫描</button></div>
     `, { wide: true });
@@ -4955,6 +4974,14 @@
                 <div class="field"><label>列表扫描并发（页）</label>
                   <input type="number" min="1" max="32" step="1" data-setting="photo_scan_workers" value="${h(s.photo_scan_workers || '6')}">
                   <div class="help">同时翻多少页。书籍多时调高到 8-12 可数倍加速；被站点限流时调低。</div>
+                </div>
+                <div class="field"><label>绅士漫画 Cosplay 扫描间隔（秒）</label>
+                  <input type="number" min="0" max="10" step="0.05" data-setting="photo_wnacg_scan_interval" value="${h(s.photo_wnacg_scan_interval || '1.5')}">
+                  <div class="help">只作用于 Wnacg Cosplay；默认 1.5。所有页请求共享这个间隔，6 个扫描 worker 也会排队，不会把发送速率打高。</div>
+                </div>
+                <div class="field"><label>绅士漫画 403/429 冷却（秒）</label>
+                  <input type="number" min="0" max="600" step="1" data-setting="photo_wnacg_block_cooldown" value="${h(s.photo_wnacg_block_cooldown || '60')}">
+                  <div class="help">只作用于 Wnacg Cosplay；被限流时全站暂停，冷却结束自动续扫，断点保留。</div>
                 </div>
                 <div class="field"><label>详情/标签并发（本）</label>
                   <input type="number" min="1" max="32" step="1" data-setting="photo_detail_workers" value="${h(s.photo_detail_workers || '8')}">
@@ -6514,7 +6541,10 @@
         break;
       case 'comic-collect': {
         try {
-          const res = await api(`/comics/${id}/collect`, { method: 'POST', body: { force: true } });
+          const res = await api(`/comics/${id}/collect`, {
+            method: 'POST',
+            body: { force: el.dataset.force !== 'false' },
+          });
           toast(res.message || '已加入漫画采集队列', 'ok');
           if (state.comic.detailModal) { try { state.comic.detailModal.close(); state.comic.detailModal = null; } catch (_) {} }
           if (state.route.name === 'tasks') await loadComicTaskCenter(false);

@@ -241,10 +241,20 @@ class WnacgScraper:
             raise WnacgError(f"Cloudflare 挑战页：{url}")
         return text
 
-    def get_bytes(self, url: str, timeout: int = 30) -> tuple[bytes, str]:
+    def get_bytes(self, url: str, timeout: int = 30, bust_cache: bool = False) -> tuple[bytes, str]:
+        request_url = _https_image(url)
+        # 个别 CDN 节点会对空响应做短时负缓存；只在没有鉴权 query 的地址上
+        # 追加缓存穿透参数，避免改坏带 verify/token 的签名地址。
+        if bust_cache and "?" not in request_url:
+            request_url += f"?_={int(time.time() * 1000)}"
         try:
             with self._thread_session().get(
-                _https_image(url), timeout=(8, int(timeout)), stream=True,
+                request_url, timeout=(8, int(timeout)), stream=True,
+                headers={
+                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                    "Referer": BASE + "/",
+                    "Cache-Control": "no-cache",
+                },
             ) as response:
                 if response.status_code >= 400:
                     raise WnacgError(f"图片 HTTP {response.status_code}: {url}")
@@ -263,11 +273,16 @@ class WnacgScraper:
 
     def download_image(self, url: str, target: Path) -> tuple[int, str]:
         last_error: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(4):
             try:
-                content, content_type = self.get_bytes(url)
+                content, content_type = self.get_bytes(url, bust_cache=attempt > 0)
                 if not content:
                     raise WnacgError("图片为空")
+                head = content[:128].lstrip().lower()
+                if head.startswith(b"<") or b"<html" in head or b"<!doctype" in head:
+                    raise WnacgError(
+                        f"图片返回 HTML/挑战页（{content_type or 'unknown'}）"
+                    )
                 # 只读文件头，避免整图解码；原图字节直接落盘。
                 with Image.open(io.BytesIO(content)) as image:
                     width, height = image.size
@@ -282,7 +297,7 @@ class WnacgScraper:
                 last_error = exc
             except Exception as exc:
                 last_error = WnacgError(f"图片解码失败：{type(exc).__name__}: {exc}")
-            if attempt < 2:
+            if attempt < 3:
                 time.sleep(0.8 * (attempt + 1))
         raise WnacgError(str(last_error or "图片下载失败"))
 
@@ -424,14 +439,14 @@ class WnacgScraper:
         }
 
     # ---------------------------------------------------------------- 详情
-    def fetch_detail(self, url_or_id: str) -> dict:
+    def fetch_detail(self, url_or_id: str, min_delay: float = 0.0) -> dict:
         url = _abs(url_or_id)
         if not re.search(r"photos-index-aid-(\d+)", url):
             match = re.search(r"(\d+)", str(url_or_id))
             if not match:
                 raise WnacgError(f"无法识别漫画地址：{url_or_id}")
             url = f"{BASE}/photos-index-aid-{match.group(1)}.html"
-        html = self.get_text(url)
+        html = self.get_text(url, min_delay=min_delay)
         soup = BeautifulSoup(html, "lxml")
         box = soup.select_one("body > div.bodywrap > div.asTB") or soup.select_one("div.asTB")
         if not box:
@@ -530,6 +545,8 @@ class WnacgScraper:
         # 单行本详情页的「頁數」是真实页数；合集详情页只给话数，页数等阅读器解析后补。
         if len(chapters) == 1 and page_count:
             chapters[0]["page_count"] = page_count
+        info_col = soup.select_one(".info_col")
+        published_at = _date(_clean_text(info_col.get_text(" ", strip=True)) if info_col else "")
         return {
             "source": SOURCE,
             "site_id": f"wnacg_{aid}",
@@ -541,6 +558,7 @@ class WnacgScraper:
             "author": author,
             "description": description,
             "tags": tags,
+            "published_at": published_at,
             "chapter_count": len(chapters),
             "page_count": page_count,
             "chapters": chapters,
@@ -605,12 +623,12 @@ class WnacgScraper:
             raise WnacgError("阅读器没有返回任何图片地址")
         return {**data, "page_url": urls}
 
-    def fetch_chapter_pages(self, chapter: dict) -> dict:
+    def fetch_chapter_pages(self, chapter: dict, min_delay: float = 0.0) -> dict:
         aid = int(chapter.get("aid") or 0)
         if not aid:
             raise WnacgError("章节缺少 aid")
         url = _abs(chapter.get("item_url") or "") or f"{BASE}/photos-item-aid-{aid}.html"
-        html = self.get_text(url)
+        html = self.get_text(url, min_delay=min_delay)
         data = self.parse_reader_data(html)
         pages = data["page_url"]
         return {
@@ -622,7 +640,8 @@ class WnacgScraper:
             "updatetime": data.get("updatetime") or 0,
         }
 
-    def fetch_album_pages(self, detail: dict, max_workers: int = 1) -> dict:
+    def fetch_album_pages(self, detail: dict, max_workers: int = 1,
+                          min_delay: float = 0.0) -> dict:
         """按章节顺序取全部图片；章节之间可以并发，但顺序必须稳定。"""
         chapters = detail.get("chapters") or []
         if not chapters:
@@ -633,7 +652,7 @@ class WnacgScraper:
             from concurrent.futures import ThreadPoolExecutor
 
             def one(chapter: dict) -> dict:
-                return self.fetch_chapter_pages(chapter)
+                return self.fetch_chapter_pages(chapter, min_delay=min_delay)
 
             with ThreadPoolExecutor(max_workers=min(4, max_workers, len(chapters)),
                                     thread_name_prefix="wnacg-chapter") as pool:
@@ -650,7 +669,7 @@ class WnacgScraper:
         else:
             for chapter in chapters:
                 try:
-                    results.append(self.fetch_chapter_pages(chapter))
+                    results.append(self.fetch_chapter_pages(chapter, min_delay=min_delay))
                 except Exception as exc:
                     errors.append(f"{chapter.get('title') or chapter.get('aid')}: {exc}")
                     results.append({"aid": chapter.get("aid"), "sid": chapter.get("sid"),

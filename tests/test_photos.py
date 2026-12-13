@@ -116,6 +116,37 @@ def wait_until(predicate, timeout=10.0):
     return False
 
 
+class MultiPageFakeXiuren(FakeXiuren):
+    """5 页 ×20 本，用来验证详情队列不会等列表扫完才启动。"""
+
+    def fetch_listing(self, url: str, page: int = 1):
+        self.calls.append(("list", url, page))
+        cards = [{
+            "source": "xiuren", "site_id": f"jigou/xingyan/{page}-{index}",
+            "title": f"测试套图 {page}-{index}",
+            "url": f"https://example.test/set/{page}-{index}",
+            "cover_url": "https://example.test/cover.jpg", "published_at": "2026-12-01",
+            "tags": [], "total_images": 0,
+        } for index in range(20)]
+        return cards, 5, 100
+
+    def fetch_detail(self, url: str):
+        time.sleep(0.01)
+        suffix = url.rstrip("/").rsplit("/", 1)[-1]
+        return {
+            "source": "xiuren", "site_id": f"jigou/xingyan/{suffix}",
+            "title": f"测试套图 {suffix}", "url": url,
+            "cover_url": "https://example.test/cover.jpg",
+            "published_at": "2026-12-01", "tags": ["批量"],
+            "total_images": 3,
+            "images": [
+                {"idx": 1, "url": "https://example.test/1.jpg"},
+                {"idx": 2, "url": "https://example.test/2.jpg"},
+                {"idx": 3, "url": "https://example.test/3.jpg"},
+            ],
+        }
+
+
 class PhotoManagerTests(unittest.TestCase):
     def test_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -151,6 +182,65 @@ class PhotoManagerTests(unittest.TestCase):
             self.assertFalse((manager.root / ".work" / str(set_id)).exists())
             self.assertEqual(row["tags"], ["测试", "写真"])
             self.assertGreater(row["pdf_size"], 0)
+            db.conn.close()
+
+    def test_collect_reuses_images_from_scan_details(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = Database(root / "photo.db")
+            settings = Settings(db)
+            settings.update({"download_root": str(root / "lib"), "photo_workers": "2"})
+            settings.reload()
+            fake = FakeXiuren()
+            manager = PhotoManager(db, settings, scraper=fake)
+            manager.cover_dir = root / "covers"
+            manager.cover_dir.mkdir(parents=True, exist_ok=True)
+            started, _ = manager.start_scan(
+                categories=["jigou-xingyan"], pages=1, details=True,
+            )
+            self.assertTrue(started)
+            self.assertTrue(wait_until(lambda: manager.status()["scan"]["state"] == "done"))
+            row = manager.store.list_sets(category="jigou-xingyan")["items"][0]
+            self.assertEqual(len(fake.calls), 2)  # 1 列表 + 1 详情
+            started, _ = manager.start_collect(ids=[int(row["id"])])
+            self.assertTrue(started)
+            self.assertTrue(wait_until(
+                lambda: manager.status()["collect"]["state"] == "done", timeout=20,
+            ))
+            self.assertTrue(wait_until(
+                lambda: manager.status()["merge"]["state"] == "done", timeout=20,
+            ))
+            # 详情已由扫描写入完整图片 URL，采集不应再打开第二次详情。
+            self.assertEqual(len([call for call in fake.calls if call[0] == "detail"]), 1)
+            self.assertEqual(manager.store.get_set(int(row["id"]))["state"], "done")
+            db.conn.close()
+
+    def test_scan_auto_collect_limit_zero_disables_queue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = Database(root / "photo.db")
+            settings = Settings(db)
+            settings.update({
+                "download_root": str(root / "lib"),
+                "photo_workers": "2",
+                "photo_auto_collect_limit": "0",
+            }, group="photo")
+            settings.reload()
+            fake = FakeXiuren()
+            manager = PhotoManager(db, settings, scraper=fake)
+            manager.cover_dir = root / "covers"
+            manager.cover_dir.mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(manager, "start_collect", wraps=manager.start_collect) as start_collect:
+                started, _ = manager.start_scan(
+                    categories=["jigou-xingyan"], pages=1, details=False, auto_collect=True,
+                )
+                self.assertTrue(started)
+                self.assertTrue(wait_until(
+                    lambda: manager.status()["scan"]["state"] in ("done", "error", "canceled"), 20,
+                ))
+                # UI 明确 0 = 不自动入队；旧代码会继续把整批新增塞进队列。
+                start_collect.assert_not_called()
+            self.assertEqual(manager.queue, [])
             db.conn.close()
 
     def test_partial_broken_image_still_builds_pdf(self):
@@ -429,6 +519,33 @@ class PhotoManagerTests(unittest.TestCase):
                 filters={"state": "new", "exclude_categories": ["jigou-other"]}, limit=0
             )
             self.assertEqual(ids, [first])
+            db.conn.close()
+
+    def test_scan_details_pipeline_consumes_queue_before_done(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = Database(root / "photo.db")
+            settings = Settings(db)
+            settings.update({
+                "photo_scan_workers": "3",
+                "photo_detail_workers": "4",
+            }, group="photo")
+            manager = PhotoManager(db, settings, scraper=MultiPageFakeXiuren())
+            manager.cover_dir = root / "covers"
+            manager.cover_dir.mkdir(parents=True, exist_ok=True)
+            started, _ = manager.start_scan(
+                categories=["jigou-xingyan"], pages=5, details=True,
+            )
+            self.assertTrue(started)
+            self.assertTrue(wait_until(
+                lambda: manager.status()["scan"]["state"] == "done", timeout=20,
+            ))
+            scan = manager.status()["scan"]
+            self.assertEqual(scan["new"], 100)
+            self.assertEqual(scan["detail_total"], 100)
+            self.assertEqual(scan["detail_done"], 100)
+            self.assertEqual(scan["detail_failed"], 0)
+            self.assertEqual(manager.store.list_sets(category="jigou-xingyan")["total"], 100)
             db.conn.close()
 
     def test_photo_root_is_group_scoped(self):

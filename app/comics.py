@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import os
 import re
 import shutil
@@ -64,6 +65,9 @@ class ComicManager:
         self.merge_queue: list[int] = []
         self._collecting: set[int] = set()
         self._force_ids: set[int] = set()
+        # partial 是「源站坏页已跳过、CBZ 已生成」；强制重试也必须保留工作目录，
+        # 只补缺页，不能把已下载的 18 页全部重下。
+        self._resume_ids: set[int] = set()
         self.scan_job = self._job("扫描漫画列表")
         self.collect_job = self._job("采集漫画")
         self.merge_job = self._job("合并漫画 CBZ")
@@ -390,6 +394,7 @@ class ComicManager:
                 mode, len(plan), total_pages,
             )
             done_pages = 0
+            new_ids: list[int] = []
             scan_workers = max(1, min(12, self.settings.get_int("comic_scan_workers", 3, group="comic") or 3))
             for cat, start, end, full in plan:
                 if self.scan_stop.is_set():
@@ -437,9 +442,11 @@ class ComicManager:
                             if total and total != int(cat.get("total_pages") or 0):
                                 cat["total_pages"] = total
                                 self.store.set_scan_progress(cat["key"], total_pages=total)
-                            new_count, updated_count = self.store.upsert_listing(
-                                cards, cat["key"], label
+                            new_count, updated_count, page_new_ids = self.store.upsert_listing(
+                                cards, cat["key"], label, return_ids=True
                             )
+                            if page_new_ids:
+                                new_ids.extend(page_new_ids)
                             cat_new += new_count
                             cat_found += len(cards)
                             last_page = page
@@ -491,15 +498,16 @@ class ComicManager:
                     logger.debug("更新漫画分类计数失败", exc_info=True)
                 new_total += cat_new
                 found_total += cat_found
-            # 自动入队：只入 new 状态，最多 N 本，不把一次全量扫出的十几万本
-            # 全部塞进下载队列。
-            if auto_collect and not self.scan_stop.is_set():
-                limit = max(0, self.settings.get_int("comic_auto_collect_limit", 30, group="comic") or 30)
-                if limit:
-                    started, _msg = self.start_collect(state="new", limit=limit)
+            # 自动入队：只入本次扫描新增的 id，不再按 state=new 从全库取头部；
+            # 否则用户刚清完旧积压，一次增量扫描又把旧书塞回队列。最多 N 本。
+            if auto_collect and not self.scan_stop.is_set() and new_ids:
+                limit = max(0, self.settings.get_int("comic_auto_collect_limit", 30, group="comic"))
+                selected_ids = new_ids[:limit] if limit else []
+                if selected_ids:
+                    started, _msg = self.start_collect(ids=selected_ids)
                     if started:
                         with self.lock:
-                            job["auto_queued"] = len(self.queue)
+                            job["auto_queued"] = len(selected_ids)
                             job["updated_at"] = now_str()
             state = "canceled" if self.scan_stop.is_set() else ("partial" if errors else "done")
             incomplete = [cat for cat in cats if not cat.get("complete")]
@@ -570,7 +578,11 @@ class ComicManager:
             if force:
                 self._force_ids.update(selected)
                 # 强制重采时清掉旧工作目录，避免残留页混进新 CBZ。
+                # 例外：partial 本已有「缺页 CBZ」，保留已下载页，只补缺页。
                 for book_id in selected:
+                    if (self.store.get_book(book_id) or {}).get("state") == "partial":
+                        self._resume_ids.add(book_id)
+                        continue
                     shutil.rmtree(self._detail_work(book_id), ignore_errors=True)
             self.store.set_states(selected, "queued", "")
             self.queue.extend(selected)
@@ -702,14 +714,86 @@ class ComicManager:
                 self.store.set_state(book_id, "partial", "已停止，等待重新采集")
                 return "partial"
             work = self._detail_work(book_id)
-            if force:
+            if force and book_id not in self._resume_ids:
                 shutil.rmtree(work, ignore_errors=True)
             work.mkdir(parents=True, exist_ok=True)
-            files = self._download_pages(book_id, album["pages"], work)
+            chapter_workers = max(1, self.settings.get_int(
+                "comic_chapter_workers", 3, group="comic") or 3)
+            allowed = self._missing_limit(len(album["pages"]))
+            result_total = len(album["pages"])
+            page_errors: list[str] = []
+            try:
+                # 第一次就带上容忍值：坏页在容错范围内时不要先抛异常，
+                # 否则「刷新页表失败」会把本来可以打包的书直接判失败。
+                files, page_errors = self._download_pages(
+                    book_id, album["pages"], work, allow_missing=allowed,
+                )
+            except Exception as exc:
+                if self.collect_stop.is_set() or "已停止" in str(exc):
+                    raise
+                # 缺页超过容忍值或页表过期：重新读一次阅读器拿最新 page_url，
+                # 再只补下载缺失页（已下的文件会跳过）。
+                logger.warning(
+                    "漫画图片下载失败，刷新阅读器页表后重试 id=%s：%s",
+                    book_id, str(exc)[:200],
+                )
+                try:
+                    album = self._refresh_album(detail, chapter_workers, book_id)
+                except Exception as refresh_exc:
+                    raise exc from refresh_exc
+                allowed = self._missing_limit(len(album["pages"]))
+                result_total = len(album["pages"])
+                files, page_errors = self._download_pages(
+                    book_id, album["pages"], work, allow_missing=allowed,
+                )
+            else:
+                # 首轮有坏页但还在容忍范围内：仍尝试刷新一次页表，能修好就
+                # 补齐，修不好就保留首轮结果按缺页打包。
+                if page_errors:
+                    first_files, first_errors = files, page_errors
+                    first_total = result_total
+                    logger.warning(
+                        "漫画存在坏页，尝试刷新阅读器页表 id=%s：%s",
+                        book_id, "；".join(page_errors[:3]),
+                    )
+                    try:
+                        album = self._refresh_album(detail, chapter_workers, book_id)
+                    except Exception as refresh_exc:
+                        if self.collect_stop.is_set() or "已停止" in str(refresh_exc):
+                            raise
+                        logger.warning(
+                            "刷新阅读器页表失败，按首轮缺页结果打包 id=%s：%s",
+                            book_id, str(refresh_exc)[:200],
+                        )
+                    else:
+                        allowed = self._missing_limit(len(album["pages"]))
+                        result_total = len(album["pages"])
+                        try:
+                            files, page_errors = self._download_pages(
+                                book_id, album["pages"], work, allow_missing=allowed,
+                            )
+                        except Exception as refresh_exc:
+                            if self.collect_stop.is_set() or "已停止" in str(refresh_exc):
+                                raise
+                            logger.warning(
+                                "刷新后仍无法补齐，按首轮缺页结果打包 id=%s：%s",
+                                book_id, str(refresh_exc)[:200],
+                            )
+                            files, page_errors = first_files, first_errors
+                            result_total = first_total
             if self.collect_stop.is_set():
                 self.store.set_state(book_id, "partial", "已停止，等待重新采集")
                 return "partial"
-            self.store.set_state(book_id, "merging", "")
+            missing_note = ""
+            if page_errors:
+                total_pages = result_total
+                missing_note = (
+                    f"缺页 {len(page_errors)}/{total_pages}："
+                    + "；".join(page_errors[:3])
+                    + f"；已按剩余 {len(files)} 页打包"
+                )[:500]
+                logger.warning("漫画缺页容忍打包 id=%s：%s", book_id, missing_note)
+            self.store.set_state(book_id, "merging", missing_note)
             with self.lock:
                 self.merge_queue.append(book_id)
                 self.merge_job["total"] = int(self.merge_job.get("total") or 0) + 1
@@ -725,12 +809,44 @@ class ComicManager:
             # force 只作用于本轮；不清掉的话，下次普通重试还会误删工作目录。
             with self.lock:
                 self._force_ids.discard(book_id)
+                self._resume_ids.discard(book_id)
 
     def _collect_detail(self, row: dict) -> dict:
         detail = self.scraper.fetch_detail(row.get("url") or row.get("site_id") or "")
         self.store.update_detail(int(row["id"]), detail)
         self._save_cover(row, detail)
         return detail
+
+    def _refresh_album(self, detail: dict, chapter_workers: int, book_id: int) -> dict:
+        """重读阅读器页表并同步章节页数；返回最新 album。"""
+        album = self.scraper.fetch_album_pages(detail, max_workers=chapter_workers)
+        summaries = [
+            {
+                "idx": index + 1, "aid": item.get("aid"), "sid": item.get("sid"),
+                "title": item.get("title") or f"第{index + 1}话",
+                "url": f"https://www.wnacg.com/photos-slide-aid-{item.get('aid')}.html",
+                "page_count": int(item.get("page_count") or 0),
+            }
+            for index, item in enumerate(album.get("chapters") or [])
+        ]
+        self.store.update_pages(book_id, summaries, int(album.get("total_pages") or 0))
+        return album
+
+    def _missing_limit(self, total: int) -> int:
+        """允许缺页 = max(绝对下限, 总页数×比例)，并封顶 20 页。
+
+        百分比只在上限大于 0 时生效；上限设 0 就是严格模式。
+        """
+        absolute = max(0, self.settings.get_int(
+            "comic_missing_page_tolerance", 1, group="comic"))
+        if absolute <= 0:
+            return 0
+        ratio = max(0.0, self.settings.get_float(
+            "comic_missing_page_ratio", 1.0, group="comic"))
+        if ratio <= 0 or total <= 0:
+            return absolute
+        by_ratio = int(math.ceil(total * ratio / 100.0))
+        return max(absolute, min(20, by_ratio))
 
     def _save_cover(self, row: dict, detail: dict) -> None:
         url = str(detail.get("cover_url") or row.get("cover_url") or "")
@@ -743,7 +859,8 @@ class ComicManager:
         except Exception as exc:
             logger.warning("漫画封面保存失败 id=%s: %s", row.get("id"), exc)
 
-    def _download_pages(self, book_id: int, pages: list[str], work: Path) -> list[Path]:
+    def _download_pages(self, book_id: int, pages: list[str], work: Path,
+                        allow_missing: int = 0) -> tuple[list[Path], list[str]]:
         total = len(pages)
         workers = max(1, min(8, self.settings.get_int("comic_page_workers", 4, group="comic") or 4))
         files: list[Path | None] = [None] * total
@@ -792,12 +909,19 @@ class ComicManager:
             pool.shutdown(wait=False, cancel_futures=True)
         if self.collect_stop.is_set():
             raise RuntimeError("已停止")
-        if errors:
-            raise RuntimeError("图片下载失败：" + "；".join(errors[:5]))
         out = [path for path in files if path]
+        if errors:
+            if len(errors) > max(0, int(allow_missing or 0)):
+                raise RuntimeError("图片下载失败：" + "；".join(errors[:5]))
+            if not out:
+                raise RuntimeError("没有可打包的图片")
+            if len(out) + len(errors) != total:
+                raise RuntimeError(f"图片缺页：{len(out)}/{total}")
+            # 缺页在容忍范围内：调用方会打包剩余页，并把错误写进漫画记录。
+            return out, errors
         if len(out) != total:
             raise RuntimeError(f"图片缺页：{len(out)}/{total}")
-        return out
+        return out, []
 
     @staticmethod
     def _ext_for(url: str) -> str:
@@ -886,9 +1010,14 @@ class ComicManager:
             },
         )
         # 先清理工作目录再置 done：否则 UI 看到「已完成」时临时目录可能还在，重采判断会读到残留。
-        if not self.settings.get_bool("comic_keep_images", False, group="comic"):
+        # 缺页容忍打包时保留工作目录，用户点重试只需补缺页；补齐成功后再清。
+        missing_note = str(row.get("error") or "").strip()
+        if not self.settings.get_bool("comic_keep_images", False, group="comic") and not missing_note:
             shutil.rmtree(work, ignore_errors=True)
-        self.store.mark_done(book_id, str(result["path"]), int(result["size"]), int(result["pages"]))
+        self.store.mark_done(
+            book_id, str(result["path"]), int(result["size"]), int(result["pages"]),
+            error=missing_note, state="partial" if missing_note else "done",
+        )
         return str(result["path"])
 
     def _merge_progress(self, done: int, total: int) -> None:
