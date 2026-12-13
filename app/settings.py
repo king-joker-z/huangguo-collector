@@ -252,7 +252,7 @@ def validate_setting(key: str, value) -> str:
         return _validate_enum(key, text, _ENUMS[key])
     if key in _URL_KEYS:
         return _validate_url(key, text)
-    if key == "download_root":
+    if key in {"download_root", "comic_root"}:
         return _validate_download_root(key, text)
     if key == "folder_template":
         return _validate_folder_template(key, text)

@@ -5,7 +5,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: jokermelove/huangguo-collector:2.3.7
+    image: jokermelove/huangguo-collector:2.3.8
     container_name: huangguo-collector
     restart: unless-stopped
     init: true
@@ -19,6 +19,8 @@ services:
       TZ: Asia/Shanghai
       HUANGGUO_DATA_DIR: /data
       HUANGGUO_DOWNLOAD_ROOT: /downloads
+      # 漫画最终目录：留空时若容器内挂载了 /漫画 会自动使用 /漫画；也可以显式写成 /漫画。
+      HUANGGUO_COMIC_ROOT: "${HUANGGUO_COMIC_ROOT:-}"
       # A2：把 BLAS / OpenMP / 数值库的线程数钉在 2。numpy、ctranslate2
       # (faster-whisper)、Pillow-SIMD 默认按核数开满线程，容器里再叠加任务级
       # 并发，会出现几十个线程抢核：load 飙高而单任务反而更慢。

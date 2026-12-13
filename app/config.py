@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "2.3.7"
+VERSION = "2.3.8"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -229,6 +229,9 @@ DEFAULT_SETTINGS = {
     "ph_max_pages": "0",          # 每个博主单次采集的翻页上限，0 = 全部
     "ph_min_duration": "1",       # 欧美影视自动下载最短时长（分钟），0 = 不过滤
     # ---- 漫画：独立下载根（分区级 download_root）+ 独立子目录与并发 ----
+    # comic_root 是「最终目录」：设了就直接 /分类/标题.cbz，不再拼 comic_subdir。
+    # 留空时，容器里若存在 /漫画 挂载会自动使用 /漫画；否则沿用下面的根目录+子目录。
+    "comic_root": "",
     "comic_subdir": "漫画",
     "comic_scan_workers": "6",    # 列表页并发；只读列表，不打开详情
     "comic_chapter_workers": "3", # 详情页章节图片清单并发

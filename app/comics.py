@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import re
 import shutil
 import threading
@@ -117,16 +118,47 @@ class ComicManager:
 
     @property
     def root(self) -> Path:
+        explicit = (
+            self.settings.get("comic_root", "", group="comic")
+            or os.environ.get("HUANGGUO_COMIC_ROOT", "")
+        ).strip()
         raw = self.settings.get("download_root", "", group="comic") or self.settings.get("download_root", "")
         subdir = self.settings.get("comic_subdir", "漫画", group="comic") or ""
-        cache_key = f"{raw}|{subdir}"
+        cache_key = f"{explicit}|{raw}|{subdir}"
         cached = self._root_cache
         if cached and cached[0] == cache_key and time.monotonic() - cached[1] < 30:
             return cached[2]
-        base = Path(raw).expanduser() if str(raw).strip() else self.settings.root_for("comic")
-        target = base / str(subdir).strip(" /\\") if str(subdir).strip(" /\\") else base
+        if explicit:
+            # 最终目录：用户明确填 /漫画 或 HUANGGUO_COMIC_ROOT=/漫画 时，
+            # 直接落在 /漫画，不再额外拼一层 comic_subdir。
+            target = Path(explicit).expanduser()
+        elif self._mounted_manga_dir() is not None:
+            # docker-compose 常见的挂载：/downloads 给短剧，漫画单独挂 /漫画。
+            # 只要容器里存在这个目录，漫画就优先写它，避免误写进 /downloads/漫画。
+            target = self._mounted_manga_dir()
+        else:
+            base = Path(raw).expanduser() if str(raw).strip() else self.settings.root_for("comic")
+            clean_subdir = str(subdir).strip(" /\\")
+            # 兼容旧配置：根目录本身已经以「漫画」结尾时，不再重复拼成 /漫画/漫画。
+            if clean_subdir and base.name != clean_subdir:
+                target = base / clean_subdir
+            else:
+                target = base
         self._root_cache = (cache_key, time.monotonic(), target)
         return target
+
+    @staticmethod
+    def _mounted_manga_dir() -> Path | None:
+        """容器内单独挂载的 /漫画 目录；不存在（含 Windows 本机）返回 None。
+
+        抽成静态方法是为了让「挂载存在」可被单测替换，而不是去 mock os.name ——
+        mock os.name 会连带改变 pathlib 的工厂行为，测试里会直接炸掉。
+        """
+        candidate = Path("/漫画")
+        try:
+            return candidate if candidate.is_dir() else None
+        except OSError:
+            return None
 
     def invalidate_paths(self) -> None:
         """设置页保存下载根/子目录后立即丢掉 30 秒路径缓存。"""

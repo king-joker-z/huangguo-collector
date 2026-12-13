@@ -317,6 +317,31 @@ class ComicManagerTests(unittest.TestCase):
         self._scan("auto")
         self.assertEqual(str(self.manager.root), str(self.root / "comic-root" / "漫画"))
 
+    def test_comic_root_overrides_subdir(self):
+        self.settings.update({"comic_root": str(self.root / "漫画最终目录")}, group="comic")
+        self.manager.invalidate_paths()
+        self.assertEqual(str(self.manager.root), str(self.root / "漫画最终目录"))
+        self.assertFalse(str(self.manager.root).endswith("漫画最终目录/漫画"))
+
+    def test_download_root_ending_with_subdir_is_not_duplicated(self):
+        self.settings.update({"download_root": str(self.root / "漫画"), "comic_root": ""}, group="comic")
+        self.manager.invalidate_paths()
+        self.assertEqual(str(self.manager.root), str(self.root / "漫画"))
+
+    def test_mounted_manga_dir_is_auto_detected(self):
+        # 容器里 /漫画 是独立挂载点时，即使全局根是 /downloads，漫画也应写 /漫画。
+        # 只替换挂载探测，不 mock os.name：os.name 一改，pathlib 会尝试造 PosixPath 直接报错。
+        mount = Path("/漫画")
+        with mock.patch.object(ComicManager, "_mounted_manga_dir", staticmethod(lambda: mount)):
+            self.manager.invalidate_paths()
+            self.assertEqual(self.manager.root.as_posix(), "/漫画")
+
+    def test_no_mount_falls_back_to_download_root(self):
+        # 本机（Windows）或容器里没有 /漫画 挂载时，仍按根目录 + 子目录落盘。
+        with mock.patch.object(ComicManager, "_mounted_manga_dir", staticmethod(lambda: None)):
+            self.manager.invalidate_paths()
+            self.assertEqual(str(self.manager.root), str(self.root / "comic-root" / "漫画"))
+
     def test_api_list_detail_and_favorite(self):
         self._scan("auto")
         items, _total, _pages = self.manager.store.list_books(per_page=1)

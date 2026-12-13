@@ -4160,15 +4160,18 @@
       const status = await api('/comics/status');
       state.comic.stats = status.stats || state.comic.stats;
       state.comic.categories = status.categories || state.comic.categories;
+      state.comic.root = status.root || state.comic.root;
     } catch (_) {}
     const s = state.settings || {};
     const health = state.health || {};
     const free = health.disk_free || 0;
     const rootVal = s.download_root || '';
+    const finalRootVal = s.comic_root || '';
     const subdirVal = s.comic_subdir == null ? '漫画' : s.comic_subdir;
     const rootBase = String(rootVal).replace(/[\\/]+$/, '');
     const subClean = String(subdirVal).replace(/^[\\/]+|[\\/]+$/g, '');
-    const rootHelp = `${rootBase || '全局下载目录'}${subClean ? '/' + subClean : ''}/分类/标题 [站点ID].cbz`;
+    const actualRoot = String(state.comic.root || (finalRootVal || `${rootBase || '全局下载目录'}${subClean ? '/' + subClean : ''}`)).replace(/[\\/]+$/, '');
+    const rootHelp = `${actualRoot}/分类/标题 [站点ID].cbz`;
     $('#view').innerHTML = `
       <div class="page-head set-head">
         <div class="ph-main">
@@ -4192,17 +4195,21 @@
           <section class="panel set-card" id="set-comic-storage">
             <div class="set-card-head"><div class="set-idx">1</div><div><h2>存储</h2><p>漫画 CBZ 独立落盘，路径是「根目录 / 漫画子目录 / 分类 / 标题 [站点ID].cbz」。</p></div></div>
             <div class="set-card-body"><div class="set-grid">
-              <div class="field span2"><label>漫画独立下载根目录</label>
+              <div class="field span2"><label>漫画最终下载目录（推荐直接填 /漫画）</label>
+                <input type="text" data-setting="comic_root" value="${h(finalRootVal)}" placeholder="留空自动使用 /漫画（若容器已挂载），否则用下面的根目录+子目录">
+                <div class="help">设置后直接写入这个目录，不再拼漫画子目录；Docker 里挂载了 /漫画 时留空也会自动用它。实际写入：${h(rootHelp)}</div>
+              </div>
+              <div class="field span2"><label>漫画下载根目录（备用）</label>
                 <div class="field-row">
                   <input type="text" data-setting="download_root" id="setting-root" value="${h(rootVal)}" placeholder="留空沿用全局下载根目录">
                   <button class="btn sm" data-action="browse-path">浏览</button>
                   <button class="btn sm" data-action="check-path">检测</button>
                 </div>
-                <div class="help" id="path-check">保存后只影响漫画。实际写入：${h(rootHelp)}</div>
+                <div class="help" id="path-check">最终目录为空时才使用这里。当前实际写入：${h(rootHelp)}</div>
               </div>
               <div class="field"><label>漫画子目录（可留空）</label>
                 <input type="text" data-setting="comic_subdir" value="${h(subdirVal)}" placeholder="留空 = 直接放根目录">
-                <div class="help">默认「漫画」，避免和写真/短剧目录混在一起。</div>
+                <div class="help">默认「漫画」，避免和写真/短剧目录混在一起；如果根目录本身已以「漫画」结尾，不会重复拼成 /漫画/漫画。</div>
               </div>
               <div class="field"><label>漫画磁盘最低保留（GB）</label>
                 <input type="number" min="0" max="200" step="1" data-setting="min_free_gb" value="${h(s.min_free_gb || '3')}">
