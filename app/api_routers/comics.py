@@ -110,11 +110,15 @@ def comic_collect(payload: dict = Body(default={})):
         fail("limit 应为整数")
     if limit < 0:
         fail("limit 不能为负数")
+    raw_filters = payload.get("filters") or {}
+    if not isinstance(raw_filters, dict):
+        fail("filters 应为对象")
     started, message = manager.start_collect(
         ids=ids,
         state=str(payload.get("state") or ""),
         limit=limit,
         force=bool(payload.get("force", False)),
+        filters=raw_filters,
     )
     if not started:
         fail(message, 409)

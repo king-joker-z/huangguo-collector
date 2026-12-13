@@ -545,12 +545,19 @@ class ComicManager:
 
     # ---------------------------------------------------------------- 采集
     def start_collect(self, ids: list[int] | None = None, state: str = "",
-                      limit: int = 0, force: bool = False) -> tuple[bool, str]:
+                      limit: int = 0, force: bool = False,
+                      filters: dict | None = None) -> tuple[bool, str]:
         if not self.store.categories():
             self.ensure_categories()
         selected: list[int] = []
         if ids:
             selected = [int(i) for i in ids if _as_int(i) > 0]
+        elif filters:
+            # 分类/筛选批量：limit=0 表示取完当前筛选全部，不再套 30 本兜底。
+            merged = dict(filters)
+            if state and not merged.get("state"):
+                merged["state"] = state
+            selected = self.store.collect_ids(filters=merged, limit=max(0, int(limit or 0)))
         else:
             per_page = max(1, int(limit or self.settings.get_int("comic_batch_limit", 30, group="comic") or 30))
             items, _total, _pages = self.store.list_books(state=state or "undone", per_page=per_page)
@@ -558,6 +565,7 @@ class ComicManager:
         if not selected:
             return False, "没有可采集的漫画"
         selected = list(dict.fromkeys(selected))
+        states = self.store.states_for_ids(selected)
         with self.lock:
             # 上一轮停止事件还没被 worker 消费完时，不能复用同一条队列：
             # worker 会在循环顶部 break，新任务会留在队列里没人跑。
@@ -566,13 +574,20 @@ class ComicManager:
             active = [i for i in selected if i in self._collecting]
             if force and active:
                 return False, f"有 {len(active)} 本漫画正在采集，不能强制重采"
-            queue_set = set(self.queue) | self._collecting
+            queue_set = set(self.queue) | self._collecting | set(self.merge_queue)
             if force:
                 # 已在队列里的本先摘掉，避免强制重采同一本排两遍。
                 self.queue = [i for i in self.queue if i not in set(selected)]
-                selected = [i for i in selected if i not in active]
+                selected = [
+                    i for i in selected
+                    if i not in active and states.get(i) not in ("downloading", "merging")
+                ]
             else:
-                selected = [i for i in selected if i not in queue_set]
+                # 分类批量可能包含正在合并的书；必须跳过，否则会和合并线程抢同一本。
+                selected = [
+                    i for i in selected
+                    if i not in queue_set and states.get(i) not in ("downloading", "merging")
+                ]
             if not selected:
                 return False, "选中的漫画已在采集队列中"
             if force:
@@ -580,7 +595,7 @@ class ComicManager:
                 # 强制重采时清掉旧工作目录，避免残留页混进新 CBZ。
                 # 例外：partial 本已有「缺页 CBZ」，保留已下载页，只补缺页。
                 for book_id in selected:
-                    if (self.store.get_book(book_id) or {}).get("state") == "partial":
+                    if states.get(book_id) == "partial":
                         self._resume_ids.add(book_id)
                         continue
                     shutil.rmtree(self._detail_work(book_id), ignore_errors=True)

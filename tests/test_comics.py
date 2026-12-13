@@ -282,6 +282,22 @@ class ComicStoreTests(unittest.TestCase):
         self.assertEqual(stats["done"], 1)
         self.assertEqual(stats["cbz_bytes"], 123)
 
+    def test_collect_ids_filters_by_category_and_state(self):
+        for index, category in enumerate(("cat_a", "cat_a", "cat_a", "cat_b"), 1):
+            self.store.upsert_listing([{
+                "source": "wnacg", "site_id": f"wnacg_{index}", "title": f"书 {index}",
+                "url": f"https://example/{index}", "cover_url": "", "published_at": "2026-01-01",
+                "page_count": 2, "chapter_count": 1,
+            }], category, category)
+        self.store.set_state(1, "done")
+        self.store.set_state(2, "failed")
+        self.store.set_state(3, "partial")
+        ids = self.store.collect_ids(filters={"category": "cat_a", "state": "undone"})
+        self.assertEqual(set(ids), {2, 3})
+        self.assertEqual(len(self.store.collect_ids(
+            filters={"category": "cat_a", "state": "undone"}, limit=1)), 1)
+        self.assertEqual(self.store.collect_ids(ids=[1, 2, 2, 0]), [1, 2])
+
     def test_reader_parser_handles_trailing_comma(self):
         text = '''<script>mReader.initData({"page_url": ["https://img/1.jpg", "https://img/2.jpg", ], "updatetime": 1, });</script>'''
         data = WnacgScraper.parse_reader_data(text)
@@ -523,6 +539,15 @@ class ComicManagerTests(unittest.TestCase):
         self.assertTrue(book["cbz_path"] and Path(book["cbz_path"]).is_file())
         self.assertEqual(book["page_count"], 3)
         self.assertIn("缺页 1/4", book["error"])
+
+    def test_collect_filter_category_queues_only_that_category(self):
+        self._scan("auto")
+        started, message = self.manager.start_collect(
+            filters={"category": "wnacg_cate_1", "state": "undone"}, limit=0,
+        )
+        self.assertTrue(started, message)
+        self.assertIn("4 本", message)
+        self.assertTrue(wait_until(lambda: not self.manager.busy(), 20))
 
     def test_collect_writes_isolated_cbz(self):
         self._scan("auto")

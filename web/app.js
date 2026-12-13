@@ -3872,7 +3872,8 @@
       <span class="photo-total" id="comic-toolbar-count">共 ${p.total || 0} 本</span>
       <span class="spacer"></span>
       <button class="btn sm pri" data-action="comic-collect-selected" ${p.selected.size ? '' : 'disabled'}>采集选中 <b id="comic-selected-count">${p.selected.size}</b></button>
-      <button class="btn sm" data-action="comic-collect-undone">采集未打包（前 100 本）</button>
+      <button class="btn sm" data-action="comic-collect-category">${p.category ? '采集该分类未打包全部' : '采集全部未打包（不限量）'}</button>
+      <button class="btn sm ghost" data-action="comic-collect-undone">快速采集前 100 本</button>
       <button class="btn sm ghost" data-action="comic-stop">停止采集队列</button>
       <button class="btn sm ghost" data-action="comic-merge-stop">停止 CBZ 合并</button>
     </div>`;
@@ -4163,6 +4164,40 @@
     if (!p.selected.size) { toast('先勾选要采集的漫画', 'err'); return; }
     try {
       const res = await api('/comics/collect', { method: 'POST', body: { ids: Array.from(p.selected), force: true } });
+      toast(res.message || '已加入漫画采集队列', 'ok');
+      p.selected.clear();
+      await refreshComicStatus();
+      await loadComicList();
+    } catch (err) { toast(err.message, 'err'); }
+  }
+
+  async function comicCollectCategory() {
+    const p = state.comic;
+    const category = p.category || '';
+    const q = p.q || '';
+    const params = new URLSearchParams({
+      category, q, state: 'undone', page: '1', per_page: '1',
+    });
+    let total = 0;
+    try {
+      const res = await api(`/comics?${params.toString()}`);
+      total = Number(res.total || 0);
+    } catch (err) { toast(err.message, 'err'); return; }
+    if (!total) {
+      toast(category ? '该分类没有未打包漫画' : '没有未打包漫画', 'err');
+      return;
+    }
+    const cat = (p.categories || []).find((item) => item.key === category);
+    const scope = category
+      ? `「${(cat && cat.label) || category}」分类未打包`
+      : '全部未打包';
+    const searchNote = q ? `（含搜索条件「${q}」）` : '';
+    if (!confirm(`${scope}${searchNote}共 ${total} 本，将全部加入采集队列。继续？`)) return;
+    try {
+      const res = await api('/comics/collect', {
+        method: 'POST',
+        body: { filters: { category, q, state: 'undone' }, limit: 0 },
+      });
       toast(res.message || '已加入漫画采集队列', 'ok');
       p.selected.clear();
       await refreshComicStatus();
@@ -6514,6 +6549,7 @@
         break;
       }
       case 'comic-collect-selected': await comicCollectSelected(); break;
+      case 'comic-collect-category': await comicCollectCategory(); break;
       case 'comic-collect-undone': {
         try {
           const res = await api('/comics/collect', { method: 'POST', body: { state: 'undone', limit: 100, force: true } });

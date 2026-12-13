@@ -1,5 +1,21 @@
 # 更新日志（CHANGELOG）
 
+## 2.3.17（2026-12-13）—— 漫画按分类批量采集
+
+### 新增
+- 漫画工具栏新增「采集该分类未打包全部」；没有选中分类时显示「采集全部未打包（不限量）」。点击后先统计当前分类/搜索条件下未打包数量，确认后把整个筛选项入队，不再只取前 100 本。
+- `ComicStore.collect_ids()`：按 `category/q/state/favorite` 筛选，每页 100 条自动翻页取完全部 id，支持 limit 截断；`ComicManager.start_collect(..., filters=...)` 接受筛选对象。
+- `/api/comics/collect` 接受 `filters`；`limit=0` 表示当前筛选全部。原有 `state/limit` 兼容路径和「快速采集前 100 本」保留。
+
+### 行为
+- 分类批量固定使用 `state=undone`，只采集待打包、失败、缺页待补的漫画，不会把已打包的重新下载；队列仍走现有并发、限速、缺页容忍和停止逻辑。
+- 统计数量与列表使用同一套筛选条件；搜索词有值时也会一起带上并在确认框提示。
+
+### 测试
+- 新增 `test_collect_ids_filters_by_category_and_state`：分类 + undone 过滤、limit 截断、ids 去重。
+- 新增 `test_collect_filter_category_queues_only_that_category`：扫描 3 个分类后按单分类批量入队，仅进入该分类的 4 本。
+- 全量 **543 条通过**；`node --check web/app.js` 通过。
+
 ## 2.3.16（2026-12-13）—— 首轮缺页容忍 + 缺页比例
 
 ### 修复

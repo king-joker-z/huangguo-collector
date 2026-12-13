@@ -355,6 +355,72 @@ class ComicStore:
         )
         return target
 
+    def collect_ids(
+        self, ids: list[int] | None = None, filters: dict | None = None, limit: int = 0
+    ) -> list[int]:
+        """把「当前分类/筛选」解析成待入队 id，翻页取完而不是只取第一页。"""
+        if ids:
+            clean: list[int] = []
+            for value in ids:
+                try:
+                    book_id = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if book_id > 0 and book_id not in clean:
+                    clean.append(book_id)
+            return clean[: int(limit)] if limit else clean
+        filters = filters or {}
+        category = str(filters.get("category") or "")
+        q = str(filters.get("q") or "")
+        state = str(filters.get("state") or "undone")
+        favorite = 1 if filters.get("favorite") else 0
+        sort = str(filters.get("sort") or "updated")
+        out: list[int] = []
+        seen: set[int] = set()
+        page = 1
+        while True:
+            data, total, pages = self.list_books(
+                category=category, q=q, state=state, favorite=favorite,
+                sort=sort, page=page, per_page=100,
+            )
+            if not data:
+                break
+            for item in data:
+                book_id = int(item["id"])
+                if book_id not in seen:
+                    seen.add(book_id)
+                    out.append(book_id)
+                    if limit and len(out) >= int(limit):
+                        return out[: int(limit)]
+            if len(out) >= total or page >= pages:
+                break
+            page += 1
+        return out[: int(limit)] if limit else out
+
+    def states_for_ids(self, ids: list[int]) -> dict[int, str]:
+        """一次查回多本的状态，供批量入队时跳过正在下载/合并的书。"""
+        clean: list[int] = []
+        for value in ids:
+            try:
+                book_id = int(value)
+            except (TypeError, ValueError):
+                continue
+            if book_id > 0:
+                clean.append(book_id)
+        result: dict[int, str] = {}
+        with self.db.transaction():
+            for start in range(0, len(clean), 500):
+                chunk = clean[start:start + 500]
+                if not chunk:
+                    continue
+                marks = ",".join("?" for _ in chunk)
+                rows = self.db.query(
+                    f"SELECT id,state FROM comic_books WHERE id IN ({marks})", chunk,
+                )
+                for row in rows:
+                    result[int(row["id"])] = str(row["state"] or "")
+        return result
+
     # ---------------------------------------------------------------- 采集状态
     def set_states(self, ids: list[int], state: str, error: str = "") -> int:
         ids = [int(i) for i in ids if int(i or 0) > 0]
