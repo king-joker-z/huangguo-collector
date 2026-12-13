@@ -27,6 +27,7 @@ from .api_routers.dramas import list_drama_ids, list_dramas  # noqa: F401  测�
 from .api_routers.duplicates import router as duplicates_router
 from .api_routers.duplicates import duplicates  # noqa: F401  测试直接调用
 from .api_routers.images import router as images_router
+from .api_routers.comics import router as comics_router
 from .api_routers.nfo import router as nfo_router
 from .api_routers.photos import router as photos_router
 from .api_routers.playback import router as playback_router
@@ -75,6 +76,7 @@ from .api_routers.updates import updates  # noqa: F401  测试直接调用
 from .config import module_group
 from .groupctx import group_scope
 from .runtime import (
+    comics,
     covers,
     creators,
     db,
@@ -98,6 +100,7 @@ router = APIRouter(prefix="/api")
 # 按域拆出去的路由（第一阶段先拆写真）：路径与注册顺序保持不变，
 # /photos/status 之类静态路由仍然排在 /photos/{set_id} 前面。
 router.include_router(photos_router)
+router.include_router(comics_router)
 router.include_router(subtitles_router)
 router.include_router(tasks_router)
 router.include_router(dramas_router)

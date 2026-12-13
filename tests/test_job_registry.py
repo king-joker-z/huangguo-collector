@@ -55,9 +55,11 @@ class JobRegistryTests(unittest.TestCase):
         self.assertEqual(row["finished_at"], "")
 
     def test_same_snapshot_is_not_rewritten(self):
-        self.registry.publish("photo", "scan", _progress(), force=True)
+        # 不传 force：force 的语义是「无条件落库」，拿它验证去重会退化成「同秒内的话
+        # updated_at 恰好相同」，跨秒即偶发失败。
+        self.registry.publish("photo", "scan", _progress())
         first = self.registry.get("photo", "scan")["updated_at"]
-        self.registry.publish("photo", "scan", _progress(), force=True)
+        self.registry.publish("photo", "scan", _progress())
         self.assertEqual(self.registry.get("photo", "scan")["updated_at"], first)
 
     def test_running_is_throttled_but_terminal_is_not(self):

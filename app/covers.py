@@ -27,6 +27,7 @@ class CoverBackfillManager:
         self.settings = settings
         self.lock = threading.RLock()
         self.thread: threading.Thread | None = None
+        self._stop = threading.Event()
         self.job = self._idle()
 
     @staticmethod
@@ -64,8 +65,22 @@ class CoverBackfillManager:
             self.thread = threading.Thread(
                 target=self._run, args=(rows, force), name="cover-backfill", daemon=True
             )
+            self._stop.clear()
             self.thread.start()
         return True, f"开始补全 {len(rows)} 集封面"
+
+    def stop(self) -> bool:
+        """停止封面补全：当前这一集收尾后退出，不丢已完成的进度。"""
+        with self.lock:
+            if self.job.get("state") != "running":
+                return False
+            self._stop.set()
+            self.job["stopping"] = True
+            self.job["message"] = "正在停止封面补全…"
+            thread = self.thread
+        if thread and thread.is_alive():
+            thread.join(timeout=3.0)
+        return True
 
     def _collect(self, drama_ids: list[int] | None, group: str = "") -> list[dict]:
         params: list = []
@@ -80,8 +95,12 @@ class CoverBackfillManager:
 
     def _run(self, rows: list[dict], force: bool) -> None:
         filled = failed = 0
+        stopped = False
         try:
             for index, row in enumerate(rows, start=1):
+                if self._stop.is_set():
+                    stopped = True
+                    break
                 drama = self.db.get_drama(int(row["drama_id"]))
                 token = set_group(module_group(str(drama["module"] or ""))) if drama else None
                 try:
@@ -116,11 +135,18 @@ class CoverBackfillManager:
                         message=f"补全集封面 {index}/{len(rows)}",
                     )
             with self.lock:
-                self.job.update(
-                    state="partial" if failed else "done",
-                    message=f"完成：补全 {filled} 集，失败 {failed} 集",
-                    finished_at=now_str(),
-                )
+                if stopped:
+                    self.job.update(
+                        state="canceled",
+                        message=f"已停止：补全 {filled} 集，失败 {failed} 集",
+                        finished_at=now_str(),
+                    )
+                else:
+                    self.job.update(
+                        state="partial" if failed else "done",
+                        message=f"完成：补全 {filled} 集，失败 {failed} 集",
+                        finished_at=now_str(),
+                    )
         except Exception as exc:
             with self.lock:
                 self.job.update(
@@ -128,6 +154,8 @@ class CoverBackfillManager:
                     message=f"补全异常：{exc}",
                     finished_at=now_str(),
                 )
+        finally:
+            self.db.close_thread_read_conn()
 
 
 def cover_names(folder: Path) -> set[str] | None:
@@ -221,6 +249,7 @@ class ImageRepairManager:
         self.scrapers = scrapers or {}
         self.lock = threading.RLock()
         self.thread: threading.Thread | None = None
+        self._stop = threading.Event()
         self.job = self._idle()
 
     @staticmethod
@@ -312,9 +341,23 @@ class ImageRepairManager:
             self.thread = threading.Thread(
                 target=self._run, args=(hits, episode_covers), name="image-repair", daemon=True
             )
+            self._stop.clear()
             self.thread.start()
         logger.info("补图任务启动：%d 部，集封面=%s", len(hits), episode_covers)
         return True, f"开始补全 {len(hits)} 部的缺失图片"
+
+    def stop(self) -> bool:
+        """停止补图：当前这一部收尾后退出，不丢已完成进度。"""
+        with self.lock:
+            if self.job.get("state") != "running":
+                return False
+            self._stop.set()
+            self.job["stopping"] = True
+            self.job["message"] = "正在停止补图…"
+            thread = self.thread
+        if thread and thread.is_alive():
+            thread.join(timeout=3.0)
+        return True
 
     def _rescue_cover(self, drama: dict, scrapers: dict) -> bool:
         """重新采集详情并保存站点封面，成功返回 True。"""
@@ -349,8 +392,12 @@ class ImageRepairManager:
         fixed = failed = 0
         ep_saved = ep_failed = 0
         errors: list[str] = []
+        stopped = False
         try:
             for index, hit in enumerate(hits, start=1):
+                if self._stop.is_set():
+                    stopped = True
+                    break
                 row = self.db.get_drama(int(hit["id"]))
                 drama = dict(row) if row else None
                 token = set_group(module_group(str(drama["module"] or ""))) if drama else None
@@ -360,9 +407,10 @@ class ImageRepairManager:
                         continue
                     detail = self.db.get_drama_detail(int(hit["id"])) or dict(drama)
                     episodes = detail.get("episodes") or []
-                    if "cover" in (hit.get("gaps") or []) or not Path(
-                        str(drama.get("cover_path") or "")
-                    ).exists():
+                    _cover_text = str(drama.get("cover_path") or "").strip()
+                    if "cover" in (hit.get("gaps") or []) or not (
+                        _cover_text and Path(_cover_text).exists()
+                    ):
                         self._rescue_cover(dict(drama), self.scrapers)
                         fresh = self.db.get_drama(int(hit["id"]))
                         if fresh:
@@ -405,21 +453,25 @@ class ImageRepairManager:
                     )
             with self.lock:
                 self.job.update(
-                    state="partial" if failed else "done",
+                    state="canceled" if stopped else ("partial" if failed else "done"),
                     fixed=fixed,
                     failed=failed,
-                    message=f"完成：补齐 {fixed} 部" + (f"，集封面 {ep_saved} 张" if ep_saved else "")
+                    message=(f"已停止：补齐 {fixed} 部" if stopped else f"完成：补齐 {fixed} 部")
+                    + (f"，集封面 {ep_saved} 张" if ep_saved else "")
                     + (f"，仍缺 {failed} 部" if failed else ""),
                     errors=errors[-20:],
                     finished_at=now_str(),
                 )
-            logger.info("补图完成：补齐 %d 部，仍缺 %d 部，集封面 %d 张", fixed, failed, ep_saved)
+            logger.info("补图%s：补齐 %d 部，仍缺 %d 部，集封面 %d 张",
+                        "已停止" if stopped else "完成", fixed, failed, ep_saved)
             if errors:
                 logger.warning("补图未完成项：%s", "；".join(errors[-5:]))
         except Exception as exc:
             logger.exception("补图任务异常：%s", exc)
             with self.lock:
                 self.job.update(state="error", message=f"补图异常：{exc}", finished_at=now_str())
+        finally:
+            self.db.close_thread_read_conn()
 
 
 def recollect_drama(db: Database, settings: Settings, scrapers, drama_id: int,

@@ -180,4 +180,10 @@ def migrate_plaintext_secrets(db, raw: dict[str, str], is_sensitive) -> int:
         logger.exception("敏感设置加密迁移失败，事务已回滚，库内仍为明文；备份：%s", backup)
         return 0
     logger.info("已加密 %d 条敏感设置，备份文件：%s", len(encrypted), backup)
+    # 迁移成功：这份备份里是迁移前的**明文** Cookie/Key，继续留着等于把
+    # 加密又旁路了。删掉；删不掉至少提示人工清理。
+    try:
+        backup.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("敏感设置迁移成功，但删除明文备份失败，请手动删除：%s", backup)
     return len(encrypted)

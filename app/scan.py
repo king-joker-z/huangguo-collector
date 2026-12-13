@@ -494,32 +494,67 @@ class ScanManager:
                         pages = target
                         with self.lock:
                             self.job["pages"] += extra
-                # 每页卡片包进一个事务：几百条写入不再逐条提交。
-                with self.db.transaction():
-                    for card in cards:
-                        try:
-                            drama_id, is_new, has_update = self.db.upsert_card(card)
-                        except Exception as exc:
-                            self._error(f"写入卡片失败 {card.get('site_id')}: {exc}")
-                            continue
-                        with self.lock:
-                            self.job["found"] += 1
-                            if is_new:
-                                self.job["new_count"] += 1
-                                tab_new += 1
-                            if has_update:
-                                self.job["updated_count"] += 1
-                        if is_new or has_update:
-                            # B03：列表发现新集即记入待处理，不等详情。
-                            self._note_new_episodes(drama_id)
-                        if details and (
-                            is_new
-                            or has_update
-                            or refresh
-                            or self._needs_detail(card["site_id"])
-                        ) and (drama_id not in seen_detail_ids or has_update):
-                            seen_detail_ids.add(drama_id)
-                            detail_ids.append(drama_id)
+                # P1：改用页级原子写入口 upsert_cards_page()。以前逐条
+                # upsert_card + except continue，外层事务照样提交半页；单条
+                # 解析失败会让这一页处于「一半旧、一半新」的不可解释状态。
+                # 现在先校验必填字段（坏卡跳过并记 error），其余卡片整页
+                # 一个事务写入；数据库层失败则整页回滚并记失败页，下次补扫。
+                valid_cards: list[dict] = []
+                for card in cards:
+                    missing = [key for key in ("site_id", "module", "title", "url")
+                               if not str(card.get(key) or "").strip()]
+                    if missing:
+                        self._error(
+                            f"写入卡片失败 {card.get('site_id') or '?'}: "
+                            f"缺少必填字段 {','.join(missing)}"
+                        )
+                        continue
+                    valid_cards.append(card)
+                if cards and not valid_cards:
+                    module_page_ok = False
+                    entry = self._record_failed_page(
+                        module, tab, page, "本页所有卡片都缺少必填字段"
+                    )
+                    module_failed_pages.append(entry)
+                    done_pages += 1
+                    self._update(done_pages=done_pages)
+                    page += 1
+                    continue
+                try:
+                    results = (
+                        self.db.upsert_cards_page(valid_cards) if valid_cards else []
+                    )
+                except Exception as exc:
+                    # 整页回滚：不能提交半页，记失败页供下次补扫。
+                    module_page_ok = False
+                    self._error(f"写入卡片失败 第{page}页: {exc}")
+                    entry = self._record_failed_page(
+                        module, tab, page, f"写入卡片失败: {exc}"
+                    )
+                    module_failed_pages.append(entry)
+                    done_pages += 1
+                    self._update(done_pages=done_pages)
+                    page += 1
+                    continue
+                for card, (drama_id, is_new, has_update) in zip(valid_cards, results):
+                    with self.lock:
+                        self.job["found"] += 1
+                        if is_new:
+                            self.job["new_count"] += 1
+                            tab_new += 1
+                        if has_update:
+                            self.job["updated_count"] += 1
+                    if is_new or has_update:
+                        # B03：列表发现新集即记入待处理，不等详情。
+                        self._note_new_episodes(drama_id)
+                    if details and (
+                        is_new
+                        or has_update
+                        or refresh
+                        or self._needs_detail(card["site_id"])
+                    ) and (drama_id not in seen_detail_ids or has_update):
+                        seen_detail_ids.add(drama_id)
+                        detail_ids.append(drama_id)
                 done_pages += 1
                 self._update(done_pages=done_pages)
                 page += 1
@@ -569,11 +604,15 @@ class ScanManager:
         workers = max(1, min(12, self.settings.get_int(
             "scan_workers", 2, group=module_group(self.job.get("module") or "")
         )))
-        for chunk in _chunks(detail_ids, 24):
-            if self.cancel_event.is_set():
-                break
-            executor = ThreadPoolExecutor(max_workers=workers)
-            try:
+        # P0：整个详情同步只建一个线程池。以前每个 24 部的 chunk 都 new 一个，
+        # 线程一波波生灭，每个线程都会懒建一条只读 SQLite 连接，十几万部剧
+        # 能累积上千条连接（NAS 上先撞 fd 上限）。现在池内线程复用，任务
+        # 结束时 worker 自己 close_thread_read_conn()，连接不会跟着线程死亡留下。
+        executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="scan-detail")
+        try:
+            for chunk in _chunks(detail_ids, 24):
+                if self.cancel_event.is_set():
+                    break
                 futures = {}
                 for drama_id in chunk:
                     # B08：每提交一个详情前都检查取消标志。
@@ -595,13 +634,20 @@ class ScanManager:
                             f"「{label}」同步详情 "
                             f"{self.job['detail_done']}/{self.job['detail_total']}"
                         )
-            finally:
-                if not self.cancel_event.is_set():
-                    executor.shutdown(wait=True)
-            if self.cancel_event.is_set():
-                break
+                if self.cancel_event.is_set():
+                    break
+        finally:
+            # 取消时不等在跑的请求，直接放掉剩余任务；正常结束时等线程退出。
+            executor.shutdown(wait=not self.cancel_event.is_set(), cancel_futures=True)
 
     def _detail_one(self, drama_id: int, refresh: bool) -> None:
+        """详情同步 worker 入口：任务结束关掉本线程只读连接，避免连接随线程累积。"""
+        try:
+            self._detail_one_body(drama_id, refresh)
+        finally:
+            self.db.close_thread_read_conn()
+
+    def _detail_one_body(self, drama_id: int, refresh: bool) -> None:
         if self.cancel_event.is_set():
             return
         row = self.db.get_drama(drama_id)

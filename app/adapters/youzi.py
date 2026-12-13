@@ -29,6 +29,7 @@ from PIL import Image
 from urllib3.util import Timeout
 
 from ..config import COVERS_DIR, EPISODE_COVERS_DIR, USER_AGENT
+from ..ratelimit import host_of, wait as rate_wait
 from ..scraper import ScrapeError, Scraper
 
 logger = logging.getLogger(__name__)
@@ -73,6 +74,7 @@ class YouziHttp:
         self.jar = requests.cookies.RequestsCookieJar()
         self._jar_lock = threading.RLock()
         self._boot_at = 0.0
+        self._force_at = 0.0
         self._lock = threading.RLock()
         self._seed_extra()
 
@@ -121,11 +123,16 @@ class YouziHttp:
 
     def bootstrap(self, force: bool = False) -> str:
         with self._lock:
-            if not force and time.time() - self._boot_at < 1800 and self.cookie_string():
+            now = time.time()
+            # P3：游客账号是全局共享的。401 并发时每个线程都 force bootstrap
+            # 会把别的集正在用的会话一起作废；这里 8 秒内只允许真正重引导一次，
+            # 后来者直接复用刚换好的 Cookie（仍在同一把 _lock 里串行）。
+            if force and now - self._force_at < 8.0 and self.cookie_string():
+                return self.cookie_string()
+            if not force and now - self._boot_at < 1800 and self.cookie_string():
                 return self.cookie_string()
             delay = self.settings.get_float("request_delay", 0.15)
-            if delay > 0:
-                time.sleep(delay)
+            rate_wait(host_of(BASE), delay)
             session = self._session()
             try:
                 response = session.post(
@@ -145,12 +152,14 @@ class YouziHttp:
                 for key, value in session.cookies.get_dict().items():
                     self.jar.set(key, value)
             self._boot_at = time.time()
+            if force:
+                self._force_at = self._boot_at
             return self.cookie_string()
 
     def request(self, method: str, url: str, **kwargs) -> requests.Response:
         delay = self.settings.get_float("request_delay", 0.15)
-        if delay > 0:
-            time.sleep(delay)
+        if kwargs.pop("throttle", True):
+            rate_wait(host_of(url), delay)
         timeout = kwargs.pop("timeout", 25)
         if not isinstance(timeout, Timeout):
             secs = float(timeout)
@@ -191,6 +200,7 @@ class YouziHttp:
         return response.text
 
     def get_bytes(self, url: str, **kwargs) -> tuple[bytes, str]:
+        kwargs["throttle"] = False
         response = self.request("GET", url, **kwargs)
         return response.content, response.headers.get("Content-Type", "")
 

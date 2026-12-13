@@ -229,6 +229,12 @@ def update_settings(payload: dict = Body(...), group: str = ""):
         # H06：并发改了立即生效（调大立即补 worker；调小空闲时重启 worker 池）。
         concurrency_result = apply_download_concurrency(_api().downloads, group=group or None)
     _invalidate_stats()
+    comics = getattr(_api(), "comics", None)
+    if comics is not None:
+        try:
+            comics.invalidate_paths()
+        except Exception:
+            pass
     return ok(
         settings=settings.all_redacted(group=group),
         settings_configured=settings.configured_keys(group=group),

@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "2.3.5"
+VERSION = "2.3.7"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -64,9 +64,14 @@ MODULE_GROUPS = {
         "icon": "◫",
         "desc": "写真套图采集，合并为 PDF 后清理原图",
     },
+    "comic": {
+        "label": "漫画采集",
+        "icon": "▤",
+        "desc": "绅士漫画三个汉化入口，按列表增量扫描，合并为 CBZ",
+    },
 }
 
-GROUP_ORDER = ("duanju", "film", "photo")
+GROUP_ORDER = ("duanju", "film", "photo", "comic")
 
 # 同名去重（跨站点合并）只作用于这个分区：短剧各模块同名剧保留集数最多的版本。
 # 欧美影视（film）等其它分区不参与去重，同名影片各自独立展示。
@@ -154,6 +159,15 @@ MODULES = {
         "group": "photo",
         "media_type": "photo",
     },
+    "wnacg": {
+        "label": "绅士漫画",
+        "icon": "▤",
+        "base": "/",
+        "desc": "绅士漫画三个汉化入口：列表扫描、详情标签、CBZ 合并",
+        "source": "wnacg",
+        "group": "comic",
+        "media_type": "comic",
+    },
 }
 
 
@@ -168,8 +182,10 @@ def modules_in_group(group: str) -> list[str]:
 
 
 def module_media_type(module: str) -> str:
-    """模块的媒体类型：tv（剧集）或 movie（电影）。"""
+    """模块的媒体类型：tv（剧集）/ movie（电影）/ comic（漫画）。"""
     value = str(MODULES.get(module, {}).get("media_type") or "tv").strip().lower()
+    if value == "comic":
+        return "comic"
     return "movie" if value == "movie" else "tv"
 
 
@@ -212,8 +228,23 @@ DEFAULT_SETTINGS = {
     "ph_base": "",                # 欧美影视站点根地址，如 https://www.pornhub.com
     "ph_max_pages": "0",          # 每个博主单次采集的翻页上限，0 = 全部
     "ph_min_duration": "1",       # 欧美影视自动下载最短时长（分钟），0 = 不过滤
+    # ---- 漫画：独立下载根（分区级 download_root）+ 独立子目录与并发 ----
+    "comic_subdir": "漫画",
+    "comic_scan_workers": "6",    # 列表页并发；只读列表，不打开详情
+    "comic_chapter_workers": "3", # 详情页章节图片清单并发
+    "comic_page_workers": "4",    # 单本漫画图片下载并发
+    "comic_book_concurrency": "2",# 同时采集的漫画本数
+    "comic_pdf_workers": "2",     # CBZ 内页转码/缩放并发
+    "comic_batch_limit": "30",
+    "comic_auto_collect_limit": "30",
+    "comic_keep_images": "0",
+    "comic_cbz_transcode": "1",
+    "comic_cbz_shrink": "0",
+    "comic_cbz_max_side": "1800",
+    "comic_cbz_quality": "88",
     # ---- 字幕：抽内嵌字幕 / 语音识别 → 大模型译成中文，只留 <视频>.zh.srt ----
     "sub_auto": "1",              # 新下载完成自动加入字幕队列
+    "sub_queue_enabled": "1",     # 0=字幕队列已停止，重启后也不自动启动
     "sub_workers": "1",           # 同时翻译的批次数
     "sub_trans_engine": "google",  # google=谷歌免费接口优先（大模型兜底）/ llm=只用大模型
     "sub_trans_review": "suspect",  # off=不审校 / suspect=可疑行交大模型审 / all=全部审

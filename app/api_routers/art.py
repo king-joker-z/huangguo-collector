@@ -35,6 +35,8 @@ _art_refresh = {
     "finished_at": "",
 }
 _art_refresh_lock = threading.Lock()
+_art_stop = threading.Event()
+_art_thread: threading.Thread | None = None
 
 
 def _run_art_refresh(ids: list[int]) -> None:
@@ -45,8 +47,12 @@ def _run_art_refresh(ids: list[int]) -> None:
     updated = 0
     images = 0
     errors: list[str] = []
+    stopped = False
     try:
         for index, drama_id in enumerate(ids, start=1):
+            if _art_stop.is_set():
+                stopped = True
+                break
             detail = db.get_drama_detail(drama_id)
             try:
                 if not detail:
@@ -68,9 +74,10 @@ def _run_art_refresh(ids: list[int]) -> None:
                 )
         with _art_refresh_lock:
             _art_refresh.update(
-                state="done",
+                state="canceled" if stopped else ("error" if errors and not updated else "done"),
                 images=images,
-                message=f"完成：{updated} 部、{images} 张图"
+                message=(f"已停止：{updated} 部、{images} 张图" if stopped else
+                         f"完成：{updated} 部、{images} 张图")
                 + (f"，失败 {len(errors)} 部" if errors else ""),
                 errors=errors[-20:],
                 finished_at=now_str(),
@@ -80,6 +87,23 @@ def _run_art_refresh(ids: list[int]) -> None:
             _art_refresh.update(
                 state="error", message=f"刷新异常: {exc}", finished_at=now_str()
             )
+    finally:
+        db.close_thread_read_conn()
+
+
+def stop_art_refresh() -> bool:
+    """停止 fanart/缩略图刷新；供 API 与 shutdown 共用。"""
+    global _art_thread
+    with _art_refresh_lock:
+        if _art_refresh.get("state") != "running":
+            return False
+        _art_stop.set()
+        _art_refresh["stopping"] = True
+        _art_refresh["message"] = "正在停止刷新…"
+        thread = _art_thread
+    if thread and thread.is_alive():
+        thread.join(timeout=3.0)
+    return True
 
 
 @router.get("/art/refresh")
@@ -88,9 +112,17 @@ def art_refresh_status():
         return ok(art=dict(_art_refresh))
 
 
+@router.post("/art/refresh/stop")
+def art_refresh_stop():
+    stopped = stop_art_refresh()
+    with _art_refresh_lock:
+        return ok(art=dict(_art_refresh),
+                  message="正在停止刷新" if stopped else "当前没有运行中的刷新任务")
+
+
 @router.post("/art/refresh")
 def art_refresh_start(payload: dict | None = Body(None)):
-    global _art_refresh
+    global _art_refresh, _art_thread
     api = _api()
     db = api.db
     payload = payload or {}
@@ -123,7 +155,9 @@ def art_refresh_start(payload: dict | None = Body(None)):
             "started_at": now_str(),
             "finished_at": "",
         }
-        threading.Thread(
+        _art_stop.clear()
+        _art_thread = threading.Thread(
             target=_run_art_refresh, args=(ids,), name="art-refresh", daemon=True
-        ).start()
+        )
+        _art_thread.start()
     return ok(art=dict(_art_refresh), message=f"开始刷新 {len(ids)} 部的 fanart 与缩略图")

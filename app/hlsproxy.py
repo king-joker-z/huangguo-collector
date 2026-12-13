@@ -334,7 +334,7 @@ class HlsProxy:
                 allow_redirects=False,
             )
             if response.status_code not in _REDIRECT_STATUSES:
-                return response
+                return response, current
             location = (response.headers or {}).get("Location") or ""
             response.close()
             if not location:
@@ -387,7 +387,7 @@ class HlsProxy:
             entry = self.stream_headers.get(token)
         headers = dict(entry[1]) if entry and entry[0] > time.time() else self._headers_for(url)
         try:
-            response = self._fetch_upstream(url, headers, range_header)
+            response, final_url = self._fetch_upstream(url, headers, range_header)
         except RedirectBlocked as exc:
             return Response(status_code=403, content=str(exc))
         except requests.RequestException as exc:
@@ -398,7 +398,9 @@ class HlsProxy:
 
         # 变体/嵌套播放列表：整份取回、相对地址改写后再返回，播放器才不会
         # 按错误地址请求分片。分片本身继续流式透传，不进内存。
-        if self._looks_like_playlist(url, response) or response.status_code == 200 and self._is_playlist_body(response):
+        # 注意用 final_url（重定向后的最终地址）作为相对地址基准——否则上游
+        # 302 到别的目录/主机时，分片会被拼到错误位置。
+        if self._looks_like_playlist(final_url, response) or response.status_code == 200 and self._is_playlist_body(response):
             try:
                 raw = response.content
             finally:
@@ -408,7 +410,7 @@ class HlsProxy:
             except UnicodeDecodeError:
                 text = raw.decode("utf-8", "replace")
             if text.lstrip().startswith("#EXTM3U"):
-                rewritten = self._rewrite_playlist(text, url, headers)
+                rewritten = self._rewrite_playlist(text, final_url, headers)
                 return Response(
                     content=rewritten, media_type="application/vnd.apple.mpegurl",
                     headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"},

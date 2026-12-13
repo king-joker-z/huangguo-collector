@@ -10,6 +10,7 @@ from __future__ import annotations
 import atexit
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -26,3 +27,19 @@ for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy
 @atexit.register
 def _cleanup_test_root() -> None:
     shutil.rmtree(_TEST_ROOT, ignore_errors=True)
+
+
+@atexit.register
+def _close_runtime_db() -> None:
+    """先关运行期 Database，再让上面的临时目录清理执行（atexit 是 LIFO）。
+
+    unittest 进程退出时若主连接/只读连接还开着，Windows 会报
+    ResourceWarning: unclosed database；这里统一收尾，不改生产启动流程。
+    """
+    runtime = sys.modules.get("app.runtime")
+    if runtime is None:
+        return
+    try:
+        runtime.db.close()
+    except Exception:
+        pass

@@ -21,6 +21,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from ..config import USER_AGENT
+from ..ratelimit import host_of, wait as rate_wait
 
 BASE = "https://www.xiurenai.com"
 SOURCE = "xiuren"
@@ -100,6 +101,10 @@ class XiurenPhotoScraper:
 
     # ------------------------------------------------------------------ HTTP
     def get_text(self, url: str, timeout: int = 30) -> str:
+        # P2：写真源以前完全没有 request_delay，6 个扫描线程会把列表页打得很急。
+        # 现在和视频源共用按 host 的全局最小间隔；图片 CDN 不走这里。
+        delay = self.settings.get_float("request_delay", 0.15) if self.settings else 0.0
+        rate_wait(host_of(_abs(url)), delay)
         try:
             # 用线程局部 session：写真扫描/详情同步现在是多线程并发抓取，
             # 共用一个 requests.Session 在并发下连接池/状态不安全。
@@ -289,9 +294,12 @@ class XiurenPhotoScraper:
             title = href.rstrip("/").rsplit("/", 1)[-1].replace(".html", "")
         cover = ""
         if img:
-            for attr in ("src", "data-src", "data-original", "data-lazy-src"):
-                cover = _abs(img.get(attr) or "")
-                if cover:
+            # 懒加载页常见 src 是 data: 占位图、真实地址在 data-src；优先真实地址，
+            # 并跳过 data: 内联占位（否则封面会被写成无法下载的 data URI）。
+            for attr in ("data-src", "data-original", "data-lazy-src", "src"):
+                value = _abs(img.get(attr) or "")
+                if value and not value.startswith("data:"):
+                    cover = value
                     break
         meta = block.select_one(".grid-meta") or block
         time_el = meta.select_one(".time") or meta

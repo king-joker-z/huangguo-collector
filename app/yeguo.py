@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from curl_cffi import requests as curl_requests
 
 from .config import USER_AGENT, YEGUO_BASE
+from .ratelimit import host_of, wait as rate_wait
 from .scraper import FALLBACK_IMAGE_IV, FALLBACK_IMAGE_KEY, ScrapeError, Scraper
 
 PLAY_URL = f"{YEGUO_BASE}/api.php/api/playlet/play"
@@ -60,8 +61,9 @@ class YeguoHttp:
 
     def request(self, method: str, url: str, **kwargs):
         delay = self.settings.get_float("request_delay", 0.15)
-        if delay > 0:
-            time.sleep(delay)
+        # P2：按 host 全局限速；byte/throttle=False 的调用（图片、分片）跳过。
+        if kwargs.pop("throttle", True):
+            rate_wait(host_of(url), delay)
         timeout = kwargs.pop("timeout", 30)
         retries = max(1, int(kwargs.pop("retries", 3)))
         proxy = self.settings.get("proxy").strip()
@@ -94,6 +96,7 @@ class YeguoHttp:
         return response.text
 
     def get_bytes(self, url: str, **kwargs) -> tuple[bytes, str]:
+        kwargs["throttle"] = False
         response = self.request("GET", url, **kwargs)
         return response.content, response.headers.get("Content-Type", "")
 

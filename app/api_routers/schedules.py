@@ -64,6 +64,8 @@ def _schedule_payload(payload: dict) -> dict:
         fail("至少选择一个模块")
     if "xr" in modules and len(modules) > 1:
         fail("写真采集需要单独建定时任务，不能和短剧/欧美模块混排")
+    if "wnacg" in modules and len(modules) > 1:
+        fail("漫画采集需要单独建定时任务，不能和短剧/写真/欧美模块混排")
     photo_exclude = None
     if modules == ["xr"] and "photo_exclude" in payload:
         raw = payload.get("photo_exclude") or []
@@ -134,6 +136,13 @@ def update_schedule(schedule_id: int, payload: dict = Body(...)):
 @router.delete("/schedules/{schedule_id}")
 def delete_schedule(schedule_id: int):
     _db().delete_schedule(schedule_id)
+    # 同步清掉调度器里对该 id 的跟踪，避免 active_schedule_id/tracked 指向幽灵任务。
+    try:
+        sched = _scheduler()
+        if sched is not None:
+            sched._untrack(schedule_id)
+    except Exception:
+        logger.debug("删除定时任务后清理跟踪失败 id=%s", schedule_id, exc_info=True)
     return ok(message="定时任务已删除")
 
 

@@ -44,3 +44,10 @@ def image_repair_start(payload: dict | None = Body(None)):
     if not started:
         fail(message, 409)
     return ok(images=_api().images.status(), message=message)
+
+
+@router.post("/images/repair/stop")
+def image_repair_stop():
+    stopped = _api().images.stop()
+    return ok(message="正在停止补图" if stopped else "当前没有运行中的补图任务",
+              images=_api().images.status())

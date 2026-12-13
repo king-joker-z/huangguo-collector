@@ -40,3 +40,10 @@ def backfill_covers(payload: dict | None = Body(None)):
     if not started:
         fail(message, 409)
     return ok(message=message, covers=_api().covers.status())
+
+
+@router.post("/covers/backfill/stop")
+def backfill_covers_stop():
+    stopped = _api().covers.stop()
+    return ok(message="正在停止封面补全" if stopped else "当前没有运行中的封面补全",
+              covers=_api().covers.status())

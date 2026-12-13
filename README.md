@@ -1,9 +1,10 @@
 # 黄果采集器 · Huangguo Collector
 
-面向 `huangguoai.com`（黄果短剧）、`yeguodj.com`（野果短剧）、欧美影视博主页站点（Pornhub 风格，地址在设置页填写）、`xiurenai.com`（秀人网写真）与 `danryoku.com`（Danryoku 写真）的本地采集 + 媒体库管理工具。黄果按原创 / 短剧 / 漫剧三个模块采集，野果按探索分类全量采集；两站同名剧自动保留集数更多的版本；欧美影视按「演员订阅」采集博主的全部影片并刮削为 Emby 电影；写真按站点分类采集套图，合并为 CBZ 后删除原图。提供：
+面向 `huangguoai.com`（黄果短剧）、`yeguodj.com`（野果短剧）、欧美影视博主页站点（Pornhub 风格，地址在设置页填写）、`xiurenai.com`（秀人网写真）、`danryoku.com`（Danryoku 写真）与 `wnacg.com`（绅士漫画漢化）的本地采集 + 媒体库管理工具。黄果按原创 / 短剧 / 漫剧三个模块采集，野果按探索分类全量采集；两站同名剧自动保留集数更多的版本；欧美影视按「演员订阅」采集博主的全部影片并刮削为 Emby 电影；写真按站点分类采集套图，合并为 CBZ 后删除原图；漫画只采顶部三个漢化分类，阅读器取图后合并 CBZ。提供：
 
 - 直观的 Web 媒体库（深色界面，卡片式浏览、搜索、筛选、分页）
-- 分区导航：短剧 / 欧美影视 / 写真采集 三入口，媒体库、模块与采集入口互相独立，后续可继续加分区
+- 分区导航：短剧 / 欧美影视 / 写真采集 / 漫画采集 四入口，媒体库、模块与采集入口互相独立，后续可继续加分区
+- **漫画采集（Wnacg / 漢化）**：只采同人誌・漢化、單行本・漢化、雜誌&短篇・漢化；首次全量扫分类分页，之后定时只扫前三页拿新增；采集时读详情标签与阅读器页表，按话顺序合并为独立目录下的 CBZ
 - **写真采集（秀人网 / Danryoku）**：解析站点导航与二级分类，按分类筛选列表；抓标题、发布时间、详情标签与全部图片；每本合并 CBZ 后删除原图；支持全部分页、批量采集、标签筛选和写真定时任务
 - **演员订阅（欧美影视）**：粘贴博主页地址即可订阅，头像 / 名称自动抓取，扫描遍历全部翻页，新影片自动下载
 - **单个影片下载（欧美影视）**：粘贴一个视频详情页地址即可只入库并下载这一部，不必订阅整个博主；自动下载可按最短时长过滤（默认 1 分钟，可调）
@@ -55,7 +56,7 @@
 - 写真列表扫描从逐页串行（每页还 sleep 0.12s）改为页级并发（`photo_scan_workers` 默认 6），单页失败只跳过该页；详情/标签同步改为分批并发（`photo_detail_workers` 默认 8）且随时可停；「同步标签」改为按当前筛选全量推进。
 - 「采集当前筛选全部」不再逐本 `get_set` 加全程持锁，改为批量取状态 + 每 500 本一条 `UPDATE ... state='queued'`，大库不再卡住状态轮询。
 - CBZ 专项：同名套图并发合并的临时文件与目标路径分别按 `set_id` 隔离 / 占位；单页兜底转码失败只跳过该页（其余页照常）；超过 999 页的页序按总页数补零；PDF→CBZ 页数校验的错误信息改为先取真实页数再删文件。
-- 全量 513 条测试通过。
+- 全量 514 条测试通过。
 
 ## 2.3.2 写真 CBZ 直通打包 + 按需压缩：127 页 746MB → 17MB
 - CBZ 默认改为「直通」：下载到的原图用 `ZIP_STORED` 直接流式打包，不再逐页重编码，127 页相机原图 2.3 秒完成、画质无损；webp/avif/heic 另做兜底转 JPEG。
@@ -1451,12 +1452,12 @@ huangguo-collector/
 
 镜像已发布到 Docker Hub（`linux/amd64`，适配 Z4 Pro）：
 
-- **镜像**：`jokermelove/huangguo-collector:2.3.5`（另有 `latest`）
+- **镜像**：`jokermelove/huangguo-collector:2.3.7`（另有 `latest`）
 - **GitHub**：<https://github.com/king-joker-z/huangguo-collector>
 - **Actions**：推送到 `main` 自动构建并推送 Docker Hub，也可在 Actions 页手动 `Run workflow`
 
 ```sh
-docker pull jokermelove/huangguo-collector:2.3.5
+docker pull jokermelove/huangguo-collector:2.3.7
 ```
 
 ### 方式 A：极空间直接拉取镜像（推荐）
@@ -1482,7 +1483,7 @@ docker compose -f docker-compose.zspace.yml up -d
 本机有 Docker 时：
 
 ```sh
-docker build --platform linux/amd64 -t jokermelove/huangguo-collector:2.3.5 .
+docker build --platform linux/amd64 -t jokermelove/huangguo-collector:2.3.7 .
 # 或
 docker compose up -d --build
 ```

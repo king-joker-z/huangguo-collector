@@ -19,6 +19,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from .config import COVERS_DIR, MODULES, SITE_BASE, USER_AGENT
+from .ratelimit import host_of, wait as rate_wait
 from .settings import Settings
 
 # 图床公开解码协议（AES-128-CBC）。运行时优先从站点脚本读取，失败时用此回退。
@@ -71,10 +72,11 @@ class HttpClient:
             session.headers.pop("Cookie", None)
         return session
 
-    def request(self, method: str, url: str, **kwargs) -> requests.Response:
+    def request(self, method: str, url: str, throttle: bool = True, **kwargs) -> requests.Response:
         delay = self.settings.get_float("request_delay", 0.15)
-        if delay > 0:
-            time.sleep(delay)
+        if throttle:
+            # P2：按 host 全局限速，不再各线程各睡各的（聚合 QPS 会翻好几倍）。
+            rate_wait(host_of(url), delay)
         timeout = kwargs.pop("timeout", 30)
         try:
             response = self._session().request(method, url, timeout=timeout, **kwargs)
@@ -91,6 +93,9 @@ class HttpClient:
         return response.text
 
     def get_bytes(self, url: str, **kwargs) -> tuple[bytes, str]:
+        # 图片/分片/CDN 走独立 CDN host，量大且天然慢，不参与页面级限速，
+        # 否则 127 张图会被 0.15s 的全局间隔拖成纯等待。
+        kwargs["throttle"] = False
         response = self.request("GET", url, **kwargs)
         return response.content, response.headers.get("Content-Type", "")
 
@@ -674,6 +679,17 @@ class Scraper:
                         time.sleep(0.4 * (attempt + 1))
                     continue
                 expected = int(response.headers.get("Content-Length") or 0)
+                # 不管是加密还是明文分片，CDN 报错时都可能返回 HTTP 200 的
+                # HTML/JSON 错误页。加密分片没法用文件头判断（密文任意字节），
+                # 但 Content-Type 能识别，必须挡掉，否则会被当成「有效分片」
+                # 写入并被断点缓存永久复用。
+                ctype = str(response.headers.get("Content-Type") or "").lower()
+                if "text/html" in ctype or "application/json" in ctype or "text/plain" in ctype:
+                    reason = "返回网页/JSON 而非视频分片"
+                    response.close()
+                    part.unlink(missing_ok=True)
+                    time.sleep(0.3)
+                    continue
                 written = 0
                 with open(part, "wb") as handle:
                     for chunk in response.iter_content(chunk_size=64 * 1024):

@@ -134,7 +134,12 @@ def _validate_folder_template(key: str, text: str) -> str:
     value = str(text).strip()
     if not value:
         raise ValueError(f"设置 {key} 不能为空")
-    if value.startswith("/") or ".." in Path(value).parts:
+    # 绝对路径（含 Windows 盘符 C:\ / C:/、UNC \\server、以及 / 开头）一律拒绝；
+    # 只检查 startswith("/") 会漏掉盘符写法，拼接后可能写到下载根之外。
+    normalized = value.replace("\\", "/")
+    if (normalized.startswith("/")
+            or re.match(r"^[A-Za-z]:", value)
+            or ".." in Path(normalized).parts):
         raise ValueError(f"设置 {key} 不能是绝对路径，也不能包含 ..，收到 {text!r}")
     return value
 
@@ -193,6 +198,15 @@ _INT_RANGES: dict[str, tuple[int, int]] = {
     "photo_batch_limit": (0, 10000),
     "photo_auto_collect_limit": (0, 10000),
     "photo_tag_resync_days": (0, 3650),
+    "comic_scan_workers": (1, 16),
+    "comic_chapter_workers": (1, 8),
+    "comic_page_workers": (1, 16),
+    "comic_book_concurrency": (1, 8),
+    "comic_pdf_workers": (1, 8),
+    "comic_batch_limit": (0, 10000),
+    "comic_auto_collect_limit": (0, 10000),
+    "comic_cbz_max_side": (0, 8000),
+    "comic_cbz_quality": (1, 100),
 }
 
 _FLOAT_RANGES: dict[str, tuple[float, float]] = {
@@ -203,7 +217,9 @@ _FLOAT_RANGES: dict[str, tuple[float, float]] = {
 _BOOL_KEYS = {
     "write_nfo", "write_fanart", "auto_tag_done", "hls_proxy", "translate_titles",
     "translate_sync_local", "translate_mymemory", "sub_auto", "photo_keep_images",
+    "sub_queue_enabled",
     "photo_cbz_transcode", "photo_cbz_shrink",
+    "comic_keep_images", "comic_cbz_transcode", "comic_cbz_shrink",
     "site_concurrency_migrated",
 }
 
@@ -241,6 +257,8 @@ def validate_setting(key: str, value) -> str:
     if key == "folder_template":
         return _validate_folder_template(key, text)
     if key == "photo_subdir":
+        return _validate_subdir(key, text)
+    if key == "comic_subdir":
         return _validate_subdir(key, text)
     if key in {"translate_target", "sub_asr_lang"}:
         return _validate_lang(key, text)

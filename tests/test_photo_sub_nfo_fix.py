@@ -538,7 +538,10 @@ class PhotoFixTests(unittest.TestCase):
         started, _ = manager.start_collect(ids=[set_id])
         self.assertTrue(started)
         self.assertTrue(wait_until(lambda: scraper.download_calls, timeout=10))
+        merge_epoch_before = manager._merge_epoch
         manager.stop_collect()
+        # 「停止采集」只停采集，不能把合并代次也推进；合并有独立 stop_merge。
+        self.assertEqual(manager._merge_epoch, merge_epoch_before)
         self.assertNotIn(999, manager.force_ids)
         # 停止后立刻重新入队：必须能进队（不被 stopping 标志/旧 worker 挡住）。
         started, _ = manager.start_collect(ids=[set_id])

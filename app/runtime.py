@@ -7,6 +7,7 @@ import threading
 import time
 
 from .covers import CoverBackfillManager, ImageRepairManager
+from .comics import ComicManager
 from .creators import CreatorManager
 from .db import Database
 from .downloader import DownloadManager
@@ -56,8 +57,9 @@ class DeferredPhotoManager(PhotoManager):
 
 
 photos = DeferredPhotoManager(db, settings)
+comics = ComicManager(db, settings)
 scan = ScanManager(db, settings, scrapers, downloads, translator, mark_interrupted=False)
-scheduler = Scheduler(db, settings, scan, photos)
+scheduler = Scheduler(db, settings, scan, photos, comics=comics)
 covers = CoverBackfillManager(db, settings)
 images = ImageRepairManager(db, settings, scrapers)
 title_translate = TitleTranslateManager(db, settings, translator)
@@ -74,6 +76,8 @@ _TASK_SOURCES: list[tuple[str, str, str]] = [
     ("covers", "封面补全", "集"),
     ("images", "补图", "本"),
     ("translate", "标题翻译", "条"),
+    ("comic_scan", "漫画扫描", "页"),
+    ("comic_collect", "漫画采集", "本"),
 ]
 _task_publish_stop = threading.Event()
 _task_publish_thread: threading.Thread | None = None
@@ -88,6 +92,10 @@ def _task_status(key: str) -> dict:
         return images.status()
     if key == "translate":
         return title_translate.status()
+    if key == "comic_scan":
+        return dict(comics.scan_job)
+    if key == "comic_collect":
+        return dict(comics.collect_job)
     return {}
 
 
@@ -176,6 +184,10 @@ def start_background_services() -> None:
         logger.exception("标记扫描中断失败")
     subtitles.start()
     photos.start_restored()
+    try:
+        comics.start_restored()
+    except Exception:
+        logger.exception("恢复漫画任务失败")
     global _task_publish_thread, _concurrency_thread
     if not _task_publish_thread or not _task_publish_thread.is_alive():
         _task_publish_stop.clear()
@@ -217,11 +229,11 @@ def _join_threads(threads, timeout: float = 5.0) -> None:
 
 
 def shutdown_background_services(timeout: float = 5.0) -> None:
-    """lifespan 停机时收尾全部后台线程，不只停调度器/下载/维护任务（I01）。
+    """lifespan 停机时收尾全部后台线程。
 
-    字幕、写真、扫描、补图、翻译线程都要停；封面补全与补图没有 stop
-    接口（属 covers/images 模块），这里只能尽力等它们当前一批跑完，
-    停机超时后由守护线程随进程退出——已在汇报里列为残留项。
+    I01 残留补丁：封面补全、补图、标题翻译、artwork 刷新、NFO 重建现在都有
+    stop 接口；停机先发停止信号再 join，避免 daemon 线程在进程退出瞬间写库/
+    改文件。写真采集与合并也拆成两个 stop，停机时两个都停。
     """
     try:
         scan.cancel()
@@ -233,6 +245,7 @@ def shutdown_background_services(timeout: float = 5.0) -> None:
         logger.exception("停机停止字幕队列失败")
     try:
         photos.stop_collect()
+        photos.stop_merge()
         photos.stop_scan()
         photos.stop_tags()
         photos.stop_event.set()
@@ -240,6 +253,32 @@ def shutdown_background_services(timeout: float = 5.0) -> None:
         photos.shutdown()
     except Exception:
         logger.exception("停机停止写真任务失败")
+    try:
+        comics.shutdown()
+    except Exception:
+        logger.exception("停机停止漫画任务失败")
+    try:
+        covers.stop()
+    except Exception:
+        logger.exception("停机停止封面补全失败")
+    try:
+        images.stop()
+    except Exception:
+        logger.exception("停机停止补图失败")
+    try:
+        title_translate.stop()
+    except Exception:
+        logger.exception("停机停止标题翻译失败")
+    try:
+        from .api_routers.art import stop_art_refresh
+        stop_art_refresh()
+    except Exception:
+        logger.exception("停机停止 artwork 刷新失败")
+    try:
+        from .api_routers.nfo import stop_nfo_rebuild
+        stop_nfo_rebuild()
+    except Exception:
+        logger.exception("停机停止 NFO 重建失败")
     try:
         scheduler.stop()
     except Exception:
@@ -265,7 +304,15 @@ def shutdown_background_services(timeout: float = 5.0) -> None:
     _join_threads(list(getattr(subtitles, "threads", []) or []), timeout=timeout)
     _join_threads(
         [t for t in (scheduler.thread, getattr(scan, "thread", None),
-                     getattr(downloads, "_disk_thread", None)) if t is not None],
+                     getattr(downloads, "_disk_thread", None),
+                     getattr(photos, "worker", None),
+                     getattr(photos, "merge_worker", None),
+                     getattr(comics, "scan_thread", None),
+                     getattr(comics, "worker", None),
+                     getattr(comics, "merge_worker", None),
+                     getattr(covers, "thread", None),
+                     getattr(images, "thread", None),
+                     getattr(title_translate, "thread", None)) if t is not None],
         timeout=2.0,
     )
 
@@ -334,6 +381,17 @@ def apply_download_concurrency(manager=None, group: str | None = None) -> dict:
             # 有 worker 没能及时退出（竞态里刚接了任务）：恢复运行，不强杀。
             manager.stop_event.clear()
             manager.workers = [t for t in alive if t.is_alive()]
+            # 如果 worker 已经退出但任务被放回了队列，不能把池子留成 0 个；
+            # 直接补线程（不要调 start()，它会重新扫描 queued 造成重复入队）。
+            missing = old_count - len(manager.workers)
+            for index in range(max(0, missing)):
+                thread = threading.Thread(
+                    target=manager._worker_loop,
+                    name=f"dl-restore-{index + 1}",
+                    daemon=True,
+                )
+                thread.start()
+                manager.workers.append(thread)
             manager._pending_workers = (desired, group)
             logger.warning("下载并发调小已推迟：worker 未及时退出或刚接了新任务")
             return {"applied": False, "workers": len(manager.workers),
@@ -341,6 +399,8 @@ def apply_download_concurrency(manager=None, group: str | None = None) -> dict:
                     "reason": "worker 未及时退出，调小已推迟到下次空闲"}
         manager.stop_event.clear()
         manager.workers = []
+        # 旧队列里可能残留「刚取到又放回」的任务；DB 里它仍是 queued，
+        # start() 会按 tasks 表重建队列，所以这里换成空队列避免重复入队。
         manager.queue = queue.Queue()
         manager._pending_workers = None
         manager.start(count=desired)

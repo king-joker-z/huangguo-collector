@@ -60,10 +60,15 @@ def start_scan(payload: dict | None = Body(None)):
     details = bool(payload.get("details", True))
     refresh = bool(payload.get("refresh", False))
     tab = str(payload.get("tab") or "")
+    max_pages = int(pages) if pages else None
+    if max_pages is not None and max_pages < 0:
+        # 负数会让 scan 里 min(page_count,-1) 直接一页都不扫却报 done，
+        # 这里按「未限制」处理（0 也是未限制）。
+        max_pages = None
     started, message = _scan().start(
         modules,
         details=details,
-        max_pages=int(pages) if pages else None,
+        max_pages=max_pages,
         refresh=refresh,
         tab=tab,
     )

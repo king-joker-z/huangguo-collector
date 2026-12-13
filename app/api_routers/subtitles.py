@@ -134,6 +134,19 @@ def subtitle_resume():
     return ok(message="已继续", subtitles=_subtitles().status())
 
 
+@router.post("/subtitles/stop")
+def subtitle_stop():
+    """停止字幕队列并持久化：重启后不再自动启动，直到手动“启动队列”。"""
+    message = _subtitles().stop_queue()
+    return ok(message=message, subtitles=_subtitles().status())
+
+
+@router.post("/subtitles/start")
+def subtitle_start():
+    message = _subtitles().start_queue()
+    return ok(message=message, subtitles=_subtitles().status())
+
+
 @router.get("/subtitles/config")
 def subtitle_config():
     """字幕模块自己的配置（跨分区生效，独立的字幕页用）。"""

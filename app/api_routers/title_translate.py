@@ -66,6 +66,13 @@ def translate_titles(payload: dict | None = Body(None)):
     return ok(translate=_title_translate().status(), message=message)
 
 
+@router.post("/translate/stop")
+def translate_stop():
+    stopped = _title_translate().stop()
+    return ok(message="正在停止翻译" if stopped else "当前没有运行中的翻译任务",
+              translate=_title_translate().status())
+
+
 @router.post("/dramas/{drama_id}/translate")
 def translate_one(drama_id: int):
     row = _api()._drama_or_404(drama_id)

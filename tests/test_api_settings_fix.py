@@ -172,6 +172,8 @@ class ApiFixTests(unittest.TestCase):
             {"download_root": "relative/path"},
             {"folder_template": "../escape"},
             {"folder_template": "/abs"},
+            {"folder_template": "C:/Windows/Temp/{title}"},
+            {"folder_template": "\\\\server\\share\\{title}"},
             {"proxy": "not-a-url"},
             {"photo_cbz_quality": "101"},
             {"sub_trans_engine": "bogus"},

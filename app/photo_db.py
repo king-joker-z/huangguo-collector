@@ -116,7 +116,12 @@ class PhotoStore:
                    ON CONFLICT(key) DO UPDATE SET
                        source=excluded.source,parent_key=excluded.parent_key,label=excluded.label,
                        url=excluded.url,kind=excluded.kind,sort=excluded.sort,enabled=1,
-                       total_pages=excluded.total_pages,total_sets=excluded.total_sets,
+                       -- 导航接口不带 total_pages/total_sets（只有扫描才知道），
+                       -- 刷新分类时不能用 0 覆盖掉之前扫描记录的真实值。
+                       total_pages=CASE WHEN excluded.total_pages>0
+                                        THEN excluded.total_pages ELSE photo_categories.total_pages END,
+                       total_sets=CASE WHEN excluded.total_sets>0
+                                       THEN excluded.total_sets ELSE photo_categories.total_sets END,
                        updated_at=excluded.updated_at""",
                 (
                     key, source, str(item.get("parent_key") or ""), str(item.get("label") or key),
@@ -403,15 +408,19 @@ class PhotoStore:
         # 这里再兜底一次：空列表 == 没有新数据，不是“这套图没有图”）。
         if not images:
             return
-        self.db.execute("DELETE FROM photo_images WHERE set_id=?", (set_id,))
-        for index, image in enumerate(images, 1):
-            url = str(image.get("url") or "").strip()
-            if not url:
-                continue
-            self.db.execute(
-                "INSERT INTO photo_images(set_id,idx,url,path,bytes,content_type) VALUES(?,?,?,?,?,?)",
-                (set_id, int(image.get("idx") or index), url, "", 0, ""),
-            )
+        # P1：DELETE + 逐条 INSERT 必须在一个事务里。以前每条 execute 自动提交，
+        # 进程在中间崩溃/磁盘满会留下「空图列表」或半套；外面虽然大多数调用
+        # 已经包了 transaction，这个公共方法自身也应该原子。
+        with self.db.transaction():
+            self.db.execute("DELETE FROM photo_images WHERE set_id=?", (set_id,))
+            for index, image in enumerate(images, 1):
+                url = str(image.get("url") or "").strip()
+                if not url:
+                    continue
+                self.db.execute(
+                    "INSERT INTO photo_images(set_id,idx,url,path,bytes,content_type) VALUES(?,?,?,?,?,?)",
+                    (set_id, int(image.get("idx") or index), url, "", 0, ""),
+                )
 
     def set_image_done(self, set_id: int, idx: int, path: str, size: int, content_type: str = "") -> None:
         self.db.execute(

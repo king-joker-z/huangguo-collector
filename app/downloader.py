@@ -482,7 +482,8 @@ class DownloadManager:
             return False
         while not _TRANSCODE_SEM.acquire(timeout=1.0):
             if (not self._is_current_generation(task_id, generation)
-                    or self._is_stopped(task_id)):
+                    or self._is_stopped(task_id)
+                    or self.stop_event.is_set()):
                 raise CanceledError()
         return True
 
@@ -617,6 +618,11 @@ class DownloadManager:
                     logger.debug("空闲时恢复等磁盘任务失败", exc_info=True)
                 continue
             if self.stop_event.is_set():
+                # P2：刚取到任务就收到停止（并发调小）。必须把任务放回队列，
+                # 否则它既不在 queue 也不在 DB 的 downloading，会一直卡到重启。
+                # task_done 与 put 成对，保持 unfinished_tasks 计数正确。
+                self.queue.put(task_id)
+                self.queue.task_done()
                 break
             if self.paused.is_set():
                 self.queue.put(task_id)
@@ -1237,11 +1243,22 @@ class DownloadManager:
             # 没拿到就归还转码专有闸门退出，否则 finally 里会多还一个 heavy 名额。
             heavy_held = acquire_heavy(cancel=lambda: (
                 not self._is_current_generation(task_id, generation)
-                or self._is_stopped(task_id)))
+                or self._is_stopped(task_id)
+                or self.stop_event.is_set()))
             if not heavy_held:
                 _TRANSCODE_SEM.release()
                 transcode_held = False
                 raise CanceledError()
+        # 停机时绝不启动新的 ffmpeg（shutdown 只会 kill 当时已注册的进程，
+        # 这里若放过去就会留下一个没人管的子进程继续跑完整集）。
+        if self.stop_event.is_set():
+            if heavy_held:
+                release_heavy()
+                heavy_held = False
+            if transcode_held:
+                _TRANSCODE_SEM.release()
+                transcode_held = False
+            raise CanceledError()
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -1369,9 +1386,9 @@ class DownloadManager:
 
         size = tmp.stat().st_size
         os.replace(tmp, target)
-        # 下载成功：清理分片缓存（失败/取消时保留，供下次断点续传）
-        if local_input:
-            shutil.rmtree(seg_dir, ignore_errors=True)
+        # 下载成功：清理分片缓存（失败/取消时保留，供下次断点续传）。
+        # 本地合并成功要删；回退 ffmpeg 直连时 seg_dir 可能已被建出来但没用上，也一并删。
+        shutil.rmtree(seg_dir, ignore_errors=True)
         self.db.set_episode_state(
             int(drama["id"]), int(episode["ep"]), "done", str(target), size
         )

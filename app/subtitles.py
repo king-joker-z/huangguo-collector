@@ -1384,6 +1384,11 @@ class SubtitleManager:
         return any(t.is_alive() for t in self.threads)
 
     def start(self) -> None:
+        # 用户在界面上“停止队列”后持久化 sub_queue_enabled=0：进程重启也不再
+        # 自动拉起字幕 worker，需要用户手动点“启动队列”。
+        if not self.settings.get_bool("sub_queue_enabled", True):
+            logger.info("字幕队列已被用户停止（sub_queue_enabled=0），本次不自动启动")
+            return
         if self._alive():
             return
         self.stop_event.clear()
@@ -1439,6 +1444,32 @@ class SubtitleManager:
         if recovered:
             logger.info("字幕队列继续：恢复 %d 条配置类跳过任务", recovered)
 
+    def stop_queue(self) -> str:
+        """用户主动“停止队列”：停掉 worker 线程并持久化，重启后不再自动启动。"""
+        try:
+            self.settings.update({"sub_queue_enabled": "0"})
+        except Exception:
+            logger.exception("持久化字幕队列停止状态失败")
+        self.paused.clear()
+        self.paused_reason = ""
+        self.stop()
+        logger.info("字幕队列已被用户停止（重启后保持停止）")
+        return "已停止字幕队列（重启后也保持停止）"
+
+    def start_queue(self) -> str:
+        """用户点“启动队列”：清除停止标记并（重新）拉起 worker。"""
+        try:
+            self.settings.update({"sub_queue_enabled": "1"})
+        except Exception:
+            logger.exception("持久化字幕队列启用状态失败")
+        self.paused.clear()
+        self.paused_reason = ""
+        # 先清 stop_event，再（在已停止时）重新起线程；已在跑时 start() 会跳过。
+        self.stop_event.clear()
+        self.start()
+        logger.info("字幕队列已由用户启动")
+        return "已启动字幕队列"
+
     def _any_engine_ready(self) -> bool:
         """任一字幕引擎就绪（大模型或语音识别）：E05 自动恢复的判断口径。"""
         try:
@@ -1479,15 +1510,19 @@ class SubtitleManager:
                 jobs.append(dict(row))
         avg = self.db.subtitle_avg_seconds()
         queued = int(counts.get("queued") or 0)
+        alive_workers = sum(1 for t in self.threads if t.is_alive())
+        enabled = self.settings.get_bool("sub_queue_enabled", True)
         return {
             "counts": counts,
             "paused": self.paused.is_set(),
             "paused_reason": self.paused_reason,
             "current": jobs[0] if jobs else None,
             "currents": jobs,
-            "workers": len(self.threads),
+            "workers": alive_workers,
+            "enabled": enabled,
+            "stopped": (not enabled) or alive_workers == 0,
             "avg_seconds": round(avg, 1),
-            "eta_seconds": int(avg * queued / max(1, len(self.threads))) if avg and queued else 0,
+            "eta_seconds": int(avg * queued / max(1, alive_workers)) if avg and queued else 0,
             "llm": self.translator.ready(),
             "asr": self.translator.asr_ready(),
             "queue_running": self._alive(),
@@ -1537,12 +1572,18 @@ class SubtitleManager:
             seen_paths.add(path)
             items.append((int(row["drama_id"]), int(row["ep"]), path))
         queued = self.db.enqueue_subtitle_jobs(items)
-        if force:
-            # E01：批量强制重做也要让 _process 真正重做，而不是见 .zh.srt 就 done。
-            with self.lock:
-                self._force_pairs.update(
-                    (int(drama_id), int(ep)) for drama_id, ep, _ in items
-                )
+        # partial/failed 的集已有 .zh.srt 但不完整，普通「加入队列」也必须让 _process
+        # 真正重做（否则会命中「已有字幕→done」捷径，失败句永远补不回来）。
+        try:
+            recoverable = set(self.db.subtitle_job_pairs(["partial", "failed"]))
+        except Exception:
+            recoverable = set()
+        with self.lock:
+            for drama_id, ep, _ in items:
+                pair = (int(drama_id), int(ep))
+                if force or pair in recoverable:
+                    # E01：批量强制重做 / partial/failed 补翻都要走真正的重做。
+                    self._force_pairs.add(pair)
         logger.info("字幕批量入队 %s 条（候选 %s 条）", queued, len(items))
         message = f"已加入字幕队列 {queued} 条"
         if not self.translator.ready():
@@ -1657,6 +1698,16 @@ class SubtitleManager:
 
     # ------------------------------------------------------- 内嵌中文字幕快查
     @staticmethod
+    def _is_chinese_language(lang: str) -> bool:
+        """语言码是否是中文：zh / zh-CN / zh-Hans / zh-TW / chi / zho / chs / cht 等。"""
+        value = str(lang or "").strip().lower()
+        if not value:
+            return False
+        if value in {"chi", "zho", "chs", "cht"}:
+            return True
+        return value == "zh" or value.startswith("zh-") or value.startswith("zh_")
+
+    @staticmethod
     def has_embedded_chinese(video: Path) -> bool:
         """视频是否自带可抽成文本的中文字幕轨（E04）。
 
@@ -1667,8 +1718,7 @@ class SubtitleManager:
         if not video.is_file():
             return False
         for stream in list_subtitle_streams(video):
-            if str(stream.get("language") or "").lower() not in (
-                    "zh", "chi", "zho", "chs", "cht"):
+            if not SubtitleManager._is_chinese_language(str(stream.get("language") or "")):
                 continue
             with tempfile.TemporaryDirectory(prefix="sub_probe_zh_") as tmp:
                 target = Path(tmp) / "probe.srt"
@@ -1692,6 +1742,12 @@ class SubtitleManager:
             if not job:
                 # E05：空闲时检查配置就绪跃变，配好后自动恢复配置类 skipped。
                 self._maybe_recover_config_skipped()
+                # 队列空闲一段时间后释放本地 whisper 模型，别一直占着几百 MB~几 GB。
+                try:
+                    with _MODEL_LOCK:
+                        _unload_idle_models()
+                except Exception:
+                    logger.debug("释放空闲识别模型失败", exc_info=True)
                 self.stop_event.wait(3)
                 continue
             with self.lock:
@@ -1712,7 +1768,9 @@ class SubtitleManager:
                     ):
                         logger.info("字幕跳过 id=%s：%s", job["id"], exc)
                     continue
-                state = "skipped" if exc.kind == "config" and "未配置" in str(exc) else "failed"
+                # 所有配置类失败（未配置 / 本地引擎未安装 / 模型加载失败）都落
+                # skipped，配好或装好后由 E05 自动恢复；只有真正的运行失败才 failed。
+                state = "skipped" if exc.kind == "config" else "failed"
                 if self._mark_terminal_if_active(
                     int(job["id"]), state, stage="",
                     message=str(exc)[:300], error=str(exc)[:500], finished_at=now_str(),
@@ -1825,8 +1883,11 @@ class SubtitleManager:
             source_kind = ""
             streams = list_subtitle_streams(video)
             if streams:
-                # 优先中文字幕轨，其次第一条文本轨
-                streams.sort(key=lambda s: (s["language"] not in ("zh", "chi", "zho", "chs", "cht"), s["index"]))
+                # 优先中文字幕轨（zh / zh-CN / zh-Hans / zh-TW 等），其次第一条文本轨
+                streams.sort(key=lambda s: (
+                    0 if SubtitleManager._is_chinese_language(str(s.get("language") or "")) else 1,
+                    s["index"],
+                ))
                 out = tempdir / "source.srt"
                 if extract_stream(video, streams[0]["index"], out):
                     cues = parse_srt(out.read_text(encoding="utf-8", errors="replace"))

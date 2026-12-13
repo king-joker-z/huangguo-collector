@@ -109,7 +109,8 @@ class PhotoManager:
         # merge_queue / merge_active / 库状态一起检查，同一套图不得重复入队；
         # 两个 worker 也不得共用同一工作目录（工作目录按套图隔离，见 _collect_one）。
         self._collecting: set[int] = set()
-        # F04：停止代次。stop_collect 时两边 +1；在跑的 _collect_one/_merge_one
+        # F04：停止代次。stop_collect 只动 _collect_epoch；合并是独立的
+        # _merge_epoch，由 stop_merge 单独停。在跑的 _collect_one/_merge_one
         # 按进入时记下的代次比对，代次变了就中断；worker 循环也不再取新任务。
         # start_collect 不清代次——旧 worker 靠代次自行退出，退出时若队列里有
         # 停止后新入队的任务，由 finally 重启一个新 worker 来消费。
@@ -692,8 +693,9 @@ class PhotoManager:
                 # 且不把 done 强行顶到 total，避免 failed 被进度契约钳成 0（T3）。
                 job["state"] = "done"
                 job["phase"] = ""
-                job["failed"] = failed_cats
-                if not failed_cats:
+                # 分类失败数 + 详情阶段失败数，别把详情失败覆盖掉。
+                job["failed"] = max(failed_cats, int(job.get("failed") or 0))
+                if not job["failed"]:
                     job["done"] = int(job.get("total") or job.get("done") or 0)
                 job["finished_at"] = now_str()
                 job["updated_at"] = now_str()
@@ -736,24 +738,31 @@ class PhotoManager:
 
     def _ingest_cards(self, cards: list[dict], cat: dict, job: dict,
                       new_ids: list[int]) -> None:
-        """把一页卡片写进库并更新 found/new 计数；整页一个事务，减少提交次数。"""
+        """把一页卡片写进库并更新 found/new 计数；整页一个事务，减少提交次数。
+
+        注意：**事务内不要拿 self.lock**。shutdown 的顺序是「先 _write_lock
+        再 self.lock」，若这里事务（持 _write_lock）里又去拿 self.lock，
+        而采集侧是「先 self.lock 再写库（_write_lock）」，两边就会锁序反转。
+        所以计数器先在本地累计，事务提交后再统一更新 job。
+        """
         if not cards:
             return
         key = str(cat["key"])
         label = str(cat["label"])
+        created_ids: list[int] = []
+        found = 0
 
         def write_all() -> None:
+            nonlocal found
             for card in cards:
                 try:
                     set_id, created = self.store.upsert_set(card, key, label)
                 except Exception as exc:
                     logger.warning("写真卡片入库失败 %s：%s", card.get("site_id"), exc)
                     continue
-                with self.lock:
-                    job["found"] += 1
-                    if created:
-                        job["new"] += 1
-                        new_ids.append(set_id)
+                found += 1
+                if created:
+                    created_ids.append(set_id)
 
         try:
             with self.db.transaction():
@@ -761,7 +770,14 @@ class PhotoManager:
         except Exception as exc:
             # 事务整体失败（例如写锁超时）：退回逐条写，尽量不丢整页。
             logger.warning("写真卡片批量入库失败，改为逐条写：%s", exc)
+            created_ids.clear()
+            found = 0
             write_all()
+        if found:
+            with self.lock:
+                job["found"] += found
+                job["new"] += len(created_ids)
+                new_ids.extend(created_ids)
 
     @staticmethod
     def _fetch_listing_page(scraper, url: str, page: int):
@@ -863,6 +879,13 @@ class PhotoManager:
 
     # --------------------------------------------------------------- metadata
     def _sync_detail_one(self, set_id: int) -> None:
+        """详情同步 worker 入口：任务结束关掉本线程只读连接，防止大库累积连接。"""
+        try:
+            self._sync_detail_one_body(set_id)
+        finally:
+            self.db.close_thread_read_conn()
+
+    def _sync_detail_one_body(self, set_id: int) -> None:
         """抓一本详情页并写回标题/封面/发布日期/标签/图片。"""
         if self.scan_stop.is_set():
             return
@@ -906,14 +929,17 @@ class PhotoManager:
                 job["updated_at"] = now_str()
         done_total = 0
         batch_size = max(workers * 4, 16)
-        for start in range(0, total, batch_size):
-            if self.scan_stop.is_set():
-                return
-            batch = ids[start:start + batch_size]
-            with ThreadPoolExecutor(
-                max_workers=max(1, min(workers, len(batch))),
-                thread_name_prefix="photo-detail",
-            ) as pool:
+        # P0：整轮详情同步只建一个线程池，不再每 32 本 new 一个。线程复用后
+        # 每本任务结束会 close_thread_read_conn()，连接不会随线程生灭累积。
+        pool = ThreadPoolExecutor(
+            max_workers=max(1, workers),
+            thread_name_prefix="photo-detail",
+        )
+        try:
+            for start in range(0, total, batch_size):
+                if self.scan_stop.is_set():
+                    return
+                batch = ids[start:start + batch_size]
                 futures = {pool.submit(self._sync_detail_one, set_id): set_id for set_id in batch}
                 for future in as_completed(futures):
                     if self.scan_stop.is_set():
@@ -924,6 +950,13 @@ class PhotoManager:
                         future.result()
                     except Exception as exc:
                         logger.warning("写真详情同步失败 id=%s：%s", set_id, exc)
+                        if job is not None:
+                            with self.lock:
+                                # 详情失败必须计入 failed，不能只打日志——否则整轮
+                                # 仍显示「完成 100%」，用户完全看不到这些本缺标签。
+                                job["failed"] = int(job.get("failed") or 0) + 1
+                                job["errors"] = (job.get("errors") or [])[-9:] + [
+                                    f"{set_id}: {str(exc)[:160]}"]
                     done_total += 1
                     if job is not None:
                         with self.lock:
@@ -931,6 +964,8 @@ class PhotoManager:
                             job["sub_done"] = done_total
                             job["current"] = f"同步标签 {done_total}/{total}"
                             job["updated_at"] = now_str()
+        finally:
+            pool.shutdown(wait=not self.scan_stop.is_set(), cancel_futures=True)
 
     def start_sync_tags(self, filters: dict | None = None, limit: int = 0) -> tuple[bool, str]:
         with self.lock:
@@ -945,6 +980,12 @@ class PhotoManager:
         return True, "已开始同步写真标签"
 
     def _tag_sync_one(self, set_id: int) -> None:
+        try:
+            self._tag_sync_one_body(set_id)
+        finally:
+            self.db.close_thread_read_conn()
+
+    def _tag_sync_one_body(self, set_id: int) -> None:
         if self.tag_stop.is_set():
             raise XiurenError("标签同步已停止")
         row = self.store.get_set(set_id)
@@ -1008,14 +1049,16 @@ class PhotoManager:
                 job["updated_at"] = now_str()
             done_total = 0
             batch_size = max(workers * 4, 16)
-            for start in range(0, total, batch_size):
-                if self.tag_stop.is_set():
-                    raise XiurenError("标签同步已停止")
-                batch = ids[start:start + batch_size]
-                with ThreadPoolExecutor(
-                    max_workers=max(1, min(workers, len(batch))),
-                    thread_name_prefix="photo-tag",
-                ) as pool:
+            # P0：标签同步整轮复用一个线程池；worker 每本结束会关掉只读连接。
+            pool = ThreadPoolExecutor(
+                max_workers=max(1, workers),
+                thread_name_prefix="photo-tag",
+            )
+            try:
+                for start in range(0, total, batch_size):
+                    if self.tag_stop.is_set():
+                        raise XiurenError("标签同步已停止")
+                    batch = ids[start:start + batch_size]
                     futures = {pool.submit(self._tag_sync_one, set_id): set_id for set_id in batch}
                     for future in as_completed(futures):
                         if self.tag_stop.is_set():
@@ -1041,6 +1084,8 @@ class PhotoManager:
                             job["sub_done"] = done_total
                             job["current"] = f"同步标签 {done_total}/{total}"
                             job["updated_at"] = now_str()
+            finally:
+                pool.shutdown(wait=not self.tag_stop.is_set(), cancel_futures=True)
             with self.lock:
                 failed = int(job.get("failed") or 0)
                 done = int(job.get("done") or 0)
@@ -1553,6 +1598,11 @@ class PhotoManager:
                             )
                         except Exception as exc:  # noqa: BLE001
                             logger.warning("回写过期套图合并状态失败 id=%s: %s", set_id, exc)
+                        # 过期分支也必须归还 merge_active，否则该套图会永远被
+                        # 「已在合并中」挡住，无法重新采集/合并（只能重启进程）。
+                        with self.lock:
+                            self.merge_active.discard(set_id)
+                            job["active"] = len(futures)
                         continue
                     try:
                         future.result()
@@ -1583,6 +1633,10 @@ class PhotoManager:
             # B11：立刻打上取消标志，残留任务结果按作废处理。
             cancelled.set()
             with self.lock:
+                # 停机/取消时 futures 里还没被消费的任务不会再走上面的 discard，
+                # 这里统一清掉，避免 merge_active 泄漏导致套图永久卡死。
+                for _sid in list(futures.values()):
+                    self.merge_active.discard(_sid)
                 if self.merge_worker is threading.current_thread():
                     self.merge_worker = None
                 if stopped_early and self.merge_queue:
@@ -1719,7 +1773,8 @@ class PhotoManager:
 
                 CBZ 不需要 PDF 那套「按 A4 版心 + 目标 DPI 重排」的逻辑，阅读器
                 自己会缩放。省掉解码+缩放+JPEG 重编码，画质零损失，一本 127 页
-                从分钟级降到秒级，而且不再占重型闸门名额。
+                从分钟级降到秒级。仍要占全局重型闸门名额：按需压缩/兜底转码
+                仍是 Pillow CPU 活，必须和转码、ASR 一起排队。
                 """
                 transcode = None
                 if self.settings.get_bool("photo_cbz_transcode", True, group="photo"):
@@ -1731,6 +1786,8 @@ class PhotoManager:
                     ordered, tmp, title=detail["title"], progress=on_progress,
                     transcode=transcode, shrink=shrink,
                     max_workers=self.settings.get_int("photo_pdf_workers", 4, group="photo"),
+                    cancel=lambda: self._merge_cancelled.is_set()
+                    or self._merge_epoch != epoch,
                 )
 
             writer = _write_raw
@@ -1743,7 +1800,14 @@ class PhotoManager:
             # pid，同进程两个线程会写到同一路径，互相截断）。
             tmp_target = target.parent / (target.name + f".tmp-{set_id}")
             try:
-                result = writer(tmp_target, _progress)
+                try:
+                    result = writer(tmp_target, _progress)
+                except Exception:
+                    # 等重型闸门时被 stop_merge/shutdown 取消，统一转成「已停止」，
+                    # 不能让合并 worker 把这次取消记成失败。
+                    if self._merge_epoch != epoch or self._merge_cancelled.is_set():
+                        raise XiurenError("已停止")
+                    raise
                 pages = cbz_page_count(tmp_target)
                 if pages != len(ordered):
                     raise XiurenError(f"CBZ 页数校验失败：{pages} != {len(ordered)}")
@@ -1751,12 +1815,6 @@ class PhotoManager:
             except Exception:
                 tmp_target.unlink(missing_ok=True)
                 raise
-            old = str(row.get("pdf_path") or "")
-            if old and Path(old) != target and Path(old).is_file():
-                try:
-                    Path(old).unlink()
-                except OSError:
-                    logger.warning("删除旧合并文件失败 path=%s", old)
             keep = self.settings.get_bool("photo_keep_images", False, group="photo")
             if keep:
                 keep_dir = target.parent / f"{target.stem}_images"
@@ -1783,6 +1841,14 @@ class PhotoManager:
             )
             logger.info("写真合并完成 id=%s title=%s pages=%d missing=%d cbz=%s size=%d",
                         set_id, detail["title"], pages, missing, target, result["size"])
+            # 旧成品在库已指向新文件之后再删：万一上面写库失败，库仍指向旧的、
+            # 仍然存在的文件，不会出现「库指向已删文件」。
+            old = str(row.get("pdf_path") or "")
+            if old and Path(old) != target and Path(old).is_file():
+                try:
+                    Path(old).unlink()
+                except OSError:
+                    logger.warning("删除旧合并文件失败 path=%s", old)
             return str(target)
         finally:
             with self.lock:
@@ -1838,12 +1904,13 @@ class PhotoManager:
         logger.warning("写真封面不可用 id=%s", set_id)
 
     def stop_collect(self) -> None:
-        # F04：停止要能停掉正在采集/合并的任务——代次 +1 后，在跑的
-        # _collect_one/_merge_one 在下一个检查点中断，worker 循环也不再取新任务。
+        # F04：停止只作用于「采集」这一条链路。以前这里顺手把 _merge_epoch
+        # 也 +1、清空 merge_queue，用户点「停止采集」会把正在写 CBZ 的那本
+        # 一起打断（.part 被清、状态回 partial，CPU/IO 白做）。合并有独立的
+        # stop_merge()；停机时由 shutdown_background_services() 两个都调。
         # force 标记在停止时清理，下次采集不再误用旧的强制语义。
         with self.lock:
             self._collect_epoch += 1
-            self._merge_epoch += 1
             self.force_ids.clear()
             for set_id in self.queue:
                 try:
@@ -1851,13 +1918,6 @@ class PhotoManager:
                 except Exception:
                     logger.exception("停止写真队列时更新下载状态失败 id=%s", set_id)
             self.queue.clear()
-            # 未开始合并的套图退回“部分合成”，避免状态永远停在 merging。
-            for set_id in self.merge_queue:
-                try:
-                    self.store.update_set(set_id, state="partial", error="已停止，等待重新合并")
-                except Exception:
-                    logger.exception("停止写真队列时更新状态失败 id=%s", set_id)
-            self.merge_queue.clear()
             job = self.collect_job
             if job.get("state") == "running" and int(job.get("active") or 0) > 0:
                 job["stopping"] = True
@@ -1867,7 +1927,19 @@ class PhotoManager:
                 job["finished_at"] = now_str()
                 job["updated_at"] = now_str()
                 job["stopping"] = True
-                job["message"] = "已停止写真队列"
+                job["message"] = "已停止写真采集队列（合并任务继续）"
+            # 合并任务状态不在这里改：它可能还在正常写 CBZ，不能被误标 canceled。
+
+    def stop_merge(self) -> None:
+        """只停合并链路：在跑的 _merge_one 在下一个检查点退出，队列退回 partial。"""
+        with self.lock:
+            self._merge_epoch += 1
+            for set_id in self.merge_queue:
+                try:
+                    self.store.update_set(set_id, state="partial", error="已停止，等待重新合并")
+                except Exception:
+                    logger.exception("停止写真合并队列时更新状态失败 id=%s", set_id)
+            self.merge_queue.clear()
             merge_job = self.merge_job
             if merge_job.get("state") == "running":
                 if int(merge_job.get("active") or 0) > 0:

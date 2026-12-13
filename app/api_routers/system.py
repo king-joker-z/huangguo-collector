@@ -69,6 +69,10 @@ def _photos():
     return _api().photos
 
 
+def _comics():
+    return getattr(_api(), "comics", None)
+
+
 def _jobs():
     return _api().jobs
 
@@ -191,6 +195,8 @@ def stats(group: str = "", groups: int = 1):
     data["subtitles"] = _subtitles().status()
     # 短剧/影视页不需要写真统计；只有写真分区和导航概览才读 photo_sets。
     data["photos"] = _photos().photo_stats(ttl=30) if group in ("", "photo") else {}
+    comics = _comics()
+    data["comics"] = comics.store.stats() if comics is not None and group in ("", "comic") else {}
     return ok(**data)
 
 
@@ -204,6 +210,10 @@ def overview():
     data.setdefault("by_group", {})["photo"] = int(photo_stats.get("total") or 0)
     data.setdefault("by_module", {})["xr"] = int(photo_stats.get("total") or 0)
     data["photos"] = photo_stats
+    comic_stats = _comics().store.stats() if _comics() is not None else {}
+    data.setdefault("by_group", {})["comic"] = int(comic_stats.get("total") or 0)
+    data.setdefault("by_module", {})["wnacg"] = int(comic_stats.get("total") or 0)
+    data["comics"] = comic_stats
     return ok(**data)
 
 

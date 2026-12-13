@@ -57,17 +57,19 @@ def format_datetime(value: datetime | None) -> str:
 
 
 class Scheduler:
-    def __init__(self, db: Database, settings: Settings, scan: ScanManager, photos=None) -> None:
+    def __init__(self, db: Database, settings: Settings, scan: ScanManager, photos=None,
+                 comics=None) -> None:
         self.db = db
         self.settings = settings
         self.scan = scan
         self.photos = photos
+        self.comics = comics
         self.stop_event = threading.Event()
         self.lock = threading.RLock()
         self.thread: threading.Thread | None = None
         self.active_schedule_id: int | None = None
         # C03/C04：按任务 ID 跟踪正在执行的定时/手动任务，不再只有一个
-        # active_schedule_id 槽位。值：{"kind": "scan"|"photo",
+        # active_schedule_id 槽位。值：{"kind": "scan"|"photo"|"comic",
         # "run_id": int|None, "photo_started_at": str|None, "manual": bool}
         self._tracked: dict[int, dict] = {}
         # C05：备份状态（成功/失败、连续失败次数），供任务中心读取。
@@ -79,6 +81,10 @@ class Scheduler:
     @staticmethod
     def _photo_schedule(schedule: dict) -> bool:
         return [str(m) for m in (schedule.get("modules") or [])] == ["xr"]
+
+    @staticmethod
+    def _comic_schedule(schedule: dict) -> bool:
+        return [str(m) for m in (schedule.get("modules") or [])] == ["wnacg"]
 
     # ------------------------------------------------------- C06：写真完成判定
     @staticmethod
@@ -143,6 +149,64 @@ class Scheduler:
                 messages.append(message)
         if worst == "done":
             return False, "done", self.photos.schedule_message() or "写真定时任务完成"
+        return False, worst, "；".join(messages)
+
+    @staticmethod
+    def _comic_job_outcome(name: str, job: dict) -> tuple[str, str] | None:
+        state = str(job.get("state") or "")
+        if state in ("running", "idle", ""):
+            return None
+        if state == "canceled":
+            return "partial", job.get("message") or f"漫画{name}已停止"
+        if state == "error":
+            errors = job.get("errors") or []
+            return "error", (errors[-1] if errors else job.get("message") or f"漫画{name}失败")
+        if state not in ("done", "partial"):
+            return "error", job.get("message") or f"漫画{name}状态异常：{state}"
+        failed = int(job.get("failed") or 0)
+        done = int(job.get("done") or 0)
+        errors = job.get("errors") or []
+        if failed:
+            message = f"漫画{name}：成功 {done}，失败 {failed}"
+            if errors:
+                message += f"（{errors[-1][:120]}）"
+            return ("error" if done == 0 else "partial"), message
+        if errors:
+            if name == "扫描":
+                found = int(job.get("found") or 0)
+                new = int(job.get("new_count") or job.get("new") or 0)
+                if found == 0 and new == 0:
+                    return "error", f"漫画{name}全部页面失败：{errors[-1][:160]}"
+                return "partial", f"漫画{name}部分页面失败：{errors[-1][:160]}"
+            return ("error" if done == 0 else "partial"), (
+                f"漫画{name}部分失败：{errors[-1][:160]}"
+            )
+        return "done", job.get("message") or f"漫画{name}完成"
+
+    def _comic_status(self) -> tuple[bool, str, str]:
+        if not self.comics:
+            return False, "idle", "漫画模块未启用"
+        try:
+            status = self.comics.status()
+        except Exception as exc:
+            return False, "error", f"读取漫画状态失败：{exc}"
+        if self.comics.busy():
+            return True, "running", self.comics.schedule_message() or "漫画任务执行中"
+        worst = "done"
+        messages: list[str] = []
+        for key, name in (("scan", "扫描"), ("collect", "采集"), ("merge", "合并")):
+            outcome = self._comic_job_outcome(name, status.get(key) or {})
+            if outcome is None:
+                continue
+            state, message = outcome
+            if state == "error":
+                worst = "error"
+                messages.append(message)
+            elif state == "partial" and worst != "error":
+                worst = "partial"
+                messages.append(message)
+        if worst == "done":
+            return False, "done", "漫画定时任务完成"
         return False, worst, "；".join(messages)
 
     def status(self) -> dict:
@@ -316,6 +380,27 @@ class Scheduler:
                     last_message=message or "写真定时任务完成",
                 )
                 self._untrack(schedule_id)
+            elif kind == "comic":
+                if not self.comics:
+                    self._untrack(schedule_id)
+                    continue
+                busy, state, message = self._comic_status()
+                if busy:
+                    continue
+                started_at = info.get("photo_started_at") or ""
+                try:
+                    current_started = ((self.comics.status().get("scan") or {}).get("started_at") or "")
+                except Exception:
+                    current_started = ""
+                if started_at and current_started and current_started != started_at:
+                    self._untrack(schedule_id)
+                    continue
+                self.db.update_schedule(
+                    schedule_id,
+                    last_status=state,
+                    last_message=message or "漫画定时任务完成",
+                )
+                self._untrack(schedule_id)
             else:
                 run_id = info.get("run_id")
                 run = self.db.get_scan_run(int(run_id)) if run_id else None
@@ -356,6 +441,7 @@ class Scheduler:
         # C02：扫描与写真是两条独立链路，互斥只按各自资源判断。
         scan_busy = bool(self.scan and self.scan.status().get("state") == "running")
         photo_busy = bool(self.photos and self.photos.busy())
+        comic_busy = bool(self.comics and self.comics.busy())
         for schedule in schedules:
             if not schedule.get("enabled"):
                 continue
@@ -363,10 +449,14 @@ class Scheduler:
             if due is None or due > now:
                 continue
             is_photo = self._photo_schedule(schedule)
+            is_comic = self._comic_schedule(schedule)
             if is_photo and photo_busy:
                 self._skip_schedule(schedule, now, "写真任务正在执行，顺延到下一次")
                 continue
-            if not is_photo and scan_busy:
+            if is_comic and comic_busy:
+                self._skip_schedule(schedule, now, "漫画任务正在执行，顺延到下一次")
+                continue
+            if not is_photo and not is_comic and scan_busy:
                 self._skip_schedule(schedule, now, "已有扫描任务在执行，顺延到下一次")
                 continue
             try:
@@ -374,7 +464,8 @@ class Scheduler:
             except Exception as exc:
                 logger.exception("定时任务启动失败 id=%s", schedule.get("id"))
                 started, message = False, f"启动异常：{exc}"
-                kind, run_id, photo_started_at = ("photo" if is_photo else "scan"), None, None
+                kind = "photo" if is_photo else ("comic" if is_comic else "scan")
+                run_id, photo_started_at = None, None
             if not started:
                 # C01：启动失败也要推进其下次执行时间并继续处理后面的到期任务，
                 # 绝不直接 return 堵住队尾。
@@ -400,28 +491,52 @@ class Scheduler:
                 last_status="running",
                 last_message=(
                     "写真定时任务已启动（只扫最新页，自动入队采集）"
-                    if is_photo else "定时任务已启动（已全量过的模块只扫最新页）"
+                    if is_photo else (
+                        "漫画定时任务已启动（首次全量，完成后只扫前三页）"
+                        if is_comic else "定时任务已启动（已全量过的模块只扫最新页）"
+                    )
                 ),
             )
             self._track(int(schedule["id"]), {
                 "kind": kind, "run_id": run_id,
                 "photo_started_at": photo_started_at, "manual": False,
             })
-            return
+            # 启动成功后继续处理同一 tick 里其它已到期任务（不能让 return 把它们
+            # 全挡到下一次）；同类资源已占用，后面的同类任务走 defer 稍后重试。
+            if is_photo:
+                photo_busy = True
+            elif is_comic:
+                comic_busy = True
+            else:
+                scan_busy = True
+            continue
 
     def _skip_schedule(self, schedule: dict, now: datetime, message: str) -> None:
-        target = next_run_at(
-            schedule["time"], schedule.get("weekdays") or [], now + timedelta(minutes=1)
-        )
+        # 资源被占用时不要顺延到「下一次计划时间」（每日任务就是次日，会导致
+        # 同刻的第二个任务永远轮不到）。改成 10 分钟后重试，等前一个跑完补跑。
+        target = now + timedelta(minutes=10)
         self.db.update_schedule(
             schedule["id"],
             next_run_at=format_datetime(target),
             last_status="跳过",
-            last_message=message,
+            last_message=f"{message}（10 分钟后重试）",
         )
 
     def _start_schedule(self, schedule: dict) -> tuple[bool, str, str, int | None, str | None]:
-        """启动一次到期任务。返回 (started, message, kind, run_id, photo_started_at)。"""
+        """启动一次到期任务。返回 (started, message, kind, run_id, task_started_at)。"""
+        if self._comic_schedule(schedule):
+            if not self.comics:
+                return False, "漫画模块未启用", "comic", None, None
+            started, message = self.comics.start_scan(
+                categories=[], mode="auto", auto_collect=True,
+            )
+            task_started_at = None
+            if started:
+                try:
+                    task_started_at = (self.comics.status().get("scan") or {}).get("started_at") or ""
+                except Exception:
+                    task_started_at = ""
+            return started, message, "comic", None, task_started_at
         if self._photo_schedule(schedule):
             if not self.photos:
                 return False, "写真模块未启用", "photo", None, None
@@ -470,6 +585,19 @@ class Scheduler:
             if started:
                 try:
                     photo_started_at = (self.photos.status().get("scan") or {}).get("started_at") or ""
+                except Exception:
+                    photo_started_at = ""
+        elif self._comic_schedule(schedule):
+            if not self.comics:
+                return False, "漫画模块未启用"
+            started, message = self.comics.start_scan(
+                categories=[], mode="auto", auto_collect=True,
+            )
+            success_message = "手动执行漫画定时任务"
+            kind, run_id, photo_started_at = "comic", None, None
+            if started:
+                try:
+                    photo_started_at = (self.comics.status().get("scan") or {}).get("started_at") or ""
                 except Exception:
                     photo_started_at = ""
         else:

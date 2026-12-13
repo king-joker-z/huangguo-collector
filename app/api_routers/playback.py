@@ -25,7 +25,10 @@ def _api():
 def watch(drama_id: int, ep: int, quality: str = ""):
     try:
         return _api().hls.manifest_response(drama_id, ep, quality=quality)
-    except (ScrapeError, Exception) as exc:
+    except ScrapeError as exc:
+        # 只有抓取类错误转成可播放器识别的 502 m3u8；其它异常交给全局处理，
+        # 不再被 `except Exception` 吞成「播放失败」，便于定位真实问题。
+        logger.warning("播放代理失败 drama=%s ep=%s: %s", drama_id, ep, exc)
         return Response(status_code=502, content=f"# playback error: {exc}\n",
                         media_type="application/vnd.apple.mpegurl")
 

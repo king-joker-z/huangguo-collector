@@ -27,6 +27,7 @@ from bs4 import BeautifulSoup
 from PIL import Image
 
 from ..config import USER_AGENT
+from ..ratelimit import host_of, wait as rate_wait
 
 try:  # 正常安装依赖时走浏览器指纹；缺失时退回 requests（可能被 Cloudflare 拦）
     from curl_cffi import requests as cffi_requests
@@ -126,6 +127,7 @@ class DanryokuHttp:
         delay = 0.0
         if self.settings:
             delay = self.settings.get_float("request_delay", 0.15)
+        throttle = kwargs.pop("throttle", True)
         headers = dict(kwargs.pop("headers", {}) or {})
         cookie = self._cookie()
         if cookie:
@@ -133,8 +135,9 @@ class DanryokuHttp:
         session = self._thread_session()
         last_error: Exception | None = None
         for attempt in range(3):
-            if delay > 0 and attempt == 0:
-                time.sleep(min(delay, 1.0))
+            if attempt == 0 and throttle:
+                # P2：按 host 全局限速；保留原来的 1 秒封顶，避免单站间隔过大。
+                rate_wait(host_of(url), min(delay, 1.0))
             try:
                 response = session.request(
                     method, _abs(url), headers=headers or None, timeout=(10, timeout),
@@ -185,15 +188,45 @@ class DanryokuHttp:
 
     def get_bytes(self, url: str, timeout: int = 30) -> tuple[bytes, str]:
         response = self.request(
-            "GET", url, timeout=timeout,
+            "GET", url, timeout=timeout, stream=True, throttle=False,
             headers={"Accept": "image/avif,image/webp,image/*,*/*;q=0.8", "Referer": BASE + "/"},
         )
-        content = response.content or b""
-        if len(content) > 40 * 1024 * 1024:
-            raise DanryokuError("图片超过 40MB，已中止")
+        try:
+            content_type = response.headers.get("Content-Type", "")
+            try:
+                expected = int(response.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                expected = 0
+            if expected > 40 * 1024 * 1024:
+                raise DanryokuError("图片超过 40MB，已中止")
+            limit = 40 * 1024 * 1024
+            # 流式读取，超过 40MB 立刻中止：以前先 response.content 整包读进内存
+            # 再判断大小，限制形同虚设，异常大响应会直接吃爆内存。
+            if hasattr(response, "iter_content"):
+                chunks = []
+                total = 0
+                for chunk in response.iter_content(64 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > limit:
+                        raise DanryokuError("图片超过 40MB，已中止")
+                    chunks.append(chunk)
+                content = b"".join(chunks)
+            else:
+                content = response.content or b""
+                if len(content) > limit:
+                    raise DanryokuError("图片超过 40MB，已中止")
+        finally:
+            closer = getattr(response, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
         if not content:
             raise DanryokuError(f"图片为空：{url}")
-        return content, response.headers.get("Content-Type", "")
+        return content, content_type
 
 
 class DanryokuPhotoScraper:

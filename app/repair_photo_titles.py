@@ -244,7 +244,19 @@ def _rename_pdf(set_id: int, old_raw: str, new_title: str, dry_run: bool = False
                 return old_raw, False, "same_file"
         except OSError:
             pass
-        new_path = old_path.with_name(f"{_safe_name(new_title, 100)} [{set_id}]{suffix}")
+        # 兜底名也要查重：POSIX 的 Path.rename 会静默覆盖已存在文件，
+        # 若 [id] 名也被占用就继续加序号，绝不覆盖别人的成品。
+        stem = _safe_name(new_title, 100)
+        new_path = old_path.with_name(f"{stem} [{set_id}]{suffix}")
+        counter = 2
+        while new_path.exists():
+            try:
+                if new_path.samefile(old_path):
+                    return old_raw, False, "same_file"
+            except OSError:
+                pass
+            new_path = old_path.with_name(f"{stem} [{set_id}-{counter}]{suffix}")
+            counter += 1
 
     if dry_run:
         return str(new_path), True, "would_rename"

@@ -13,7 +13,10 @@ import logging
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Callable
 from xml.sax.saxutils import escape
+
+from .heavy import heavy_slot
 
 logger = logging.getLogger(__name__)
 
@@ -79,15 +82,35 @@ def _verify_cbz(path: Path, expected_pages: int) -> None:
             raise ValueError("CBZ 里有损坏的条目")
 
 
-def comic_info_xml(title: str, pages: int, series: str = "") -> bytes:
+def comic_info_xml(title: str, pages: int, series: str = "",
+                  meta: dict | None = None) -> bytes:
     name = escape(str(title or "").strip())
     series_name = escape(str(series or title or "").strip())
+    extra = ""
+    meta = meta or {}
+    writer = escape(str(meta.get("writer") or "").strip())
+    summary = escape(str(meta.get("summary") or "").strip())
+    tags = meta.get("tags") or []
+    if isinstance(tags, list):
+        genre = escape(", ".join(str(tag).strip() for tag in tags if str(tag).strip()))
+    else:
+        genre = escape(str(tags).strip())
+    web = escape(str(meta.get("web") or "").strip())
+    if writer:
+        extra += f"  <Writer>{writer}</Writer>\n"
+    if summary:
+        extra += f"  <Summary>{summary}</Summary>\n"
+    if genre:
+        extra += f"  <Genre>{genre}</Genre>\n"
+    if web:
+        extra += f"  <Web>{web}</Web>\n"
     body = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
         '<ComicInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
         'xmlns:xsd="http://www.w3.org/2001/XMLSchema">\n'
         f"  <Title>{name}</Title>\n"
         f"  <Series>{series_name}</Series>\n"
+        f"{extra}"
         f"  <PageCount>{int(pages)}</PageCount>\n"
         "  <LanguageISO>zh</LanguageISO>\n"
         "  <Manga>No</Manga>\n"
@@ -119,7 +142,9 @@ def write_cbz(entries: list[tuple[str, bytes]], out_path: str | Path, title: str
 
 def write_cbz_from_files(files: list[str | Path], out_path: str | Path, title: str = "",
                          progress=None, transcode=None, shrink=None,
-                         max_workers: int = 1) -> dict:
+                         max_workers: int = 1,
+                         cancel: Callable[[], bool] | None = None,
+                         meta: dict | None = None) -> dict:
     """把下载到的原始图片直接打进 CBZ：不缩放、不改 DPI、不重新编码。
 
     CBZ 本来就是「一堆图片装进 zip」，阅读器自己负责缩放和翻页，没有 PDF
@@ -171,31 +196,35 @@ def write_cbz_from_files(files: list[str | Path], out_path: str | Path, title: s
     written = 0
     temp = out.with_suffix(out.suffix + ".part")
     try:
-        with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
-            for start in range(0, total, chunk_size):
-                chunk = files[start:start + chunk_size]
-                if workers > 1 and len(chunk) > 1:
-                    with ThreadPoolExecutor(
-                        max_workers=min(workers, len(chunk)),
-                        thread_name_prefix="cbz-page",
-                    ) as pool:
-                        prepared = list(pool.map(prepare, chunk))
-                else:
-                    prepared = [prepare(path) for path in chunk]
-                for offset, (path, (ext, data)) in enumerate(zip(chunk, prepared)):
-                    index = start + offset + 1
-                    name = page_name(index, total, ext)
-                    if data is None:
-                        # zf.write 是流式拷贝，不会把整本图读进内存。
-                        zf.write(path, arcname=name, compress_type=zipfile.ZIP_STORED)
+        # P2：CBZ 的缩放/兜底转码是纯 Pillow CPU 活，必须和下载转码、字幕
+        # ASR 共用全局重型闸门，否则「闸门只限 2 个」时写真还能再开 2 本 ×
+        # 每本 8 个页线程，低配 NAS 会互相拖慢。等待期间支持取消（stop_merge）。
+        with heavy_slot(cancel=cancel):
+            with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+                for start in range(0, total, chunk_size):
+                    chunk = files[start:start + chunk_size]
+                    if workers > 1 and len(chunk) > 1:
+                        with ThreadPoolExecutor(
+                            max_workers=min(workers, len(chunk)),
+                            thread_name_prefix="cbz-page",
+                        ) as pool:
+                            prepared = list(pool.map(prepare, chunk))
                     else:
-                        zf.writestr(name, data, compress_type=zipfile.ZIP_STORED)
-                    written += 1
-                    if progress is not None:
-                        progress(written, total)
-            zf.writestr(COMIC_INFO, comic_info_xml(title or out.stem, written),
-                        compress_type=zipfile.ZIP_DEFLATED)
-        _verify_cbz(temp, written)
+                        prepared = [prepare(path) for path in chunk]
+                    for offset, (path, (ext, data)) in enumerate(zip(chunk, prepared)):
+                        index = start + offset + 1
+                        name = page_name(index, total, ext)
+                        if data is None:
+                            # zf.write 是流式拷贝，不会把整本图读进内存。
+                            zf.write(path, arcname=name, compress_type=zipfile.ZIP_STORED)
+                        else:
+                            zf.writestr(name, data, compress_type=zipfile.ZIP_STORED)
+                        written += 1
+                        if progress is not None:
+                            progress(written, total)
+                zf.writestr(COMIC_INFO, comic_info_xml(title or out.stem, written, meta=meta),
+                            compress_type=zipfile.ZIP_DEFLATED)
+            _verify_cbz(temp, written)
         temp.replace(out)
     except Exception:
         temp.unlink(missing_ok=True)

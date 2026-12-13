@@ -194,6 +194,17 @@ class JobManager:
         row = self.db.get_drama(drama_id)
         if not row:
             raise KeyError("剧集不存在")
+        # 同一剧已在排队/重采时直接复用那条任务，避免双击/多标签并发重采同一剧
+        # （会重复抓详情、重复写封面文件产生竞态）。
+        existing = self.db.query_one(
+            "SELECT id FROM maint_jobs WHERE kind='recollect' AND drama_id=? "
+            "AND state IN ('queued','running') ORDER BY id DESC LIMIT 1",
+            (int(drama_id),),
+        )
+        if existing:
+            job = self.get(int(existing["id"]))
+            if job:
+                return job
         job = self._new("recollect", str(row["title"] or f"剧集 {drama_id}"), drama_id)
         self.pool.submit(self._run_recollect, int(job["id"]), int(drama_id), bool(force))
         return job

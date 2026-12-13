@@ -196,7 +196,13 @@ def photo_collect(payload: dict = Body(default={})):
 @router.post("/photos/collect/stop")
 def photo_collect_stop():
     _photos().stop_collect()
-    return ok(message="已停止写真队列，当前这一本会完成")
+    return ok(message="已停止写真采集队列，正在合并的 CBZ 会继续完成")
+
+
+@router.post("/photos/merge/stop")
+def photo_merge_stop():
+    _photos().stop_merge()
+    return ok(message="已停止写真合并队列，正在合并的这一本会收尾")
 
 
 @router.get("/photos")

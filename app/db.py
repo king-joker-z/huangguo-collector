@@ -450,41 +450,77 @@ class _ReadConnRegistry:
     ``db.conn.close()`` 之后立刻删临时目录，而建过只读连接的线程（例如
     统计刷新线程）可能早已跑完、连接还挂在 registry 里，Windows 下就会
     因为文件占用删不掉。所以统一登记，主连接 close 时一并关掉。
+
+    P0 修复：登记簿加上限并做 LRU 淘汰。临时线程池（扫描/详情/标签）每次
+    换一批线程都会新建连接，如果只登记不回收，十几万本的大库会累积上万条
+    SQLite 连接，先把 NAS 的 fd 上限打爆。淘汰时只关「当前没人用」的连接；
+    被淘汰线程下次查询发现锁已不在登记簿，会重建连接（见 ``_read_conn``）。
     """
 
-    def __init__(self) -> None:
+    MAX_CONNS = 128
+
+    def __init__(self, max_conns: int = MAX_CONNS) -> None:
         self._lock = threading.Lock()
-        # 连接与它自己的互斥锁成对登记：close_all 必须等「别的线程正在这条
+        # 连接 -> [互斥锁, 最近使用时间]。close_all 必须等「别的线程正在这条
         # 连接上跑的语句」结束再关，否则边执行边 close 在 Windows 上会直接
         # 把进程打成 STATUS_ACCESS_VIOLATION（实测统计刷新线程撞上关闭）。
-        self._conns: dict[sqlite3.Connection, threading.Lock] = {}
+        self._conns: dict[sqlite3.Connection, list] = {}
+        self._max_conns = max(0, int(max_conns or 0))
         self._closed = False
 
     @property
     def closed(self) -> bool:
         return self._closed
 
-    def add(self, conn: sqlite3.Connection) -> bool:
-        """登记新连接；登记簿已关闭时返回 False（调用方负责关掉这条连接）。"""
+    def add(self, conn: sqlite3.Connection) -> tuple[bool, sqlite3.Connection | None]:
+        """登记新连接，返回 ``(是否登记成功, 被淘汰的连接)``。
+
+        登记失败时调用方负责关掉这条连接。被淘汰的连接已经移出登记簿，
+        调用方可以在锁外安全关闭。
+        """
+        evicted: sqlite3.Connection | None = None
         with self._lock:
             if self._closed:
-                return False
-            self._conns[conn] = threading.Lock()
-            return True
+                return False, None
+            if self._max_conns and len(self._conns) >= self._max_conns:
+                # 按最近使用时间从旧到新找一条空闲连接。拿不到锁说明正在查询，
+                # 跳过它换下一条，不能把正在跑的连接关掉。
+                for candidate, entry in sorted(
+                    self._conns.items(), key=lambda item: item[1][1]
+                ):
+                    clock = entry[0]
+                    if not clock.acquire(blocking=False):
+                        continue
+                    try:
+                        self._conns.pop(candidate, None)
+                        evicted = candidate
+                    finally:
+                        clock.release()
+                    break
+                if evicted is None:
+                    # 全都在忙：拒绝新连接，调用方回退主连接，宁可慢也不无限涨。
+                    return False, None
+            self._conns[conn] = [threading.Lock(), time.monotonic()]
+            return True, evicted
 
     def lock_for(self, conn: sqlite3.Connection) -> threading.Lock | None:
-        """取这条连接的互斥锁（执行语句时必须持有）。"""
+        """取这条连接的互斥锁（执行语句时必须持有），同时刷新 LRU 时间。"""
         with self._lock:
-            return self._conns.get(conn)
+            entry = self._conns.get(conn)
+            if entry is None:
+                return None
+            entry[1] = time.monotonic()
+            return entry[0]
 
-    def forget(self, conn: sqlite3.Connection) -> None:
+    def forget(self, conn: sqlite3.Connection) -> threading.Lock | None:
         with self._lock:
-            self._conns.pop(conn, None)
+            entry = self._conns.pop(conn, None)
+            return entry[0] if entry else None
 
     def close_all(self) -> None:
         with self._lock:
             self._closed = True
-            items = list(self._conns.items())
+            items = [(conn, entry[0]) for conn, entry in self._conns.items()]
             self._conns.clear()
         for conn, conn_lock in items:
             # 拿不到锁说明有语句正在跑：宁可不关（交给 GC）也不能并发 close。
@@ -1037,7 +1073,18 @@ class Database:
             return None
         conn = getattr(self._read_local, "conn", None)
         if conn is not None:
-            return conn
+            conn_lock = self._read_registry.lock_for(conn)
+            if conn_lock is not None:
+                self._read_local.lock = conn_lock
+                return conn
+            # 两条路径会走到这里：线程结束前主动 close；或 registry 满 128 条
+            # 被 LRU 淘汰。旧句柄已经不在登记簿，关掉重建，绝不能继续用。
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._read_local.conn = None
+            self._read_local.lock = None
         try:
             conn = sqlite3.connect(self._read_uri, uri=True, timeout=5,
                                    check_same_thread=False)
@@ -1052,7 +1099,13 @@ class Database:
             logger.warning("只读连接不可用，读操作全部回退主连接：%s", exc)
             self._read_uri = None
             return None
-        if not self._read_registry.add(conn):
+        registered, evicted = self._read_registry.add(conn)
+        if evicted is not None:
+            try:
+                evicted.close()
+            except Exception:
+                pass
+        if not registered:
             try:
                 conn.close()
             except Exception:
@@ -1061,6 +1114,33 @@ class Database:
         self._read_local.conn = conn
         self._read_local.lock = self._read_registry.lock_for(conn)
         return conn
+
+    def close_thread_read_conn(self) -> None:
+        """关闭当前线程的只读连接（线程池 worker 退出前调用，防登记簿膨胀）。
+
+        注意只关只读连接，不动主连接；线程下次再查询会重新懒建一条。
+        """
+        conn = getattr(self._read_local, "conn", None)
+        if conn is None:
+            return
+        self._read_local.conn = None
+        self._read_local.lock = None
+        conn_lock = self._read_registry.forget(conn)
+        if conn_lock is None:
+            # 已被 LRU 淘汰/登记簿关闭：句柄可能已关，直接再关一次是幂等的。
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        if conn_lock.acquire(timeout=2.0):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            finally:
+                conn_lock.release()
+        # 拿不到锁说明有语句在跑（同线程通常不会发生）：交给 GC，不并发 close。
 
     def _readonly_sql_ok(self, sql: str) -> bool:
         """C1：判断这条读能否走只读连接（不能判准就一律回退主连接）。
@@ -3506,10 +3586,11 @@ class Database:
             # 抽查前 500 部有已下载文件的剧；对账会失效统计缓存，下面按 ttl=0 重算。
             self.reconcile_episode_files(limit=500)
             ttl = 0
-        # 写真分区只有 photo_* 表，没有剧集；不要为了零行去扫 6 万条 dramas。
-        if group == "photo":
+        # 写真分区只有 photo_* 表，漫画分区只有 comic_* 表；不要为了零行去扫
+        # 6 万条 dramas。
+        if group in ("photo", "comic"):
             return {
-                "total": 0, "group": "photo", "by_module": {}, "by_group": {},
+                "total": 0, "group": group, "by_module": {}, "by_group": {},
                 "by_source": {}, "duplicates": 0, "cross_listed": 0,
                 "status": {"all": 0, "downloading": 0, "done": 0, "partial": 0,
                            "none": 0, "update": 0, "favorite": 0, "subscribed": 0},

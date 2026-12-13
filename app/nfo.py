@@ -114,6 +114,9 @@ def _folder_uniqueids(folder: Path) -> set[str]:
 _FOLDER_CONFLICT_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}
 _FOLDER_CONFLICT_TTL = 60.0
 _FOLDER_CONFLICT_LOCK = threading.Lock()
+# 失效代次：某线程在锁外查完磁盘准备写缓存期间，别处可能已 invalidate，
+# 用一个全局代次判断「计算期间有没有被失效」，避免把过期结果写回缓存。
+_FOLDER_CONFLICT_GEN = 0
 
 
 def _invalidate_folder_conflict(folder: Path) -> None:
@@ -123,8 +126,10 @@ def _invalidate_folder_conflict(folder: Path) -> None:
     （如下载前算路径、写 NFO、补图扫描）只做一次文件系统检查；一旦本进程
     往该目录写了东西，旧判定就失效，下次重新到磁盘上确认。
     """
+    global _FOLDER_CONFLICT_GEN
     key = os.path.normcase(os.path.normpath(str(folder)))
     with _FOLDER_CONFLICT_LOCK:
+        _FOLDER_CONFLICT_GEN += 1
         for cached in [k for k in _FOLDER_CONFLICT_CACHE if k[0] == key]:
             _FOLDER_CONFLICT_CACHE.pop(cached, None)
 
@@ -143,11 +148,15 @@ def _folder_has_conflict(folder: Path, uid: str) -> bool:
         hit = _FOLDER_CONFLICT_CACHE.get(key)
         if hit is not None and now - hit[0] < _FOLDER_CONFLICT_TTL:
             return hit[1]
+        gen = _FOLDER_CONFLICT_GEN
     conflict = False
     if folder.is_dir():
         owners = _folder_uniqueids(folder)
         conflict = bool(owners) and uid not in owners
     with _FOLDER_CONFLICT_LOCK:
+        # 计算期间被 invalidate 过就不写回，避免过期结果再存活一个 TTL。
+        if gen != _FOLDER_CONFLICT_GEN:
+            return conflict
         if len(_FOLDER_CONFLICT_CACHE) > 10000:
             _FOLDER_CONFLICT_CACHE.clear()
         _FOLDER_CONFLICT_CACHE[key] = (now, conflict)
@@ -316,12 +325,13 @@ def _poster_source(settings: Settings, drama: dict) -> Path | None:
     poster = folder / "poster.jpg"
     if poster.exists():
         return poster
-    cover = Path(str(drama.get("cover_path") or ""))
-    if not cover.exists() and drama.get("site_id"):
+    cover_text = str(drama.get("cover_path") or "").strip()
+    cover = Path(cover_text) if cover_text else None
+    if (cover is None or not cover.exists()) and drama.get("site_id"):
         candidate = COVERS_DIR / f"{drama['site_id']}.jpg"
         if candidate.exists():
             cover = candidate
-    return cover if cover.exists() else None
+    return cover if (cover is not None and cover.exists()) else None
 
 
 def generate_episode_thumb(settings: Settings, drama: dict, episode: dict,
@@ -639,12 +649,13 @@ def write_art(settings: Settings, drama: dict, force: bool = False) -> None:
     """
     folder = show_folder(settings, drama)
     folder.mkdir(parents=True, exist_ok=True)
-    cover = Path(str(drama.get("cover_path") or ""))
-    if not cover.exists() and drama.get("site_id"):
+    cover_text = str(drama.get("cover_path") or "").strip()
+    cover = Path(cover_text) if cover_text else None
+    if (cover is None or not cover.exists()) and drama.get("site_id"):
         candidate = COVERS_DIR / f"{drama['site_id']}.jpg"
         if candidate.exists():
             cover = candidate
-    if not cover.exists():
+    if cover is None or not cover.exists():
         return
     poster = folder / "poster.jpg"
     if force or not poster.exists():
@@ -774,7 +785,9 @@ def _inside(child: Path, parent: Path) -> bool:
     try:
         rel = os.path.relpath(left, right)
     except ValueError:
-        return True
+        # 跨盘符（Windows C: vs D:）无法算相对路径：说明不在同一根下，
+        # 必须判定为「不在内部」，否则路径穿越防护会失效。
+        return False
     return not (rel.startswith("..") or rel == ".")
 
 

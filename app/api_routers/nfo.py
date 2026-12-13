@@ -34,6 +34,8 @@ _nfo_rebuild = {
     "finished_at": "",
 }
 _nfo_rebuild_lock = threading.Lock()
+_nfo_stop = threading.Event()
+_nfo_thread: threading.Thread | None = None
 
 
 def _run_nfo_rebuild(ids: list[int]) -> None:
@@ -43,8 +45,12 @@ def _run_nfo_rebuild(ids: list[int]) -> None:
     settings = api.settings
     rebuilt = 0
     errors: list[str] = []
+    stopped = False
     try:
         for index, drama_id in enumerate(ids, start=1):
+            if _nfo_stop.is_set():
+                stopped = True
+                break
             detail = db.get_drama_detail(drama_id)
             if not detail:
                 continue
@@ -87,8 +93,9 @@ def _run_nfo_rebuild(ids: list[int]) -> None:
                 )
         with _nfo_rebuild_lock:
             _nfo_rebuild.update(
-                state="done",
-                message=f"完成：重建 {rebuilt} 部"
+                # 全部失败不能算 done（前端按 state 判定成功），有成功才算完成。
+                state="canceled" if stopped else ("error" if errors and not rebuilt else "done"),
+                message=(f"已停止：重建 {rebuilt} 部" if stopped else f"完成：重建 {rebuilt} 部")
                 + (f"，失败 {len(errors)} 部" if errors else ""),
                 errors=errors[-20:],
                 finished_at=now_str(),
@@ -98,6 +105,23 @@ def _run_nfo_rebuild(ids: list[int]) -> None:
             _nfo_rebuild.update(
                 state="error", message=f"重建异常: {exc}", finished_at=now_str()
             )
+    finally:
+        db.close_thread_read_conn()
+
+
+def stop_nfo_rebuild() -> bool:
+    """停止 NFO/海报重建；供 API 与 shutdown 共用。"""
+    global _nfo_thread
+    with _nfo_rebuild_lock:
+        if _nfo_rebuild.get("state") != "running":
+            return False
+        _nfo_stop.set()
+        _nfo_rebuild["stopping"] = True
+        _nfo_rebuild["message"] = "正在停止重建…"
+        thread = _nfo_thread
+    if thread and thread.is_alive():
+        thread.join(timeout=3.0)
+    return True
 
 
 @router.get("/nfo/rebuild")
@@ -106,9 +130,17 @@ def nfo_rebuild_status():
         return ok(rebuild=dict(_nfo_rebuild))
 
 
+@router.post("/nfo/rebuild/stop")
+def nfo_rebuild_stop():
+    stopped = stop_nfo_rebuild()
+    with _nfo_rebuild_lock:
+        return ok(rebuild=dict(_nfo_rebuild),
+                  message="正在停止重建" if stopped else "当前没有运行中的重建任务")
+
+
 @router.post("/nfo/rebuild")
 def nfo_rebuild_start(payload: dict | None = Body(None)):
-    global _nfo_rebuild
+    global _nfo_rebuild, _nfo_thread
     api = _api()
     db = api.db
     payload = payload or {}
@@ -140,7 +172,9 @@ def nfo_rebuild_start(payload: dict | None = Body(None)):
             "started_at": now_str(),
             "finished_at": "",
         }
-        threading.Thread(
+        _nfo_stop.clear()
+        _nfo_thread = threading.Thread(
             target=_run_nfo_rebuild, args=(ids,), name="nfo-rebuild", daemon=True
-        ).start()
+        )
+        _nfo_thread.start()
     return ok(rebuild=dict(_nfo_rebuild), message=f"开始重建 {len(ids)} 部的 NFO 与海报")

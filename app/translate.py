@@ -199,7 +199,14 @@ class Translator:
             piece = str(piece or "").strip()
             if not piece or piece == run:
                 continue
-            if piece in result or self._zh_key(piece) in self._zh_key(result):
+            if piece in result:
+                result = result.replace(run, "", 1)
+                changed = True
+                continue
+            piece_key = self._zh_key(piece)
+            # 空 key（译文只有标点/空白）不能当「已存在」——否则 "" in 任意串
+            # 恒为真，会把原英文片段直接删掉。
+            if piece_key and piece_key in self._zh_key(result):
                 # 站点标题本来就是「英文 + 中文」混排，中文已经有了同一句译文：
                 # 直接把英文片段删掉，避免译名里出现重复的两遍
                 result = result.replace(run, "", 1)
@@ -400,11 +407,18 @@ class Translator:
         base = str(self.settings.get("translate_libre_url") or "").strip().rstrip("/")
         if not base:
             raise TranslateError("LibreTranslate 未配置", "config")
+        target = str(lang or "").strip().lower()
+        if target.startswith("zh-tw") or target in ("zh-hant", "zh-hk"):
+            libre_target = "zt"
+        elif target.startswith("zh"):
+            libre_target = "zh"
+        else:
+            libre_target = target.split("-")[0] or "en"
         body = {
             "q": source,
             "source": "auto",
             "format": "text",
-            "target": "zt" if lang.lower().startswith("zh-tw") else "zh",
+            "target": libre_target,
         }
         key = str(self.settings.get("translate_libre_key") or "").strip()
         if key:
@@ -431,7 +445,13 @@ class Translator:
         if not base or not key:
             raise TranslateError("OpenAI 兼容接口未配置", "config")
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
-        target_label = "繁体中文" if lang.lower().startswith("zh-tw") else "简体中文"
+        lang_l = str(lang or "").strip().lower()
+        if lang_l.startswith("zh-tw") or lang_l in ("zh-hant", "zh-hk"):
+            target_label = "繁体中文"
+        elif lang_l.startswith("zh"):
+            target_label = "简体中文"
+        else:
+            target_label = str(lang or "").strip() or "中文"
         payload = {
             "model": model,
             "temperature": 0,
@@ -607,6 +627,7 @@ class TitleTranslateManager:
         self.translator = translator
         self.lock = threading.RLock()
         self.thread: threading.Thread | None = None
+        self._stop = threading.Event()
         self.job = self._idle()
 
     @staticmethod
@@ -687,6 +708,7 @@ class TitleTranslateManager:
             self.thread = threading.Thread(
                 target=self._run, args=(rows,), name="title-translate", daemon=True
             )
+            self._stop.clear()
             self.thread.start()
         feedback = f"开始翻译 {len(rows)} 个标题"
         if skipped_zh:
@@ -695,12 +717,27 @@ class TitleTranslateManager:
                     len(rows), skipped_zh, group or "-", creator_keys or "-")
         return True, feedback
 
+    def stop(self) -> bool:
+        """停止批量翻译：当前标题译完/超时后退出，剩余条目保留待译。"""
+        with self.lock:
+            if self.job.get("state") != "running":
+                return False
+            self._stop.set()
+            self.job["stopping"] = True
+            self.job["message"] = "正在停止翻译…"
+            thread = self.thread
+        if thread and thread.is_alive():
+            thread.join(timeout=3.0)
+        return True
+
     def _run(self, rows: list[dict]) -> None:
         translated = failed = skipped = unchanged = pending = 0
         last_error = ""
         failed_ids: list[int] = []
         retry_ids: list[int] = []
         aborted = 0
+        stopped = False
+        processed = 0
         streak = 0
         last_kind = ""
         # 开跑先看有没有可用源：全都不可用就别硬试，一上来就给准确说明，
@@ -728,6 +765,13 @@ class TitleTranslateManager:
             return
         try:
             for index, row in enumerate(rows, start=1):
+                if self._stop.is_set():
+                    stopped = True
+                    rest = [int(item["id"]) for item in rows[index - 1:]]
+                    pending = len(rest)
+                    retry_ids = list(failed_ids) + rest
+                    break
+                processed = index
                 drama_id = int(row["id"])
                 drama = self.db.get_drama(drama_id)
                 token = set_group(module_group(str(drama["module"] or ""))) if drama else None
@@ -796,13 +840,18 @@ class TitleTranslateManager:
                             retry_ids=list(retry_ids),
                         )
                     break
-                if index < len(rows):
+                if index < len(rows) and not self._stop.is_set():
                     time.sleep(0.4)  # 轻限速，降低被 Google 判为异常流量的概率
             with self.lock:
                 message = f"完成：翻译 {translated} 个，跳过 {skipped} 个，失败 {failed} 个"
                 if unchanged:
                     message += f"（{unchanged} 个接口只返回原文，未改动）"
-                if aborted:
+                if stopped:
+                    message = (
+                        f"已停止：处理 {processed}/{len(rows)}，成功 {translated} · "
+                        f"失败 {failed} · 未改动 {unchanged}；剩余 {pending} 个未处理"
+                    )
+                elif aborted:
                     label = "没有可用翻译源" if last_kind == "config" else "翻译接口被限流/不可用"
                     message = (
                         f"{label}，已提前停止：处理 {len(rows) - aborted}/{len(rows)}，"
@@ -814,7 +863,7 @@ class TitleTranslateManager:
                 if failed and last_error:
                     message += f"（原因：{last_error[:160]}）"
                 self.job.update(
-                    state="done",
+                    state="canceled" if stopped else "done",
                     pending=pending,
                     retry_ids=list(retry_ids) if retry_ids else list(failed_ids),
                     message=message,
@@ -829,3 +878,5 @@ class TitleTranslateManager:
                     message=f"翻译异常：{exc}",
                     finished_at=now_str(),
                 )
+        finally:
+            self.db.close_thread_read_conn()

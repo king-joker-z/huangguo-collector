@@ -11,19 +11,22 @@
   // 顶栏/侧栏入口按分区独立：写真的左侧不能出现短剧工具，短剧左侧也不再挂写真入口。
   const NAV_GROUPS = {
     library: ['duanju', 'film'],
-    tasks: ['duanju', 'film', 'photo'],
+    tasks: ['duanju', 'film', 'photo', 'comic'],
     subscriptions: ['duanju', 'film'],
     photos: ['photo'],
     'photo-undone': ['photo'],
     'photo-done': ['photo'],
-    settings: ['duanju', 'film', 'photo'],
+    comics: ['comic'],
+    'comic-undone': ['comic'],
+    'comic-done': ['comic'],
+    settings: ['duanju', 'film', 'photo', 'comic'],
     health: ['duanju', 'film'],
     downloads: ['duanju', 'film'],
     subtitles: ['duanju', 'film'],
     updates: ['duanju', 'film'],
     scans: ['duanju', 'film'],
     duplicates: ['duanju'],
-    schedules: ['duanju', 'film', 'photo'],
+    schedules: ['duanju', 'film', 'photo', 'comic'],
     tags: ['duanju', 'film'],
     creators: ['film'],
   };
@@ -31,12 +34,14 @@
     duanju: new Set(['hub', 'library', 'module', 'drama', 'tasks', 'subscriptions', 'settings', 'health', 'downloads', 'subtitles', 'updates', 'scans', 'schedules', 'tags', 'duplicates']),
     film: new Set(['hub', 'library', 'module', 'drama', 'tasks', 'subscriptions', 'settings', 'health', 'downloads', 'subtitles', 'updates', 'scans', 'schedules', 'tags', 'creators']),
     photo: new Set(['hub', 'photos', 'tasks', 'schedules', 'settings']),
+    comic: new Set(['hub', 'comics', 'tasks', 'schedules', 'settings']),
   };
 
   const DEFAULT_GROUPS = [
     { key: 'duanju', label: '短剧', icon: '▶', desc: 'AI 短剧 / 漫剧 / 原创' },
     { key: 'film', label: '欧美影视', icon: '▷', desc: '博主 / 创作者影片，按演员订阅采集' },
     { key: 'photo', label: '写真采集', icon: '◫', desc: '写真套图采集，合并为 CBZ 后清理原图' },
+    { key: 'comic', label: '漫画采集', icon: '▤', desc: '绅士漫画三个汉化入口，CBZ' },
   ];
   const DEFAULT_MODULES = [
     { key: 'original', label: '原创', icon: '◆', group: 'duanju', desc: '黄果原创', media_type: 'tv' },
@@ -45,6 +50,7 @@
     { key: 'yeguo', label: '野果短剧', icon: '🍑', group: 'duanju', desc: 'yeguodj.com', media_type: 'tv' },
     { key: 'ph_creator', label: '博主影片', icon: '▷', group: 'film', desc: '按演员订阅采集博主影片', media_type: 'movie' },
     { key: 'xr', label: '写真套图', icon: '◫', group: 'photo', desc: '秀人网 / Danryoku 套图', media_type: 'photo' },
+    { key: 'wnacg', label: '绅士漫画', icon: '▤', group: 'comic', desc: '三个汉化入口', media_type: 'comic' },
   ];
   // 启动时用 /api/modules 覆盖：后端注册新模块后前端无需改动。
   let GROUPS = DEFAULT_GROUPS.slice();
@@ -148,6 +154,30 @@
       repair: null,
       // 收起的终态横幅：`${kind}:${finished_at}`，避免 2 秒轮询又把它刷出来
       dismissed: new Set(),
+      loaded: false,
+    },
+    comic: {
+      categories: [],
+      stats: {},
+      items: [],
+      total: 0,
+      page: 1,
+      pages: 1,
+      per_page: 30,
+      category: '',
+      q: '',
+      state: 'all',
+      scope: 'all',
+      sort: 'updated',
+      selected: new Set(),
+      dismissed: new Set(),
+      scan: null,
+      job: null,
+      merge: null,
+      detail: null,
+      scanModal: null,
+      detailModal: null,
+      root: '',
       loaded: false,
     },
   };
@@ -412,6 +442,7 @@
       when: opts.when || null,
       priority: !!opts.priority,
       onError: opts.onError || null,
+      dynamicEvery: opts.dynamicEvery || null,
       inFlight: false,
       fails: 0,
       lost: false,
@@ -588,6 +619,7 @@
     setGroup(key);
     updateBatchBar();
     if (key === 'photo') { navigate('/photos'); return; }
+    if (key === 'comic') { navigate('/comics'); return; }
     if (location.hash === '#/library') render();
     else navigate('/library');
   }
@@ -617,7 +649,13 @@
       const scope = parts[1] === 'undone' || parts[1] === 'done' ? parts[1] : 'all';
       return { name: 'photos', photo_scope: scope };
     }
-    if (['library', 'updates', 'downloads', 'subtitles', 'tags', 'settings', 'subscriptions', 'schedules', 'duplicates', 'scans', 'creators', 'tasks', 'health', 'photos'].includes(parts[0])) return { name: parts[0] };
+    if (parts[0] === 'comic-undone') return { name: 'comics', comic_scope: 'undone' };
+    if (parts[0] === 'comic-done') return { name: 'comics', comic_scope: 'done' };
+    if (parts[0] === 'comics') {
+      const scope = parts[1] === 'undone' || parts[1] === 'done' ? parts[1] : 'all';
+      return { name: 'comics', comic_scope: scope };
+    }
+    if (['library', 'updates', 'downloads', 'subtitles', 'tags', 'settings', 'subscriptions', 'schedules', 'duplicates', 'scans', 'creators', 'tasks', 'health', 'photos', 'comics'].includes(parts[0])) return { name: parts[0] };
     return { name: 'hub' };
   }
 
@@ -646,6 +684,10 @@
       const scope = r.photo_scope || 'all';
       document.title = `${scope === 'undone' ? '未下载合成' : scope === 'done' ? '已下载合成' : '写真采集'} · 黄果媒体库`;
     }
+    else if (r.name === 'comics') {
+      const scope = r.comic_scope || 'all';
+      document.title = `${scope === 'undone' ? '未打包漫画' : scope === 'done' ? '已打包漫画' : '漫画采集'} · 黄果媒体库`;
+    }
     else document.title = '黄果媒体库 · Huangguo Library';
   }
 
@@ -666,11 +708,17 @@
     const s = state.stats || {};
     const status = s.status || {};
     const photo = s.photos || state.photo.stats || {};
+    const comic = s.comics || state.comic.stats || {};
     if (state.group === 'photo') {
       if ($('#hs-total-box')) $('#hs-total-box').innerHTML = `共 <b id="hs-total">${photo.total || 0}</b> 套`;
       if ($('#hs-done-box')) $('#hs-done-box').innerHTML = `已下载合成 <b id="hs-done">${photo.done || 0}</b> 份`;
       if ($('#hs-updates-box')) $('#hs-updates-box').innerHTML = `未下载合成 <b id="hs-updates">${photo.undone || Math.max(0, (photo.total || 0) - (photo.done || 0))}</b>`;
       if ($('#hs-subs-box')) $('#hs-subs-box').innerHTML = `文件 <b id="hs-subs">${fmtBytes(photo.pdf_bytes || 0)}</b>`;
+    } else if (state.group === 'comic') {
+      if ($('#hs-total-box')) $('#hs-total-box').innerHTML = `共 <b id="hs-total">${comic.total || 0}</b> 本`;
+      if ($('#hs-done-box')) $('#hs-done-box').innerHTML = `已打包 <b id="hs-done">${comic.done || 0}</b> 本`;
+      if ($('#hs-updates-box')) $('#hs-updates-box').innerHTML = `未打包 <b id="hs-updates">${comic.undone || 0}</b>`;
+      if ($('#hs-subs-box')) $('#hs-subs-box').innerHTML = `CBZ <b id="hs-subs">${fmtBytes(comic.cbz_bytes || 0)}</b>`;
     } else {
       if ($('#hs-total-box')) $('#hs-total-box').innerHTML = `共 <b id="hs-total">${s.total || 0}</b> 部`;
       if ($('#hs-done-box')) $('#hs-done-box').innerHTML = `已下载 <b id="hs-done">${s.episodes_done || 0}</b> 集`;
@@ -740,7 +788,9 @@
       const count = row.querySelector('i');
       if (count) count.textContent = mod.key === 'xr'
         ? (((state.stats || {}).photos || state.photo.stats || {}).total || '')
-        : (byModule[mod.key] || 0);
+        : mod.key === 'wnacg'
+          ? (((state.stats || {}).comics || state.comic.stats || {}).total || '')
+          : (byModule[mod.key] || 0);
     });
     $$('#tag-list [data-tag]').forEach((row) => {
       row.classList.toggle('on', !state.siteTag && state.tag === row.dataset.tag);
@@ -750,23 +800,33 @@
     });
 
     const photoMode = state.group === 'photo';
+    const comicMode = state.group === 'comic';
     const photoStats = s.photos || state.photo.stats || {};
+    const comicStats = s.comics || state.comic.stats || {};
     $('#nav-updates').textContent = status.update || 0;
     const activeTasks = ((state.activity && state.activity.summary) || {}).downloading || 0;
     const queuedTasks = ((state.activity && state.activity.summary) || {}).queued || 0;
     const busyTasks = activeTasks + queuedTasks;
-    // 写真模式下的「采集队列」显示写真自己的排队数，不能复用短剧任务计数。
+    // 写真/漫画模式下的「采集队列」显示各自分区的排队数。
     const photoQueue = Number(photoStats.queued) || 0;
-    const taskBadge = photoMode ? (photoQueue || Number(photoStats.downloading) || 0) : busyTasks;
+    const comicQueue = Number(comicStats.queued) || 0;
+    const taskBadge = photoMode ? (photoQueue || Number(photoStats.downloading) || 0)
+      : comicMode ? (comicQueue || Number(comicStats.downloading) || 0)
+        : busyTasks;
     $('#nav-tasks').textContent = taskBadge || '';
     if ($('#nav-downloads')) $('#nav-downloads').textContent = busyTasks || '';
     if ($('#bnav-tasks')) $('#bnav-tasks').textContent = busyTasks || '';
     if ($('#bnav-photo-tasks')) $('#bnav-photo-tasks').textContent = (photoQueue || Number(photoStats.downloading) || 0) || '';
+    if ($('#bnav-comic-tasks')) $('#bnav-comic-tasks').textContent = (comicQueue || Number(comicStats.downloading) || 0) || '';
     $('#nav-subs').textContent = s.subscriptions || 0;
     if ($('#nav-photos')) $('#nav-photos').textContent = photoStats.total || '';
     if ($('#nav-photo-undone')) $('#nav-photo-undone').textContent = photoStats.undone || '';
     if ($('#nav-photo-done')) $('#nav-photo-done').textContent = photoStats.done || '';
     if ($('#bnav-photo-pending')) $('#bnav-photo-pending').textContent = photoStats.undone || '';
+    if ($('#nav-comics')) $('#nav-comics').textContent = comicStats.total || '';
+    if ($('#nav-comic-undone')) $('#nav-comic-undone').textContent = comicStats.undone || '';
+    if ($('#nav-comic-done')) $('#nav-comic-done').textContent = comicStats.done || '';
+    if ($('#bnav-comic-pending')) $('#bnav-comic-pending').textContent = comicStats.undone || '';
     const subCounts = (s.subtitles && s.subtitles.counts) || {};
     const subBusy = (subCounts.queued || 0) + (subCounts.running || 0);
     if ($('#nav-subs-n')) $('#nav-subs-n').textContent = subBusy || '';
@@ -782,27 +842,39 @@
         if (link.dataset.nav === 'photo-undone') active = scope === 'undone';
         if (link.dataset.nav === 'photo-done') active = scope === 'done';
       }
+      if (state.route.name === 'comics') {
+        const scope = state.route.comic_scope || 'all';
+        if (link.dataset.nav === 'comics') active = scope === 'all';
+        if (link.dataset.nav === 'comic-undone') active = scope === 'undone';
+        if (link.dataset.nav === 'comic-done') active = scope === 'done';
+      }
       link.classList.toggle('on', active);
     });
 
-    $('#tag-list')?.classList.toggle('hidden', photoMode);
+    $('#tag-list')?.classList.toggle('hidden', photoMode || comicMode);
     const bottom = $('#bottom-nav');
     const bottomPhoto = $('#bottom-nav-photo');
-    if (bottom) bottom.classList.toggle('hidden', photoMode);
+    const bottomComic = $('#bottom-nav-comic');
+    if (bottom) bottom.classList.toggle('hidden', photoMode || comicMode);
     if (bottomPhoto) bottomPhoto.classList.toggle('hidden', !photoMode);
-    $$('#bottom-nav a, #bottom-nav-photo a').forEach((link) => {
+    if (bottomComic) bottomComic.classList.toggle('hidden', !comicMode);
+    $$('#bottom-nav a, #bottom-nav-photo a, #bottom-nav-comic a').forEach((link) => {
       const active = link.dataset.nav === state.route.name
         || (link.dataset.nav === 'library' && state.route.name === 'module')
         || (link.dataset.nav === 'tasks' && state.route.name === 'downloads');
       link.classList.toggle('on', active);
     });
 
-    const used = photoMode ? (photoStats.pdf_bytes || 0) : (s.storage_bytes || 0);
+    const used = photoMode ? (photoStats.pdf_bytes || 0)
+      : comicMode ? (comicStats.cbz_bytes || 0)
+        : (s.storage_bytes || 0);
     const free = (state.health && state.health.disk_free) || 0;
-    if ($('#storage-label')) $('#storage-label').textContent = photoMode ? '写真文件' : '媒体库占用';
+    if ($('#storage-label')) $('#storage-label').textContent = photoMode ? '写真文件' : comicMode ? '漫画 CBZ' : '媒体库占用';
     $('#storage-used').textContent = fmtBytes(used);
     $('#storage-free').textContent = free ? `磁盘剩余 ${fmtBytes(free)}` : '磁盘剩余 --';
-    $('#storage-eps').textContent = photoMode ? `${photoStats.done || 0} 套已合成` : `${s.episodes_done || 0} 集`;
+    $('#storage-eps').textContent = photoMode ? `${photoStats.done || 0} 套已合成`
+      : comicMode ? `${comicStats.done || 0} 本已打包`
+        : `${s.episodes_done || 0} 集`;
     const total = used + free;
     $('#storage-fill').style.width = total > 0 ? `${Math.min(100, (used / total) * 100).toFixed(2)}%` : '0%';
     if ($('#module-total')) $('#module-total').textContent = modulesOfGroup(state.group).length;
@@ -817,7 +889,7 @@
       else if (logBad) $('#health-text').textContent = '日志目录不可写';
       else if (coverBad) $('#health-text').textContent = '封面目录不可写';
       else {
-        const tail = state.group === 'photo' ? '写真采集' : `${state.health.workers || 0} 路下载`;
+        const tail = state.group === 'photo' ? '写真采集' : state.group === 'comic' ? '漫画采集' : `${state.health.workers || 0} 路下载`;
         $('#health-text').textContent = `v${state.health.version || '1.15.16'} · ${tail}`;
       }
     }
@@ -826,23 +898,27 @@
   function renderSidebar() {
     const status = (state.stats && state.stats.status) || {};
     const photoMode = state.group === 'photo';
+    const comicMode = state.group === 'comic';
+    const specialMode = photoMode || comicMode;
     $$('.snav[data-nav]').forEach((link) => {
       const groups = NAV_GROUPS[link.dataset.nav] || [];
       link.style.display = groups.includes(state.group) ? '' : 'none';
     });
-    if ($('#btn-filter')) $('#btn-filter').style.display = photoMode ? 'none' : '';
-    if ($('#btn-scan')) $('#btn-scan').style.display = photoMode ? 'none' : '';
+    if ($('#btn-filter')) $('#btn-filter').style.display = specialMode ? 'none' : '';
+    if ($('#btn-scan')) $('#btn-scan').style.display = specialMode ? 'none' : '';
     if ($('#search-input')) {
       const compact = window.matchMedia('(max-width: 620px)').matches;
       $('#search-input').placeholder = photoMode
         ? (compact ? '搜索套图…' : '搜索套图标题 / 标签…')
-        : (compact ? '搜索标题…' : '搜索标题 / 标签 / 站点 ID…');
+        : comicMode
+          ? (compact ? '搜索漫画…' : '搜索漫画标题 / 作者 / 标签…')
+          : (compact ? '搜索标题…' : '搜索标题 / 标签 / 站点 ID…');
     }
-    if ($('#module-head')) $('#module-head').classList.toggle('hidden', photoMode);
-    if ($('#module-list')) $('#module-list').classList.toggle('hidden', photoMode);
-    if ($('#nav-primary-label')) $('#nav-primary-label').textContent = photoMode ? '写真' : '导航';
-    if ($('#nav-tasks-label')) $('#nav-tasks-label').textContent = photoMode ? '采集队列' : '任务中心';
-    if ($('#nav-tools-label')) $('#nav-tools-label').textContent = photoMode ? '管理' : '工具';
+    if ($('#module-head')) $('#module-head').classList.toggle('hidden', specialMode);
+    if ($('#module-list')) $('#module-list').classList.toggle('hidden', specialMode);
+    if ($('#nav-primary-label')) $('#nav-primary-label').textContent = photoMode ? '写真' : comicMode ? '漫画' : '导航';
+    if ($('#nav-tasks-label')) $('#nav-tasks-label').textContent = specialMode ? '采集队列' : '任务中心';
+    if ($('#nav-tools-label')) $('#nav-tools-label').textContent = specialMode ? '管理' : '工具';
     const statusBox = $('#status-list');
     if (statusBox) {
       statusBox.innerHTML = STATUSES.map((item) => `
@@ -853,8 +929,7 @@
 
     const byModule = (state.stats && state.stats.by_module) || {};
     const cross = photoMode ? 0 : ((state.stats && state.stats.cross_listed) || 0);
-    const duplicates = photoMode ? 0 : ((state.stats && state.stats.duplicates) || 0);
-    $('#module-list').innerHTML = modulesOfGroup(state.group).map((mod) => `
+    const duplicates = photoMode ? 0 : ((state.stats && state.stats.duplicates) || 0);    $('#module-list').innerHTML = modulesOfGroup(state.group).map((mod) => `
       <button class="smod ${state.module === mod.key ? 'on' : ''}" data-action="set-module" data-module="${h(mod.key)}">
         <span class="ic">${h(mod.icon)}</span><span>${h(mod.label)}</span><i>${byModule[mod.key] || 0}</i>
       </button>`).join('') + (cross ? `<div class="side-note">跨模块 ${cross} 部同时收录</div>` : '') +
@@ -1526,6 +1601,7 @@
       module: state.module, q: state.q, status: state.status, tag: state.tag,
       site_tag: state.siteTag, sort: state.sort,
       score_min: String(state.scoreMin || 0), year: String(state.year || 0),
+      creator: state.actor || '',
     });
     try {
       const res = await api(gurl('/drama-ids?' + params.toString()));
@@ -2143,7 +2219,7 @@
       const failedBox = $('#pt-failed');
       if (failedBox && failed) failedBox.innerHTML = photoTaskListRows(failed.items || [], 'failed');
       const fm = $('#pt-failed-meta');
-      if (fm) fm.textContent = `${failed.total || 0} 本`;
+      if (fm && failed) fm.textContent = `${failed.total || 0} 本`;
     } catch (err) {
       if (initial) {
         const jobs = $('#pt-jobs');
@@ -2154,8 +2230,117 @@
     }
   }
 
+  // 漫画自己的任务页：只读 /api/comics/*，不混入短剧下载与写真队列。
+  function comicTaskJobRows(status) {
+    const defs = [
+      ['列表扫描', 'scan', status.scan, '页'],
+      ['采集/下载', 'collect', status.collect, '本'],
+      ['CBZ 合并', 'merge', status.merge, '本'],
+    ];
+    return defs.map(([label, key, job, unit]) => {
+      const progress = jobProgress(job, unit);
+      const state = (job && job.state) || 'idle';
+      const message = (job && (job.current || job.message)) || '等待任务';
+      return `<div class="tc-dl ${state === 'error' ? 'failed' : (progress && progress.state === 'running' ? 'downloading' : '')}">
+        <span class="tc-dl-state">${h(STATE_LABEL[state] || state)}</span>
+        <div class="tc-dl-title"><span>${h(label)}</span><small>${h(message)}</small>${progress ? progressHTML(progress, { unit }) : ''}</div>
+        <span class="tc-dl-num">${progress ? progressCount(progress, unit) : '—'}</span>
+      </div>`;
+    }).join('');
+  }
+
+  function comicTaskListHTML(items, kind) {
+    if (!items.length) {
+      return `<div class="tc-empty">${kind === 'failed' ? '没有失败漫画' : kind === 'active' ? '当前没有正在采集的漫画' : '没有待采集漫画'}</div>`;
+    }
+    return items.slice(0, 50).map((item) => {
+      const pages = Number(item.page_count || 0);
+      const downloaded = Number(item.downloaded_pages || 0);
+      const error = item.error ? `<small class="bad">${h(item.error)}</small>` : '';
+      const action = kind === 'failed'
+        ? `<button class="btn sm pri" data-action="comic-collect" data-id="${item.id}">重试</button>`
+        : (kind === 'pending' ? `<button class="btn sm" data-action="comic-collect" data-id="${item.id}">采集</button>` : '');
+      return `<div class="tc-dl ${kind === 'failed' ? 'failed' : (kind === 'active' ? 'downloading' : '')}">
+        <span class="tc-dl-state">${h(COMIC_STATE_LABEL[item.state] || item.state || '')}</span>
+        <div class="tc-dl-title"><span>${h(item.title || item.site_id || `#${item.id}`)}</span><small>${h(item.category_label || '')}</small>${error}</div>
+        <span class="tc-dl-num">${pages ? `${downloaded}/${pages}` : '—'}</span>
+        ${action}
+      </div>`;
+    }).join('');
+  }
+
+  async function loadComicTaskCenter(initial = false) {
+    const p = state.comic;
+    try {
+      const [status, undone, failed] = await Promise.all([
+        api('/comics/status'),
+        api('/comics?state=undone&per_page=100&sort=updated'),
+        api('/comics?state=failed&per_page=50&sort=updated'),
+      ]);
+      p.stats = status.stats || p.stats;
+      p.scan = status.scan;
+      p.job = status.collect;
+      p.merge = status.merge;
+      const allUndone = undone.items || [];
+      const active = allUndone.filter((item) => ['queued', 'downloading', 'merging'].includes(item.state));
+      const pending = allUndone.filter((item) => item.state === 'new');
+      const fails = (failed.items || []).length ? failed.items : allUndone.filter((item) => item.state === 'failed');
+      if ($('#ct-kpis')) $('#ct-kpis').innerHTML = comicStatsHTML(p.stats);
+      if ($('#ct-banners')) $('#ct-banners').innerHTML = comicBannersHTML();
+      if ($('#ct-root')) $('#ct-root').textContent = `下载根：${status.root || p.root || '未设置'}`;
+      if ($('#ct-jobs')) $('#ct-jobs').innerHTML = comicTaskJobRows(status);
+      if ($('#ct-active')) $('#ct-active').innerHTML = comicTaskListHTML(active, 'active');
+      if ($('#ct-pending')) $('#ct-pending').innerHTML = comicTaskListHTML(pending, 'pending');
+      if ($('#ct-failed')) $('#ct-failed').innerHTML = comicTaskListHTML(fails, 'failed');
+      if ($('#ct-jobs-meta')) $('#ct-jobs-meta').textContent = status.active ? '后台执行中' : '空闲';
+      state.stats.comics = p.stats;
+      updateHeader();
+    } catch (err) {
+      if (initial && $('#ct-jobs')) $('#ct-jobs').innerHTML = `<div class="empty-line err">${h(err.message)}</div>`;
+    }
+  }
+
+  async function renderComicTaskCenter() {
+    $('#view').innerHTML = `
+      <div class="page-head">
+        <div class="ph-main"><h1>漫画采集队列</h1><p>只管理 Wnacg 漫画的列表扫描、详情/页表、图片下载与 CBZ 合并；不混入短剧下载和写真队列。</p><p class="hint" id="ct-root">下载根读取中…</p></div>
+        <div class="right">
+          <button class="btn sm" data-action="comic-task-refresh">刷新</button>
+          <button class="btn sm" data-action="comic-scan-open">＋ 扫描漫画</button>
+          <a class="btn sm ghost" href="#/comics">返回漫画库</a>
+          <button class="btn sm ghost" data-action="comic-stop">停止采集</button>
+          <button class="btn sm ghost" data-action="comic-merge-stop">停止合并</button>
+        </div>
+      </div>
+      <div class="tc-summary" id="ct-kpis"><div class="skeleton" style="height:90px"></div></div>
+      <div id="ct-banners"></div>
+      <div class="tc-grid">
+        <section class="panel tc-panel">
+          <div class="panel-head"><div class="ph-title"><h2>当前任务</h2><span class="hint" id="ct-jobs-meta">读取中…</span></div></div>
+          <div class="tc-jobs" id="ct-jobs"><div class="empty-line">读取中…</div></div>
+        </section>
+        <section class="panel tc-panel">
+          <div class="panel-head"><div class="ph-title"><h2>正在采集</h2><span class="hint">按本进度</span></div></div>
+          <div class="tc-dls" id="ct-active"><div class="empty-line">读取中…</div></div>
+        </section>
+        <section class="panel tc-panel">
+          <div class="panel-head"><div class="ph-title"><h2>待采集</h2><span class="hint">新入库</span></div></div>
+          <div class="tc-dls" id="ct-pending"><div class="empty-line">读取中…</div></div>
+        </section>
+        <section class="panel tc-panel">
+          <div class="panel-head"><div class="ph-title"><h2>失败重试</h2><span class="hint">详情/页表或图片失败</span></div></div>
+          <div class="tc-dls" id="ct-failed"><div class="empty-line">读取中…</div></div>
+        </section>
+      </div>`;
+    await loadComicTaskCenter(true);
+    pollSubscribe('tasks:comic', 4000, () => loadComicTaskCenter(false), {
+      when: () => state.route.name === 'tasks' && state.group === 'comic' && !document.hidden,
+    });
+  }
+
   async function renderTaskCenter() {
     if (state.group === 'photo') { await renderPhotoTaskCenter(); return; }
+    if (state.group === 'comic') { await renderComicTaskCenter(); return; }
     $('#view').innerHTML = `
       <div class="page-head">
         <div class="ph-main"><h1>任务中心</h1><p>下载、采集、补图、字幕与后台维护集中在这里；失败项永远优先显示。</p></div>
@@ -3182,7 +3367,7 @@
     const terminal = TERMINAL_STATES.has(progress.state);
     if (terminal && (!key || !photoTerminalVisible(key, job))) return '';
     const tone = terminal ? (progress.tone || '') : (options.tone || 'busy');
-    const message = job.current || job.message || '准备中…';
+    const message = (terminal ? job.message : (job.current || job.message)) || '准备中…';
     const extra = Number(job.queue || progress.queue || 0) ? ` · 队列 ${job.queue || progress.queue}` : '';
     const sub = terminal ? '' : progressSubline(progress);
     // 运行中补一句「最后一次进度更新」：超过 45 秒没动就直说，别让用户猜是不是卡死。
@@ -3399,8 +3584,11 @@
 
   function photoQuery() {
     const p = state.photo;
+    // 收藏是额外条件：state 必须归到 all，否则后端会把 'favorite' 当成
+    // 一个不存在的 state 去匹配，和 favorite=1 取 AND 后结果恒为空。
+    const stateParam = p.state === 'favorite' ? 'all' : (p.state || 'all');
     const params = new URLSearchParams({
-      category: p.category || '', tag: p.tag || '', q: p.q || '', state: p.state || 'all',
+      category: p.category || '', tag: p.tag || '', q: p.q || '', state: stateParam,
       sort: p.sort || 'published', page: String(p.page || 1), per_page: String(p.per_page || 30),
       source: p.source || '',
     });
@@ -3541,6 +3729,520 @@
     });
     // 空闲时不必 1.2 秒一次：每次跑完根据任务状态改间隔。
     entry.dynamicEvery = () => (busy() ? 1200 : 5000);
+  }
+
+  // --------------------------------------------------------------------- comics
+  // 漫画页与写真页共用一套视觉语言，但数据源、任务和下载目录完全独立。
+  const COMIC_STATE_LABEL = {
+    new: '待采集', queued: '排队中', downloading: '下载中', merging: '打包中',
+    done: '已打包', failed: '失败', partial: '部分完成',
+  };
+
+  function comicTerminalVisible(key, job) {
+    if (!job || !TERMINAL_STATES.has(String(job.state || ''))) return false;
+    const finished = parseTime(job.finished_at);
+    if (!finished || Date.now() - finished > PHOTO_TERMINAL_KEEP_MS) return false;
+    return !state.comic.dismissed.has(`${key}:${job.finished_at}`);
+  }
+
+  function comicJobHTML(label, job, opts = {}) {
+    if (!job) return '';
+    const options = typeof opts === 'string' ? { tone: opts } : (opts || {});
+    const progress = jobProgress(job, options.unit || '');
+    if (!progress) return '';
+    const key = options.key || '';
+    const terminal = TERMINAL_STATES.has(progress.state);
+    if (terminal && (!key || !comicTerminalVisible(key, job))) return '';
+    const tone = terminal ? (progress.tone || '') : (options.tone || 'busy');
+    const message = (terminal ? job.message : (job.current || job.message)) || '准备中…';
+    const extra = Number(job.queue || progress.queue || 0) ? ` · 队列 ${job.queue || progress.queue}` : '';
+    const sub = terminal ? '' : progressSubline(progress);
+    const stamp = job.updated_at || progress.updated_at || job.started_at || '';
+    const ago = terminal || !stamp ? '' : agoText(stamp);
+    const stale = !terminal && stamp && Date.now() - parseTime(stamp) > 45000;
+    const subline = terminal ? '' : [sub, ago ? (stale ? `${ago}没更新，上游可能较慢` : `更新于 ${ago}`) : ''].filter(Boolean).join(' · ');
+    return `<div class="photo-banner ${tone} ${progress.indeterminate ? 'indeterminate' : ''}">
+      ${terminal ? '' : '<div class="photo-pulse"></div>'}
+      <div class="photo-banner-text">
+        <b>${h(label)}</b>
+        <span>${h(message)}${h(extra)}</span>
+        ${subline ? `<small class="dim">${h(subline)}</small>` : ''}
+      </div>
+      ${progressHTML(progress, { unit: options.unit || '' })}
+      ${terminal ? `<button class="photo-banner-close" data-action="comic-banner-close" data-key="${h(key)}" data-stamp="${h(job.finished_at || '')}" title="收起">×</button>` : ''}
+    </div>`;
+  }
+
+  function comicStatsHTML(stats = {}) {
+    const p = state.comic;
+    const scope = p.scope || 'all';
+    return `<div class="photo-kpis">
+      <div><b>${stats.total || 0}</b><span>漫画</span></div>
+      <div class="ok"><b>${stats.done || 0}</b><span>已打包 CBZ</span></div>
+      <div class="warn"><b>${stats.undone || 0}</b><span>未打包</span></div>
+      <div class="${Number(stats.failed) ? 'bad' : ''}"><b>${stats.failed || 0}</b><span>失败</span></div>
+      <div><b>${stats.categories_complete || 0}/${stats.categories || 0}</b><span>分类已全量</span></div>
+      <div><b>${fmtBytes(stats.cbz_bytes || 0)}</b><span>CBZ 体积</span></div>
+    </div>
+    <div class="photo-synth-switch">
+      <a class="photo-synth ok ${scope === 'done' ? 'on' : ''}" href="#/comics/done">
+        <span class="photo-synth-icon">✓</span>
+        <span class="photo-synth-body"><b>${stats.done || 0}</b><em>已打包漫画</em><small>CBZ 已生成，可直接打开</small></span>
+      </a>
+      <a class="photo-synth miss ${scope === 'undone' ? 'on' : ''}" href="#/comics/undone">
+        <span class="photo-synth-icon">○</span>
+        <span class="photo-synth-body"><b>${stats.undone || 0}</b><em>未打包漫画</em><small>待采集 / 下载中 / 失败</small></span>
+      </a>
+    </div>`;
+  }
+
+  function comicBannersHTML() {
+    const p = state.comic;
+    return [
+      comicJobHTML('漫画列表扫描', p.scan, { key: 'scan', unit: '页', tone: 'busy' }),
+      comicJobHTML('漫画采集', p.job, { key: 'collect', unit: '本', tone: 'busy' }),
+      comicJobHTML('漫画 CBZ 合并', p.merge, { key: 'merge', unit: '本', tone: 'soft' }),
+    ].join('');
+  }
+
+  function comicCatsHTML() {
+    const p = state.comic;
+    const cats = p.categories || [];
+    const scopeTotal = (p.stats || {}).total || 0;
+    const all = `<button class="photo-cat ${!p.category ? 'on' : ''}" data-action="comic-cat" data-cat="">全部<span>${scopeTotal}</span></button>`;
+    return `<div class="photo-cats">
+      ${all}
+      ${cats.map((cat) => {
+        const selected = p.category === cat.key;
+        const pages = Number(cat.total_pages || 0);
+        const scanned = Number(cat.next_page || 0);
+        const mark = cat.complete ? '✓' : (pages ? `${Math.max(0, scanned - 1)}/${pages}` : '未扫');
+        return `<button class="photo-cat ${selected ? 'on' : ''}" data-action="comic-cat" data-cat="${h(cat.key)}" title="${h(cat.label || '')} · ${h(mark)}">
+          ${h(cat.label || cat.key)}<span>${cat.total_books || 0}</span>
+        </button>`;
+      }).join('')}
+    </div>`;
+  }
+
+  function comicFiltersHTML() {
+    const p = state.comic;
+    const stats = p.stats || {};
+    const items = [
+      { key: 'all', label: '全部', count: stats.total },
+      { key: 'undone', label: '未打包', count: stats.undone },
+      { key: 'done', label: '已打包', count: stats.done },
+      { key: 'failed', label: '失败', count: stats.failed },
+      { key: 'favorite', label: '收藏' },
+    ];
+    return `<div class="photo-controls">
+      <div class="photo-chips">${items.map((item) => {
+        const count = item.count != null ? item.count : 0;
+        return `<button class="photo-chip ${p.state === item.key ? 'on' : ''}" data-action="comic-state" data-state="${item.key}">${item.label}${count ? `<i>${count}</i>` : ''}</button>`;
+      }).join('')}</div>
+      <select class="select sm" id="comic-sort-filter" title="排序">
+        <option value="updated" ${p.sort === 'updated' ? 'selected' : ''}>按更新时间</option>
+        <option value="published" ${p.sort === 'published' ? 'selected' : ''}>按发布时间</option>
+        <option value="pages" ${p.sort === 'pages' ? 'selected' : ''}>按页数</option>
+        <option value="title" ${p.sort === 'title' ? 'selected' : ''}>按标题</option>
+      </select>
+    </div>`;
+  }
+
+  function comicToolbarHTML() {
+    const p = state.comic;
+    return `<div class="photo-toolbar">
+      <label class="photo-checkall"><input type="checkbox" id="comic-check-all"> 全选本页</label>
+      <span class="photo-total" id="comic-toolbar-count">共 ${p.total || 0} 本</span>
+      <span class="spacer"></span>
+      <button class="btn sm pri" data-action="comic-collect-selected" ${p.selected.size ? '' : 'disabled'}>采集选中 <b id="comic-selected-count">${p.selected.size}</b></button>
+      <button class="btn sm" data-action="comic-collect-undone">采集未打包（前 100 本）</button>
+      <button class="btn sm ghost" data-action="comic-stop">停止采集队列</button>
+      <button class="btn sm ghost" data-action="comic-merge-stop">停止 CBZ 合并</button>
+    </div>`;
+  }
+
+  function comicCardHTML(item) {
+    const p = state.comic;
+    const stateKey = String(item.state || 'new');
+    const labels = { done: 'ok', downloading: '', merging: 'warn', failed: 'bad', partial: 'warn' };
+    const cls = labels[stateKey] || '';
+    const busy = ['queued', 'downloading', 'merging'].includes(stateKey);
+    const cover = item.cover_url ? thumbURL(item.cover_url, 360, item.updated_at || '') : '';
+    const tags = (item.tags || []).slice(0, 3).map((tag) => `<span>${h(tag)}</span>`).join('');
+    const pages = Number(item.page_count || 0);
+    const downloaded = Number(item.downloaded_pages || 0);
+    const chapters = Number(item.chapter_count || (item.chapters || []).length || 0);
+    const progress = stateKey === 'downloading' && pages
+      ? `<div class="photo-progress"><i style="width:${Math.min(100, Math.round((downloaded / pages) * 100))}%"></i></div><small class="dim">${downloaded}/${pages} 页</small>`
+      : '';
+    const error = stateKey === 'failed' && item.error ? `<div class="photo-error" title="${h(item.error)}">${h(item.error)}</div>` : '';
+    const cbz = item.has_cbz
+      ? `<a class="btn sm" href="/api/comics/${item.id}/cbz" target="_blank" rel="noopener">CBZ</a>`
+      : '';
+    const selected = p.selected.has(Number(item.id));
+    return `<article class="photo-card comic-card ${cls} ${selected ? 'selected' : ''}" data-comic-id="${item.id}">
+      <div class="photo-cover">
+        <label class="photo-check"><input type="checkbox" data-comic-check="${item.id}" ${selected ? 'checked' : ''}></label>
+        <span class="photo-state ${cls}">${h(COMIC_STATE_LABEL[stateKey] || stateKey)}</span>
+        ${cover ? `<img loading="lazy" src="${h(cover)}" alt="${h(item.title || '')}" data-action="comic-detail" data-id="${item.id}">` : `<div class="photo-noimg" data-action="comic-detail" data-id="${item.id}">无封面</div>`}
+        ${progress}
+      </div>
+      <div class="photo-body">
+        <div class="photo-title" title="${h(item.title || '')}">${h(item.title || '未命名')}</div>
+        <div class="photo-meta"><span>${h(item.category_label || item.category_key || '未分类')}</span><span>${h(item.published_at || '')}</span></div>
+        <div class="photo-tags">${tags || '<span class="dim">暂无标签</span>'}<em>${chapters ? `${chapters} 话 · ` : ''}${pages ? `${pages} 页` : '页数待同步'}</em></div>
+        ${error}
+        <div class="photo-actions">
+          <button class="btn sm" data-action="comic-detail" data-id="${item.id}">详情</button>
+          <button class="btn sm ${item.state === 'done' ? '' : 'pri'}" data-action="comic-collect" data-id="${item.id}" ${busy ? 'disabled' : ''}>${item.state === 'done' ? '重新采集' : '采集'}</button>
+          ${cbz}
+          <button class="photo-fav ${item.favorite ? 'on' : ''}" data-action="comic-fav" data-id="${item.id}" title="${item.favorite ? '取消收藏' : '收藏'}">${item.favorite ? '★' : '☆'}</button>
+        </div>
+      </div>
+    </article>`;
+  }
+
+  function comicPagerHTML() {
+    const p = state.comic;
+    if ((p.pages || 1) <= 1) return '';
+    const current = p.page;
+    const pages = p.pages;
+    const nums = [];
+    const start = Math.max(1, current - 2);
+    const end = Math.min(pages, start + 4);
+    for (let i = start; i <= end; i += 1) nums.push(i);
+    return `<div class="photo-pager">
+      <button class="btn sm" data-action="comic-page" data-page="${current - 1}" ${current <= 1 ? 'disabled' : ''}>上一页</button>
+      ${nums.map((n) => `<button class="photo-page ${n === current ? 'on' : ''}" data-action="comic-page" data-page="${n}">${n}</button>`).join('')}
+      <button class="btn sm" data-action="comic-page" data-page="${current + 1}" ${current >= pages ? 'disabled' : ''}>下一页</button>
+      <span>第 ${current} / ${pages} 页</span>
+    </div>`;
+  }
+
+  async function loadComicCategories() {
+    const p = state.comic;
+    const res = await api('/comics/categories');
+    p.categories = res.categories || [];
+    p.stats = res.stats || p.stats;
+    p.root = res.root || p.root;
+  }
+
+  async function loadComicList() {
+    const p = state.comic;
+    const params = new URLSearchParams();
+    if (p.category) params.set('category', p.category);
+    if (p.q) params.set('q', p.q);
+    if (p.state && p.state !== 'all') params.set('state', p.state);
+    params.set('sort', p.sort || 'updated');
+    params.set('page', String(p.page || 1));
+    params.set('per_page', '30');
+    try {
+      const res = await api(`/comics?${params.toString()}`);
+      p.items = res.items || [];
+      p.total = res.total || 0;
+      p.page = res.page || 1;
+      p.pages = res.pages || 1;
+      p.categories = res.categories || p.categories;
+      p.stats = res.stats || p.stats;
+      p.root = res.root || p.root;
+      p.loaded = true;
+      const grid = $('#comic-results');
+      if (grid) {
+        grid.innerHTML = p.items.length
+          ? p.items.map(comicCardHTML).join('')
+          : emptyHTML('还没有漫画', '先刷新分类并扫描列表；首次会自动扫完所有分页，之后每次只扫前三页拿新增。', '开始扫描', 'comic-scan-open');
+      }
+      const pager = $('#comic-pager');
+      if (pager) pager.innerHTML = comicPagerHTML();
+      const count = $('#comic-toolbar-count');
+      if (count) count.textContent = `共 ${p.total || 0} 本`;
+      const kpis = $('#comic-kpis');
+      if (kpis) kpis.innerHTML = comicStatsHTML(p.stats);
+      const cats = document.querySelector('.photo-cats');
+      if (cats) cats.outerHTML = comicCatsHTML();
+      syncComicSelection();
+      state.stats.comics = p.stats;
+      updateHeader();
+    } catch (err) {
+      const grid = $('#comic-results');
+      if (grid) grid.innerHTML = `<div class="empty-line err">漫画列表加载失败：${h(err.message)}</div>`;
+    }
+  }
+
+  function syncComicSelection() {
+    const p = state.comic;
+    $$('#comic-results .comic-card').forEach((card) => {
+      const id = Number(card.dataset.comicId);
+      const selected = p.selected.has(id);
+      card.classList.toggle('selected', selected);
+      const check = card.querySelector('[data-comic-check]');
+      if (check) check.checked = selected;
+    });
+    const count = $('#comic-selected-count');
+    if (count) count.textContent = String(p.selected.size);
+    $$('[data-action="comic-collect-selected"]').forEach((btn) => { btn.disabled = p.selected.size === 0; });
+    const all = $('#comic-check-all');
+    if (all) all.checked = p.items.length > 0 && p.items.every((item) => p.selected.has(Number(item.id)));
+  }
+
+  async function refreshComicStatus() {
+    if (state.route.name !== 'comics') return;
+    const p = state.comic;
+    try {
+      const wasRunning = [p.scan, p.job, p.merge].some((job) => job && job.state === 'running');
+      const res = await api('/comics/status');
+      p.scan = res.jobs.scan;
+      p.job = res.jobs.collect;
+      p.merge = res.jobs.merge;
+      p.stats = res.stats || p.stats;
+      p.categories = res.categories || p.categories;
+      p.root = res.root || p.root;
+      const banners = $('#comic-banners');
+      if (banners) banners.innerHTML = comicBannersHTML();
+      const kpis = $('#comic-kpis');
+      if (kpis) kpis.innerHTML = comicStatsHTML(p.stats);
+      const cats = document.querySelector('.photo-cats');
+      if (cats) cats.outerHTML = comicCatsHTML();
+      state.stats.comics = p.stats;
+      updateHeader();
+      const nowRunning = [p.scan, p.job, p.merge].some((job) => job && job.state === 'running');
+      if (wasRunning && !nowRunning) {
+        await loadComicList();
+      }
+    } catch (_) {}
+  }
+
+  function startComicPolling() {
+    const busy = () => {
+      const p = state.comic || {};
+      return [p.scan, p.job, p.merge].some((job) => job && job.state === 'running');
+    };
+    pollSubscribe('comic:status', 1200, refreshComicStatus, {
+      when: () => state.route.name === 'comics',
+      immediate: false,
+    }).dynamicEvery = () => (busy() ? 1200 : 5000);
+  }
+
+  async function renderComicsView() {
+    const token = ++renderToken;
+    const p = state.comic;
+    if ($('#search-input')) $('#search-input').value = p.q || '';
+    if ($('#search-wrap')) $('#search-wrap').classList.toggle('has', !!p.q);
+    $('#view').innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
+    try {
+      if (!p.categories.length) await loadComicCategories();
+      if (token !== renderToken) return;
+      const scope = p.state === 'done' ? 'done' : p.state === 'undone' ? 'undone' : 'all';
+      p.scope = scope;
+      const title = scope === 'undone' ? '未打包漫画' : scope === 'done' ? '已打包漫画' : '漫画采集';
+      const subtitle = scope === 'undone'
+        ? '还没生成 CBZ 的汉化漫画；可按分类筛选后批量采集。'
+        : scope === 'done'
+          ? '已生成 CBZ 的汉化漫画，点 CBZ 直接下载或交给阅读器。'
+          : 'Wnacg 同人誌 / 單行本 / 雜誌&短篇 三个汉化入口 · 首次全量扫描，之后定时只扫前三页拿新增。';
+      $('#view').innerHTML = `
+        <div class="page-head photo-head">
+          <div><h1>${title}</h1><p>${subtitle}</p></div>
+          <div class="right">
+            <button class="btn sm" data-action="comic-cat-refresh">刷新分类</button>
+            <button class="btn sm pri" data-action="comic-scan-open">＋ 扫描漫画</button>
+            ${p.scan && p.scan.state === 'running' ? '<button class="btn sm ghost" data-action="comic-scan-stop">停止扫描</button>' : ''}
+          </div>
+        </div>
+        <div id="comic-kpis">${comicStatsHTML(p.stats)}</div>
+        <div id="comic-banners">${comicBannersHTML()}</div>
+        <div class="photo-filterbar">${comicCatsHTML()}${comicFiltersHTML()}</div>
+        ${comicToolbarHTML()}
+        <div id="comic-results" class="photo-grid"><div class="skeleton" style="height:260px"></div></div>
+        <div id="comic-pager"></div>`;
+      await loadComicList();
+      if (token === renderToken) startComicPolling();
+    } catch (err) {
+      if (token === renderToken) $('#view').innerHTML = emptyHTML('漫画采集加载失败', err.message, '重试', 'reload');
+    }
+  }
+
+  function openComicScanModal() {
+    const p = state.comic;
+    const cats = p.categories || [];
+    const pending = cats.filter((cat) => !cat.complete);
+    const selected = new Set((pending.length ? pending : cats).map((cat) => cat.key));
+    const modal = openModal(`
+      ${modalHead('扫描漫画列表')}
+      <div class="mbody">
+        <div class="field"><label>扫描方式</label>
+          <select id="comic-scan-mode">
+            <option value="auto">自动：没全量过的分类先扫完，全量后只扫前三页</option>
+            <option value="full">全量：三类从头重新扫一遍（很慢）</option>
+            <option value="incremental">增量：只扫前三页拿新增</option>
+          </select>
+          <div class="help">首次使用请选「自动」，会按分类断点续扫；扫描只读列表页，不在列表阶段打开详情页。全量完成后自动切到前三页。</div>
+        </div>
+        <div class="field"><label>分类（只扫勾选的）</label>
+          <div class="photo-scan-cats">
+            ${cats.length ? cats.map((cat) => `<label class="check-card"><input type="checkbox" data-comic-scan-cat value="${h(cat.key)}" ${selected.has(cat.key) ? 'checked' : ''}><span class="name">${h(cat.label || cat.key)}</span><span class="desc">${cat.complete ? `已全量 · ${cat.total_pages || 0} 页` : `断点 ${cat.next_page || 1}/${cat.total_pages || '?'} 页`}</span></label>`).join('') : '<div class="help">还没有分类，先点「刷新分类」。</div>'}
+          </div>
+        </div>
+        <div class="field"><label>最多扫多少页（0 = 按分类总页数 / 三页增量）</label>
+          <input type="number" id="comic-scan-max-pages" min="0" max="9999" value="0">
+          <div class="help">用于先小范围试跑；正常首次全量保持 0。</div>
+        </div>
+        <div class="switch-row">
+          <div><div class="label">扫描后自动采集新入库的漫画</div><div class="desc">默认关闭，避免只扫一眼就意外下载；定时任务会按设置里的上限自动入队</div></div>
+          <button class="switch" id="comic-scan-auto-collect"></button>
+        </div>
+        <div class="switch-row">
+          <div><div class="label">清空已扫断点后重扫</div><div class="desc">勾选后 full 模式会从第 1 页开始，已下载的 CBZ 不受影响</div></div>
+          <button class="switch" id="comic-scan-reset"></button>
+        </div>
+      </div>
+      <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" data-action="comic-scan-start">开始扫描</button></div>
+    `, { wide: true });
+    state.comic.scanModal = modal;
+    const auto = modal.q('#comic-scan-auto-collect');
+    if (auto) auto.addEventListener('click', () => auto.classList.toggle('on'));
+    const reset = modal.q('#comic-scan-reset');
+    if (reset) reset.addEventListener('click', () => reset.classList.toggle('on'));
+  }
+
+  async function openComicDetail(id) {
+    try {
+      const res = await api(`/comics/${id}`);
+      const book = res.book || {};
+      if (state.comic.detailModal) { try { state.comic.detailModal.close(); } catch (_) {} }
+      const tags = (book.tags || []).map((tag) => `<span>${h(tag)}</span>`).join('') || '<span class="dim">暂无标签</span>';
+      const chapters = (book.chapters || []).map((chapter, index) => `<li><b>${h(chapter.title || `第${index + 1}话`)}</b><span>${chapter.page_count || 0} 页</span></li>`).join('');
+      const cover = book.cover_url ? thumbURL(book.cover_url, 520, book.updated_at || '') : '';
+      const modal = openModal(`
+        ${modalHead(book.title || '漫画详情')}
+        <div class="mbody comic-detail">
+          <div class="comic-detail-head">
+            ${cover ? `<img src="${h(cover)}" alt="${h(book.title || '')}">` : '<div class="photo-noimg">无封面</div>'}
+            <div>
+              <div class="photo-meta"><span>${h(book.category_label || '未分类')}</span><span>${h(book.published_at || '')}</span></div>
+              <div class="comic-detail-stats"><b>${book.page_count || 0}</b> 页 · <b>${book.chapter_count || (book.chapters || []).length || 0}</b> 话 · <b>${h(COMIC_STATE_LABEL[book.state] || book.state || '')}</b></div>
+              <div class="photo-tags">${tags}</div>
+              <div class="help">作者：${h(book.author || '未知')}${book.detail_scraped_at ? ` · 详情同步于 ${h(book.detail_scraped_at)}` : ' · 详情未同步'}</div>
+            </div>
+          </div>
+          <div class="comic-detail-desc">${h(book.description || '暂无简介')}</div>
+          ${chapters ? `<div class="comic-chapters"><h3>章节</h3><ul>${chapters}</ul></div>` : ''}
+          ${book.error ? `<div class="photo-error">${h(book.error)}</div>` : ''}
+        </div>
+        <div class="mfoot">
+          <button class="btn ghost" data-action="comic-sync" data-id="${book.id}">同步详情</button>
+          <button class="photo-fav ${book.favorite ? 'on' : ''}" data-action="comic-fav" data-id="${book.id}">${book.favorite ? '★ 已收藏' : '☆ 收藏'}</button>
+          ${book.has_cbz ? `<a class="btn" href="/api/comics/${book.id}/cbz" target="_blank" rel="noopener">下载 CBZ</a>` : ''}
+          <button class="btn pri" data-action="comic-collect" data-id="${book.id}">${book.state === 'done' ? '重新采集' : '采集这本'}</button>
+          <button class="btn ghost" data-close>关闭</button>
+        </div>
+      `, { wide: true });
+      state.comic.detailModal = modal;
+    } catch (err) { toast(err.message, 'err'); }
+  }
+
+  async function comicCollectSelected() {
+    const p = state.comic;
+    if (!p.selected.size) { toast('先勾选要采集的漫画', 'err'); return; }
+    try {
+      const res = await api('/comics/collect', { method: 'POST', body: { ids: Array.from(p.selected), force: true } });
+      toast(res.message || '已加入漫画采集队列', 'ok');
+      p.selected.clear();
+      await refreshComicStatus();
+      await loadComicList();
+    } catch (err) { toast(err.message, 'err'); }
+  }
+
+  async function renderComicSettingsView() {
+    await loadHealth();
+    try { state.settings = (await api(gurl('/settings'))).settings || {}; } catch (_) {}
+    try {
+      const status = await api('/comics/status');
+      state.comic.stats = status.stats || state.comic.stats;
+      state.comic.categories = status.categories || state.comic.categories;
+    } catch (_) {}
+    const s = state.settings || {};
+    const health = state.health || {};
+    const free = health.disk_free || 0;
+    const rootVal = s.download_root || '';
+    const subdirVal = s.comic_subdir == null ? '漫画' : s.comic_subdir;
+    const rootBase = String(rootVal).replace(/[\\/]+$/, '');
+    const subClean = String(subdirVal).replace(/^[\\/]+|[\\/]+$/g, '');
+    const rootHelp = `${rootBase || '全局下载目录'}${subClean ? '/' + subClean : ''}/分类/标题 [站点ID].cbz`;
+    $('#view').innerHTML = `
+      <div class="page-head set-head">
+        <div class="ph-main">
+          <h1>漫画设置</h1>
+          <p>Wnacg 汉化漫画 · 独立下载目录、独立扫描/采集/合并队列。只影响漫画分区，不碰写真和短剧。</p>
+        </div>
+        <div class="right">
+          <span class="set-dirty hidden" id="set-dirty"><i></i>未保存</span>
+          <button class="btn ghost hidden" id="set-reset" data-action="settings-reset">撤销</button>
+          <button class="btn pri" data-action="settings-save">保存设置</button>
+        </div>
+      </div>
+      <div class="set-layout">
+        <nav class="set-tabs">
+          <button class="on" data-action="set-jump" data-target="set-comic-storage"><b>存储</b><span>独立下载根与子目录</span></button>
+          <button data-action="set-jump" data-target="set-comic-collect"><b>采集</b><span>扫描、章节与页并发</span></button>
+          <button data-action="set-jump" data-target="set-comic-cbz"><b>CBZ</b><span>转码、压缩与质量</span></button>
+          <button data-action="set-jump" data-target="set-comic-runtime"><b>运行状态</b><span>分类进度、磁盘、版本</span></button>
+        </nav>
+        <div class="set-wrap">
+          <section class="panel set-card" id="set-comic-storage">
+            <div class="set-card-head"><div class="set-idx">1</div><div><h2>存储</h2><p>漫画 CBZ 独立落盘，路径是「根目录 / 漫画子目录 / 分类 / 标题 [站点ID].cbz」。</p></div></div>
+            <div class="set-card-body"><div class="set-grid">
+              <div class="field span2"><label>漫画独立下载根目录</label>
+                <div class="field-row">
+                  <input type="text" data-setting="download_root" id="setting-root" value="${h(rootVal)}" placeholder="留空沿用全局下载根目录">
+                  <button class="btn sm" data-action="browse-path">浏览</button>
+                  <button class="btn sm" data-action="check-path">检测</button>
+                </div>
+                <div class="help" id="path-check">保存后只影响漫画。实际写入：${h(rootHelp)}</div>
+              </div>
+              <div class="field"><label>漫画子目录（可留空）</label>
+                <input type="text" data-setting="comic_subdir" value="${h(subdirVal)}" placeholder="留空 = 直接放根目录">
+                <div class="help">默认「漫画」，避免和写真/短剧目录混在一起。</div>
+              </div>
+              <div class="field"><label>漫画磁盘最低保留（GB）</label>
+                <input type="number" min="0" max="200" step="1" data-setting="min_free_gb" value="${h(s.min_free_gb || '3')}">
+                <div class="help">只对漫画队列生效，低于该值停止入队。</div>
+              </div>
+            </div></div>
+          </section>
+          <section class="panel set-card" id="set-comic-collect">
+            <div class="set-card-head"><div class="set-idx">2</div><div><h2>采集</h2><p>列表扫描一次拿整页，不在列表阶段打开详情；采集时才读详情和阅读器页表。总下载并发 = 同时采集本数 × 每章图片并发。</p></div></div>
+            <div class="set-card-body"><div class="set-grid">
+              <div class="field"><label>列表扫描并发（页）</label><input type="number" min="1" max="32" step="1" data-setting="comic_scan_workers" value="${h(s.comic_scan_workers || '6')}"><div class="help">首次全量 8000+ 页，默认 6；站点不抖可调到 8-12。</div></div>
+              <div class="field"><label>章节清单并发（话）</label><input type="number" min="1" max="16" step="1" data-setting="comic_chapter_workers" value="${h(s.comic_chapter_workers || '3')}"><div class="help">合集有多话时，同时读几个阅读器页表。单行本通常只有 1 话。</div></div>
+              <div class="field"><label>每章图片并发</label><input type="number" min="1" max="16" step="1" data-setting="comic_page_workers" value="${h(s.comic_page_workers || '6')}"><div class="help">一本内的图片同时下载数。</div></div>
+              <div class="field"><label>同时采集漫画数</label><input type="number" min="1" max="4" step="1" data-setting="comic_book_concurrency" value="${h(s.comic_book_concurrency || '2')}"><div class="help">总下载线程 = 本值 × 每章图片并发。站点限流或磁盘吃紧时降到 1。</div></div>
+              <div class="field"><label>批量采集兜底上限</label><input type="number" min="1" max="1000" step="1" data-setting="comic_batch_limit" value="${h(s.comic_batch_limit || '30')}"><div class="help">仅接口未传 limit 时使用；页面「采集选中」不受此限制。</div></div>
+              <div class="field"><label>扫描后自动入队上限</label><input type="number" min="0" max="500" step="1" data-setting="comic_auto_collect_limit" value="${h(s.comic_auto_collect_limit || '30')}"><div class="help">0 = 扫描后不自动采集。</div></div>
+              <div class="field"><label>保留原图</label><select data-setting="comic_keep_images"><option value="0" ${String(s.comic_keep_images || '0') === '0' ? 'selected' : ''}>关闭（打包后删除原图）</option><option value="1" ${String(s.comic_keep_images || '0') === '1' ? 'selected' : ''}>保留（排障用）</option></select><div class="help">开启后原图放在 CBZ 同目录的「标题_images」。</div></div>
+            </div></div>
+          </section>
+          <section class="panel set-card" id="set-comic-cbz">
+            <div class="set-card-head"><div class="set-idx">3</div><div><h2>CBZ</h2><p>阅读器里的每张图按顺序写入 CBZ；webp 等内容按文件头嗅探，需要时转 JPEG，避免阅读器不认后缀。</p></div></div>
+            <div class="set-card-body"><div class="set-grid">
+              <div class="field"><label>兜底转码</label><select data-setting="comic_cbz_transcode"><option value="1" ${String(s.comic_cbz_transcode ?? '1') === '1' ? 'selected' : ''}>开启（webp/avif 转 JPEG）</option><option value="0" ${String(s.comic_cbz_transcode ?? '1') === '0' ? 'selected' : ''}>关闭（原格式照装）</option></select><div class="help">这次实测站点图片后缀 .jpg 实际可能是 webp，建议开启。</div></div>
+              <div class="field"><label>按需压缩</label><select data-setting="comic_cbz_shrink"><option value="1" ${String(s.comic_cbz_shrink ?? '1') === '1' ? 'selected' : ''}>开启（仅压超阈值的大图）</option><option value="0" ${String(s.comic_cbz_shrink ?? '1') === '0' ? 'selected' : ''}>关闭（原图直通）</option></select></div>
+              <div class="field"><label>压缩长边上限</label><input type="number" min="0" max="8000" step="100" data-setting="comic_cbz_max_side" value="${h(s.comic_cbz_max_side || '1800')}"><div class="help">0=不压缩；1800 足够全屏阅读。</div></div>
+              <div class="field"><label>压缩质量</label><input type="number" min="1" max="100" step="1" data-setting="comic_cbz_quality" value="${h(s.comic_cbz_quality || '88')}"></div>
+              <div class="field"><label>并行转码/缩放页数</label><input type="number" min="1" max="8" step="1" data-setting="comic_pdf_workers" value="${h(s.comic_pdf_workers || '2')}"><div class="help">一本内同时处理几页；多核 NAS 可到 4。</div></div>
+            </div></div>
+          </section>
+          <section class="panel set-card" id="set-comic-runtime">
+            <div class="set-card-head"><div class="set-idx">4</div><div><h2>运行状态</h2><p>分类全量进度与磁盘余量。</p></div></div>
+            <div class="set-card-body"><div class="set-grid">
+              <div class="field"><label>版本</label><input type="text" value="${h(health.version || '')}" readonly></div>
+              <div class="field"><label>磁盘剩余</label><input type="text" value="${free ? fmtBytes(free) : '--'}" readonly></div>
+              <div class="field"><label>分类全量</label><input type="text" value="${(state.comic.stats || {}).categories_complete || 0} / ${(state.comic.stats || {}).categories || 0}" readonly></div>
+            </div></div>
+          </section>
+          <p class="foot-note">漫画只保存在本地。请遵守站点条款与当地法律法规，不要公开传播下载内容。</p>
+        </div>
+      </div>`;
   }
 
   async function photoScanStart(payload, close = null) {
@@ -3981,6 +4683,7 @@
         </div>
         <div class="right">
           <button class="btn" id="sub-pause-btn" data-action="subtitle-pause">暂停队列</button>
+          <button class="btn" id="sub-stop-btn" data-action="subtitle-stop">停止队列</button>
           <button class="btn" data-action="sub-save">保存配置</button>
           <button class="btn pri" data-action="subtitle-queue">生成缺失字幕</button>
         </div>
@@ -4371,6 +5074,7 @@
 
   async function renderSettingsView() {
     if (state.group === 'photo') { await renderPhotoSettingsView(); return; }
+    if (state.group === 'comic') { await renderComicSettingsView(); return; }
     await loadHealth();
     try { state.settings = (await api(gurl('/settings'))).settings || {}; } catch (_) {}
     const s = state.settings || {};
@@ -4750,9 +5454,11 @@
   function subStatsHTML(st, res) {
     const c = st.counts || {};
     const eta = subEta(st.eta_seconds);
-    const paused = st.paused
+    const stopped = (!st.enabled || !st.queue_running)
+      ? `<div class="sub-paused"><b>队列已停止</b><span>点右上「启动队列」开始处理；停止状态重启后仍保持</span></div>` : '';
+    const paused = (!stopped && st.paused)
       ? `<div class="sub-paused"><b>队列已暂停</b><span>${h(st.paused_reason || '手动暂停')}，点右上「继续队列」恢复</span></div>` : '';
-    return paused + [
+    return stopped + paused + [
       subStatTile('running', '进行中', c.running || 0,
         st.workers ? `${st.workers} 路并行` : '空闲', 'blue'),
       subStatTile('queued', '排队', c.queued || 0, eta ? `预计 ${eta}` : '等待调度', ''),
@@ -4942,7 +5648,11 @@
         meta.textContent = `共 ${subUI.total} 条${auto}`;
       }
       const pauseBtn = $('#sub-pause-btn');
+      const stopBtn = $('#sub-stop-btn');
+      const stopped = (!st.enabled || !st.queue_running);
       if (pauseBtn) {
+        // 队列已停止时“暂停/继续”没意义，隐藏；运行中才按 paused 切换。
+        pauseBtn.style.display = stopped ? 'none' : '';
         if (st.paused) {
           pauseBtn.textContent = '继续队列';
           pauseBtn.dataset.action = 'subtitle-resume';
@@ -4951,6 +5661,17 @@
           pauseBtn.textContent = '暂停队列';
           pauseBtn.dataset.action = 'subtitle-pause';
           pauseBtn.classList.remove('sub-on');
+        }
+      }
+      if (stopBtn) {
+        if (stopped) {
+          stopBtn.textContent = '启动队列';
+          stopBtn.dataset.action = 'subtitle-start';
+          stopBtn.classList.add('sub-on');
+        } else {
+          stopBtn.textContent = '停止队列';
+          stopBtn.dataset.action = 'subtitle-stop';
+          stopBtn.classList.remove('sub-on');
         }
       }
       const jobs = res.jobs || [];
@@ -5064,7 +5785,7 @@
       const name = modal.q('#picker-new-name').value.trim();
       if (!name) { toast('请输入文件夹名', 'err'); return; }
       try {
-        const res = await api('/fs/mkdir', { method: 'POST', body: { parent: current, name } });
+        const res = await api('/fs/mkdir', { method: 'POST', body: { parent: current, name, group: state.group } });
         modal.q('#picker-new-name').value = '';
         toast('文件夹已创建', 'ok');
         load(res.path);
@@ -5074,7 +5795,7 @@
       if (!data) return;
       if (input) input.value = data.current;
       try {
-        const res = await api('/settings/check-path', { method: 'POST', body: { path: data.current } });
+        const res = await api('/settings/check-path', { method: 'POST', body: { path: data.current, group: state.group } });
         const message = $('#path-check');
         if (message) message.innerHTML = `目录可用：<code>${h(res.path)}</code> · 剩余 ${fmtBytes(res.free || 0)}`;
       } catch (err) { toast(err.message, 'err'); }
@@ -5533,6 +6254,14 @@
       loadPhotoList();
       return;
     }
+    if (state.route.name === 'comics') {
+      state.comic.q = state.q;
+      state.comic.page = 1;
+      state.comic.selected.clear();
+      updateHeader();
+      loadComicList();
+      return;
+    }
     updateBatchBar();
     updateHeader();
     updateSidebarCounts();
@@ -5663,7 +6392,7 @@
       case 'photo-stop':
         try {
           await api('/photos/collect/stop', { method: 'POST' });
-          toast('已停止写真队列，当前这一本会完成', 'ok');
+          toast('已停止写真采集队列，正在合并的 CBZ 会继续完成', 'ok');
           if (state.route.name === 'tasks' && state.group === 'photo') await loadPhotoTaskCenter(true);
           else await refreshPhotoStatus();
         } catch (err) { toast(err.message, 'err'); }
@@ -5685,6 +6414,129 @@
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
+      case 'comic-task-refresh': await loadComicTaskCenter(false); break;
+      case 'comic-cat-refresh': {
+        try {
+          const res = await api('/comics/categories/refresh', { method: 'POST', timeout: 60000 });
+          state.comic.categories = res.categories || [];
+          toast(res.message || '漫画分类已刷新', 'ok');
+          await renderComicsView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'comic-scan-open': openComicScanModal(); break;
+      case 'comic-scan-stop':
+        try {
+          await api('/comics/scan/stop', { method: 'POST' });
+          toast('已请求停止漫画扫描', 'ok');
+          if (state.route.name === 'tasks') await loadComicTaskCenter(false);
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      case 'comic-scan-start': {
+        const modal = state.comic.scanModal;
+        if (!modal) break;
+        const mode = (modal.q('#comic-scan-mode') || {}).value || 'auto';
+        const maxPages = Number((modal.q('#comic-scan-max-pages') || {}).value || 0);
+        const categories = Array.from(modal.mask.querySelectorAll('[data-comic-scan-cat]')).filter((box) => box.checked).map((box) => box.value);
+        const autoCollect = !!(modal.q('#comic-scan-auto-collect') || {}).classList?.contains('on');
+        const reset = !!(modal.q('#comic-scan-reset') || {}).classList?.contains('on');
+        try {
+          const res = await api('/comics/scan', { method: 'POST', body: { mode, categories, max_pages: maxPages, auto_collect: autoCollect, reset }, timeout: 60000 });
+          toast(res.message || '已开始扫描漫画', 'ok');
+          modal.close();
+          state.comic.scanModal = null;
+          if (state.route.name === 'tasks') await loadComicTaskCenter(false);
+          else { await renderComicsView(); await refreshComicStatus(); }
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'comic-cat': {
+        const p = state.comic;
+        if (p.categories.length === 0) { try { await loadComicCategories(); } catch (_) {} }
+        p.category = el.dataset.cat || '';
+        p.page = 1;
+        p.selected.clear();
+        await renderComicsView();
+        break;
+      }
+      case 'comic-state': {
+        const p = state.comic;
+        p.state = el.dataset.state || 'all';
+        p.page = 1;
+        p.selected.clear();
+        await renderComicsView();
+        break;
+      }
+      case 'comic-page': {
+        const p = state.comic;
+        p.page = Math.max(1, Number(el.dataset.page || 1));
+        p.selected.clear();
+        await loadComicList();
+        break;
+      }
+      case 'comic-collect-selected': await comicCollectSelected(); break;
+      case 'comic-collect-undone': {
+        try {
+          const res = await api('/comics/collect', { method: 'POST', body: { state: 'undone', limit: 100, force: true } });
+          toast(res.message || '已加入漫画采集队列', 'ok');
+          if (state.route.name === 'tasks') await loadComicTaskCenter(false);
+          else await refreshComicStatus();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'comic-stop':
+        try {
+          await api('/comics/collect/stop', { method: 'POST' });
+          toast('已停止漫画采集队列，正在合并的 CBZ 会继续完成', 'ok');
+          if (state.route.name === 'tasks') await loadComicTaskCenter(false);
+          else await refreshComicStatus();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      case 'comic-merge-stop':
+        try {
+          await api('/comics/merge/stop', { method: 'POST' });
+          toast('已停止 CBZ 合并', 'ok');
+          if (state.route.name === 'tasks') await loadComicTaskCenter(false);
+          else await refreshComicStatus();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      case 'comic-collect': {
+        try {
+          const res = await api(`/comics/${id}/collect`, { method: 'POST', body: { force: true } });
+          toast(res.message || '已加入漫画采集队列', 'ok');
+          if (state.comic.detailModal) { try { state.comic.detailModal.close(); state.comic.detailModal = null; } catch (_) {} }
+          if (state.route.name === 'tasks') await loadComicTaskCenter(false);
+          else { await refreshComicStatus(); await loadComicList(); }
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'comic-fav': {
+        try {
+          const res = await api(`/comics/${id}/favorite`, { method: 'POST' });
+          toast(res.message || '已更新收藏', 'ok');
+          if (state.comic.detailModal) await openComicDetail(id);
+          else await loadComicList();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'comic-detail': await openComicDetail(id); break;
+      case 'comic-sync': {
+        try {
+          el.disabled = true;
+          const res = await api(`/comics/${id}/detail`, { method: 'POST', timeout: 60000 });
+          toast(res.message || '漫画详情已更新', 'ok');
+          await openComicDetail(id);
+        } catch (err) { toast(err.message, 'err'); el.disabled = false; }
+        break;
+      }
+      case 'comic-banner-close': {
+        const key = el.dataset.key || '';
+        const stamp = el.dataset.stamp || '';
+        if (key) state.comic.dismissed.add(`${key}:${stamp}`);
+        const banners = $('#comic-banners');
+        if (banners) banners.innerHTML = comicBannersHTML();
+        break;
+      }
       case 'open-hub': navigate('/hub'); break;
       case 'enter-group': enterGroup(el.dataset.group); break;
       case 'open-creators': navigate('/creators'); break;
@@ -5700,6 +6552,7 @@
       case 'set-module': {
         const mod = el.dataset.module;
         if (mod === 'xr') { navigate('/photos'); break; }
+        if (mod === 'wnacg') { navigate('/comics'); break; }
         state.module = mod; state.page = 1;
         state.selected.clear(); state.filteredIds = []; updateBatchBar();
         if (mod === 'all') {
@@ -6506,6 +7359,16 @@
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
+      case 'subtitle-stop':
+      case 'subtitle-start': {
+        try {
+          const action = el.dataset.action === 'subtitle-stop' ? 'stop' : 'start';
+          const res = await api(gurl(`/subtitles/${action}`), { method: 'POST', body: {} });
+          toast(res.message || 'ok', 'ok');
+          loadSubtitleBoard();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
       case 'subtitle-cancel': {
         try {
           await api(gurl(`/subtitles/${id}/cancel`), { method: 'POST', body: {} });
@@ -7046,6 +7909,22 @@
       p.page = 1;
       p.selected.clear();
       renderPhotosView();
+    } else if (event.target.id === 'comic-check-all') {
+      const p = state.comic;
+      p.selected.clear();
+      if (event.target.checked) p.items.forEach((item) => p.selected.add(Number(item.id)));
+      syncComicSelection();
+    } else if (event.target.matches('[data-comic-check]')) {
+      const p = state.comic;
+      const id = Number(event.target.dataset.comicCheck);
+      if (event.target.checked) p.selected.add(id); else p.selected.delete(id);
+      syncComicSelection();
+    } else if (event.target.id === 'comic-sort-filter') {
+      const p = state.comic;
+      p.sort = event.target.value;
+      p.page = 1;
+      p.selected.clear();
+      loadComicList();
     } else if (event.target.id === 'q-sort') {
       queueState().sort = event.target.value;
       queueState().page = 1;
@@ -7129,7 +8008,7 @@
     }
   });
 
-  $('#btn-scan').addEventListener('click', () => state.group === 'photo' ? openPhotoScanModal() : openScanModal());
+  $('#btn-scan').addEventListener('click', () => state.group === 'photo' ? openPhotoScanModal() : state.group === 'comic' ? openComicScanModal() : openScanModal());
   $('#btn-notify').addEventListener('click', (event) => {
     event.stopPropagation();
     const panel = $('#notify-panel');
@@ -7208,6 +8087,7 @@
       await renderHubView();
     } else if (r.name === 'library' || r.name === 'module') {
       if (state.group === 'photo') { navigate('/photos'); return; }
+      if (state.group === 'comic') { navigate('/comics'); return; }
       if (r.name === 'module') {
         const mod = MODULES.find((m) => m.key === r.module);
         if (mod) setGroup(mod.group);
@@ -7244,6 +8124,12 @@
       state.photo.state = scope;
       loadStats();
       await renderPhotosView();
+    } else if (r.name === 'comics') {
+      setGroup('comic');
+      const scope = r.comic_scope || 'all';
+      state.comic.scope = scope;
+      state.comic.state = scope;
+      await renderComicsView();
     } else if (r.name === 'scans') {
       await renderScansView();
     } else if (r.name === 'settings') {
@@ -7270,7 +8156,8 @@
     const routeName = state.route.name;
     const skipBootStats = routeName === 'hub'
       || routeName === 'library' || routeName === 'module'
-      || (state.group === 'photo' && (routeName === 'settings' || routeName === 'tasks'));
+      || (state.group === 'photo' && (routeName === 'settings' || routeName === 'tasks'))
+      || (state.group === 'comic' && (routeName === 'settings' || routeName === 'tasks'));
     if (!skipBootStats) loadStats();
     updateNotifications();
     renderSidebar();
@@ -7294,7 +8181,8 @@
           || ((activity.scan || {}).state === 'running')
           || ((activity.covers || {}).state === 'running')
           || ((activity.translate || {}).state === 'running')
-          || (((state.photo || {}).merge || {}).state === 'running');
+          || (((state.photo || {}).merge || {}).state === 'running')
+          || (((state.comic || {}).job || {}).state === 'running');
         return busy ? 2000 : 8000;
       },
     });

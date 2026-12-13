@@ -201,6 +201,24 @@ class PhotoManagerTests(unittest.TestCase):
             self.assertEqual(len(ids), 2)
             db.conn.close()
 
+    def test_refresh_categories_keeps_scanned_page_stats(self):
+        # 导航刷新不带 total_pages/total_sets，不能用 0 覆盖扫描记录的真实值。
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "photo.db")
+            manager = PhotoManager(db, Settings(db), scraper=FakeXiuren())
+            manager.store.replace_categories([{
+                "key": "cat", "label": "分类", "url": "/cat", "kind": "leaf",
+                "total_pages": 7, "total_sets": 120,
+            }])
+            # 模拟 /photos/nav/refresh：导航项没有分页统计
+            manager.store.replace_categories([{
+                "key": "cat", "label": "分类", "url": "/cat", "kind": "leaf",
+            }])
+            cat = manager.store.category("cat")
+            self.assertEqual(cat["total_pages"], 7)
+            self.assertEqual(cat["total_sets"], 120)
+            db.conn.close()
+
     def test_hidden_categories_filter_tree_list_tags_and_stats(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Database(Path(tmp) / "photo.db")

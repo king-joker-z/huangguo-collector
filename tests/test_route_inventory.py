@@ -15,6 +15,16 @@ from app.main import app
 FRONTEND_PATHS = {
     "/api/activity",
     "/api/art/refresh",
+    "/api/comics",
+    "/api/comics/categories",
+    "/api/comics/categories/refresh",
+    "/api/comics/collect",
+    "/api/comics/collect/stop",
+    "/api/comics/merge/stop",
+    "/api/comics/scan",
+    "/api/comics/scan/stop",
+    "/api/comics/status",
+    "/api/comics/tags",
     "/api/covers",
     "/api/covers/backfill",
     "/api/creator-subs",
@@ -78,6 +88,11 @@ FRONTEND_PATHS = {
 }
 
 DYNAMIC_PATHS = {
+    "/api/comics/{book_id}",
+    "/api/comics/{book_id}/cbz",
+    "/api/comics/{book_id}/collect",
+    "/api/comics/{book_id}/detail",
+    "/api/comics/{book_id}/favorite",
     "/api/dramas/{drama_id}",
     "/api/dramas/{drama_id}/favorite",
     "/api/dramas/{drama_id}/subscribe",
@@ -116,4 +131,5 @@ class RouteInventoryTests(unittest.TestCase):
     def test_route_count_does_not_shrink(self):
         # 2026-12 拆分层前是 119 条；补回 /covers/backfill 后 120 条。
         # 2.3.3 删掉 PDF 相关功能（cbz/convert、cbz/status、pdf-repair×2）后为 116 条。
-        self.assertGreaterEqual(len(self.paths), 116)
+        # 2.3.7 新增漫画分区 15 条 /api/comics* 路由。
+        self.assertGreaterEqual(len(self.paths), 131)
