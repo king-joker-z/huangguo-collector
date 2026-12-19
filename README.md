@@ -38,9 +38,17 @@
 - **卡片**：封面 + 站点 ID + 评分 + 题材/集数角标；标题、上线日期、播放量、下载状态、题材标签、分集进度；底部固定「下载整部 / 详情 / 订阅 / 观看 / 收藏」操作栏。
 - **筛选弹窗**：模块、状态、评分、年份、题材、自建标签，全部带数量。
 - **批量条**：勾选后底部出现，支持批量下载整部、只下更新、加标签、同步详情、收藏。
+- **滚动快捷按钮**：长列表页面右下角提供「到顶 / 到底」两个浮动按钮，一键跳到页面顶部或底部（页面可滚动时自动出现，已在顶部/底部时自动禁用）。
 - **详情页**：封面、评分、题材、简介、下载进度、体积估算、分集网格、NFO 操作；桌面 3 栏，窄屏自动折叠。
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
+
+## 2.3.18 一键到顶 / 到底
+
+- 页面右下角新增浮动「到顶 / 到底」按钮：长列表用滚轮翻页太慢，点一下即可平滑滚到页面顶部或底部；系统开启「减少动态效果」时改为瞬间跳转。
+- 页面可滚动时按钮自动出现，很短不需要滚动的页面不占位置；已经在顶部时「到顶」禁用、已经在底部时「到底」禁用，滚动/缩放/异步加载内容后会自动刷新状态。
+- 按钮层级低于顶栏、批量条、移动底部导航和弹窗，不会盖住已有操作栏。
+- 全量 **546 条测试通过**；新增前端滚动按钮结构 / 动作绑定 / 样式守卫测试。
 
 ## 2.3.17 漫画按分类批量采集
 
@@ -1492,12 +1500,12 @@ huangguo-collector/
 
 镜像已发布到 Docker Hub（`linux/amd64`，适配 Z4 Pro）：
 
-- **镜像**：`jokermelove/huangguo-collector:2.3.17`（另有 `latest`）
+- **镜像**：`jokermelove/huangguo-collector:2.3.18`（另有 `latest`）
 - **GitHub**：<https://github.com/king-joker-z/huangguo-collector>
 - **Actions**：推送到 `main` 自动构建并推送 Docker Hub，也可在 Actions 页手动 `Run workflow`
 
 ```sh
-docker pull jokermelove/huangguo-collector:2.3.17
+docker pull jokermelove/huangguo-collector:2.3.18
 ```
 
 ### 方式 A：极空间直接拉取镜像（推荐）
@@ -1523,7 +1531,7 @@ docker compose -f docker-compose.zspace.yml up -d
 本机有 Docker 时：
 
 ```sh
-docker build --platform linux/amd64 -t jokermelove/huangguo-collector:2.3.17 .
+docker build --platform linux/amd64 -t jokermelove/huangguo-collector:2.3.18 .
 # 或
 docker compose up -d --build
 ```

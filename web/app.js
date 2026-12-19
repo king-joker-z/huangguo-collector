@@ -391,6 +391,58 @@
     }, action ? 8000 : 3600);
   }
 
+  // ------------------------------------------------------------ 页面滚动快捷按钮
+  // 列表页卡片很多，滚轮到顶/底太慢；右下角浮层「到顶 / 到底」一键跳转。
+  // 页面本身是 window/document 滚动（侧栏是 sticky），所以直接滚 window。
+  let scrollDockPending = false;
+
+  function scrollRoot() {
+    return document.scrollingElement || document.documentElement || document.body;
+  }
+
+  function updateScrollDock() {
+    scrollDockPending = false;
+    const dock = $('#scroll-dock');
+    if (!dock) return;
+    const root = scrollRoot();
+    const viewport = window.innerHeight || (document.documentElement ? document.documentElement.clientHeight : 0) || 0;
+    const height = root ? root.scrollHeight : 0;
+    const max = Math.max(0, height - viewport);
+    const y = typeof window.scrollY === 'number'
+      ? window.scrollY
+      : (root ? root.scrollTop || 0 : 0);
+    // 页面可滚动才显示；很短、一屏能看全的页面不占位置。
+    dock.classList.toggle('show', max > 24);
+    const topBtn = $('#scroll-top-btn');
+    const bottomBtn = $('#scroll-bottom-btn');
+    if (topBtn) topBtn.disabled = y <= 4;
+    if (bottomBtn) bottomBtn.disabled = y >= max - 4;
+  }
+
+  function scheduleScrollDock() {
+    if (scrollDockPending) return;
+    scrollDockPending = true;
+    const raf = window.requestAnimationFrame || ((fn) => setTimeout(fn, 16));
+    raf(updateScrollDock);
+  }
+
+  function scrollPageTo(edge) {
+    const root = scrollRoot();
+    const viewport = window.innerHeight || (document.documentElement ? document.documentElement.clientHeight : 0) || 0;
+    const top = edge === 'bottom'
+      ? Math.max(0, (root ? root.scrollHeight : 0) - viewport)
+      : 0;
+    const reduce = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    const behavior = reduce ? 'auto' : 'smooth';
+    try {
+      window.scrollTo({ top, behavior });
+    } catch (_) {
+      window.scrollTo(0, top);
+    }
+    // 平滑滚动是异步的，滚动过程会持续触发 scroll 事件重新计算按钮状态。
+    scheduleScrollDock();
+  }
+
   // ---------------------------------------------------------------- 轮询调度
   // 审计 P1-6 / P1-4：以前每个视图自己 setTimeout/setInterval，写真页同时有
   // activity 2s + photo 1.2s + queue 1.2s，NAS 上就是持续的小请求风暴；五个
@@ -6392,6 +6444,8 @@
     const action = el.dataset.action;
     const id = Number(el.dataset.id || 0);
     switch (action) {
+      case 'scroll-top': scrollPageTo('top'); break;
+      case 'scroll-bottom': scrollPageTo('bottom'); break;
       case 'open-scan': openScanModal(); break;
       case 'open-filter': openFilterModal(); break;
       case 'photo-cats-toggle': {
@@ -8127,6 +8181,17 @@
   });
   $('#side-backdrop').addEventListener('click', closeMobileSidebar);
 
+  // 滚动快捷按钮：滚动/改窗口大小/内容高度变化（异步加载卡片、筛选结果）都刷新可用状态。
+  window.addEventListener('scroll', scheduleScrollDock, { passive: true });
+  window.addEventListener('resize', scheduleScrollDock);
+  if (window.ResizeObserver) {
+    const scrollDockObserver = new ResizeObserver(scheduleScrollDock);
+    scrollDockObserver.observe(document.body);
+    const viewEl = $('#view');
+    if (viewEl) scrollDockObserver.observe(viewEl);
+  }
+  updateScrollDock();
+
   window.addEventListener('hashchange', () => {
     state.route = parseHash();
     if (state.route.name === 'module') {
@@ -8216,6 +8281,7 @@
     updateSidebarCounts();
     // 后台扫描/下载结束后的自动刷新不跳回顶部，避免用户正在浏览时被“闪一下”
     if (!opts.keepScroll) window.scrollTo({ top: 0 });
+    scheduleScrollDock();
   }
 
   async function boot() {
