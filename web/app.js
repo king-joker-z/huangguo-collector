@@ -32,7 +32,7 @@
   };
   const GROUP_ROUTES = {
     duanju: new Set(['hub', 'library', 'module', 'drama', 'tasks', 'subscriptions', 'settings', 'health', 'downloads', 'subtitles', 'updates', 'scans', 'schedules', 'tags', 'duplicates']),
-    film: new Set(['hub', 'library', 'module', 'drama', 'tasks', 'subscriptions', 'settings', 'health', 'downloads', 'subtitles', 'updates', 'scans', 'schedules', 'tags', 'creators']),
+    film: new Set(['hub', 'library', 'module', 'drama', 'tasks', 'subscriptions', 'settings', 'health', 'downloads', 'subtitles', 'updates', 'scans', 'schedules', 'tags', 'creators', 'creator']),
     photo: new Set(['hub', 'photos', 'tasks', 'schedules', 'settings']),
     comic: new Set(['hub', 'comics', 'tasks', 'schedules', 'settings']),
   };
@@ -110,6 +110,9 @@
     subUpdates: 0,
     subAuto: 0,
     creators: [],
+    creatorFocus: null,
+    creatorFresh: true,
+    detailFromCreator: 0,
     schedules: [],
     duplicates: [],
     dupTotal: 0,
@@ -695,6 +698,7 @@
     if (parts[0] === 'hub' || parts[0] === 'home') return { name: 'hub' };
     if (parts[0] === 'module' && parts[1]) return { name: 'module', module: parts[1] };
     if (parts[0] === 'drama' && parts[1]) return { name: 'drama', id: Number(parts[1]) };
+    if (parts[0] === 'creator' && parts[1]) return { name: 'creator', id: Number(parts[1]) };
     if (parts[0] === 'photo-undone') return { name: 'photos', photo_scope: 'undone' };
     if (parts[0] === 'photo-done') return { name: 'photos', photo_scope: 'done' };
     if (parts[0] === 'photos') {
@@ -716,6 +720,14 @@
     location.hash = path;
   }
 
+  function openDrama(id) {
+    // 记住是不是从「博主的影片」点进去的，详情页返回时能回到该博主列表（保留筛选）
+    state.detailFromCreator = (state.route.name === 'creator' && state.creatorFocus)
+      ? (Number(state.creatorFocus.id) || 0)
+      : 0;
+    navigate(`/drama/${id}`);
+  }
+
   function updateDocumentTitle() {
     const r = state.route;
     if (r.name === 'hub') document.title = '导航 · 黄果媒体库';
@@ -729,6 +741,7 @@
     else if (r.name === 'settings') document.title = '设置 · 黄果媒体库';
     else if (r.name === 'subscriptions') document.title = '订阅追更 · 黄果媒体库';
     else if (r.name === 'creators') document.title = '演员订阅 · 黄果媒体库';
+    else if (r.name === 'creator') document.title = `${(state.creatorFocus && state.creatorFocus.name) || '博主影片'} · 黄果媒体库`;
     else if (r.name === 'duplicates') document.title = '重复剧 · 黄果媒体库';
     else if (r.name === 'scans') document.title = '扫描历史 · 黄果媒体库';
     else if (r.name === 'schedules') document.title = '定时任务 · 黄果媒体库';
@@ -887,7 +900,8 @@
     if (creatorsCount) creatorsCount.textContent = (state.creators || []).length || '';
     $$('.snav').forEach((link) => {
       let active = link.dataset.nav === state.route.name
-        || (link.dataset.nav === 'library' && state.route.name === 'module');
+        || (link.dataset.nav === 'library' && state.route.name === 'module')
+        || (link.dataset.nav === 'creators' && state.route.name === 'creator');
       if (state.route.name === 'photos') {
         const scope = state.route.photo_scope || 'all';
         if (link.dataset.nav === 'photos') active = scope === 'all';
@@ -912,7 +926,7 @@
     if (bottomComic) bottomComic.classList.toggle('hidden', !comicMode);
     $$('#bottom-nav a, #bottom-nav-photo a, #bottom-nav-comic a').forEach((link) => {
       const active = link.dataset.nav === state.route.name
-        || (link.dataset.nav === 'library' && state.route.name === 'module')
+        || (link.dataset.nav === 'library' && (state.route.name === 'module' || state.route.name === 'creator'))
         || (link.dataset.nav === 'tasks' && state.route.name === 'downloads');
       link.classList.toggle('on', active);
     });
@@ -1166,6 +1180,7 @@
         if (state.lastTranslateState === 'running' && job) {
           toast(job.message || '翻译完成', 'err');
           if (state.route.name === 'creators') renderCreatorsView();
+          if (state.route.name === 'creator') renderCreatorVideosView(state.route.id);
           if (state.route.name === 'library' || state.route.name === 'module') loadLibrary();
         }
         state.lastTranslateState = job ? job.state : 'idle';
@@ -1177,6 +1192,7 @@
       if (state.lastTranslateState === 'running' && job) {
         toast(job.message || '翻译完成', job.state === 'error' ? 'err' : 'ok');
         if (state.route.name === 'creators') renderCreatorsView();
+        if (state.route.name === 'creator') renderCreatorVideosView(state.route.id);
         if (state.route.name === 'library' || state.route.name === 'module') loadLibrary();
       }
       state.lastTranslateState = job ? job.state : 'idle';
@@ -1213,7 +1229,7 @@
         const msg = scan.state === 'done' ? '采集完成' : scan.state === 'error' ? '采集异常' : '采集已停止';
         toast(`${msg}：${scan.message || ''}`, scan.state === 'error' ? 'err' : 'ok');
         loadStats().then(() => {
-          if (['library', 'module', 'updates', 'subscriptions', 'schedules', 'creators'].includes(state.route.name)) render({ keepScroll: true });
+          if (['library', 'module', 'creator', 'updates', 'subscriptions', 'schedules', 'creators'].includes(state.route.name)) render({ keepScroll: true });
         });
       }
       state.lastScanState = scan ? scan.state : 'idle';
@@ -1361,14 +1377,25 @@
   function renderLibraryView() {
     const view = $('#view');
     const totalInLibrary = Number((state.stats || {}).total) || 0;
-    const empty = totalInLibrary > 0
-      ? emptyHTML('没有符合条件的剧集', '试试清空搜索或筛选条件。', '清除筛选', 'clear-all')
-      : onboardingHTML();
+    const creator = state.route.name === 'creator' ? state.creatorFocus : null;
+    const hasFilters = state.status !== 'all' || !!state.q || !!state.tag || !!state.siteTag || !!state.scoreMin || !!state.year;
+    const empty = creator
+      ? emptyHTML(
+        hasFilters ? '这位博主没有符合条件的影片' : '这位博主还没有影片',
+        hasFilters ? '换个状态筛选，或点「清除筛选」看全部。' : '回到演员订阅页点「立即采集」抓取这位博主的影片。',
+        hasFilters ? '清除筛选' : '返回演员订阅',
+        hasFilters ? 'clear-all' : 'open-creators'
+      )
+      : (totalInLibrary > 0
+        ? emptyHTML('没有符合条件的剧集', '试试清空搜索或筛选条件。', '清除筛选', 'clear-all')
+        : onboardingHTML());
     // 电影模块（欧美影视）：横版卡片网格，列更宽
     const movieGrid = state.items.length > 0
       && state.items.every((item) => moduleMediaType(item.module) === 'movie');
     resetCoverPriority();
-    view.innerHTML = `${totalInLibrary > 0 ? toolbarHTML() + activeFiltersHTML() : ''}
+    const showTools = totalInLibrary > 0 || !!creator;
+    view.innerHTML = `${creator ? creatorVideosHeaderHTML(creator) : ''}
+      ${showTools ? toolbarHTML() + activeFiltersHTML() : ''}
       ${state.items.length ? `<div class="grid ${state.density === 'compact' ? 'compact' : ''} ${state.selectMode ? 'selecting' : ''} ${movieGrid ? 'movie' : ''}">${state.items.map(cardHTML).join('')}</div>` : empty}
       ${state.items.length ? pagerHTML() : ''}`;
     syncSelectionDOM();
@@ -1412,13 +1439,24 @@
     return state.items.length > 0 && state.items.every((item) => state.selected.has(item.id));
   }
 
+  function actorFilterLabel(value) {
+    const current = String(value || '');
+    const opt = (state.actorOptions || []).find((o) => o.value === current);
+    if (opt && opt.label) return opt.label;
+    if (state.creatorFocus && String(state.creatorFocus.creator_key || '').trim()
+        && current === `creator:${String(state.creatorFocus.creator_key).trim()}`) {
+      return state.creatorFocus.name || state.creatorFocus.creator_key || current;
+    }
+    return current.split(':').slice(1).join(':');
+  }
+
   function actorSelectHTML() {
+    // 博主影片页固定按当前博主筛选，不再显示「全部演员」下拉（避免切走后又丢掉页面上下文）
+    if (state.route.name === 'creator') return '';
     const options = state.actorOptions || [];
     if (!options.length && !state.actor) return '';
     const current = state.actor;
-    const label = current
-      ? (options.find((o) => o.value === current) || {}).label || current.split(':').slice(1).join(':')
-      : '全部演员';
+    const label = current ? actorFilterLabel(current) : '全部演员';
     return `<select class="select" id="actor-filter" title="按演员筛选">
       <option value="" ${current ? '' : 'selected'}>全部演员</option>
       ${options.map((o) => `<option value="${h(o.value)}" ${current === o.value ? 'selected' : ''}>${h(o.label)}${Number(o.count) ? ` (${o.count})` : ''}</option>`).join('')}
@@ -1457,16 +1495,18 @@
 
   function statusChipsHTML() {
     const st = (state.stats && state.stats.status) || {};
+    const creatorMode = state.route.name === 'creator';
     return `<div class="status-chips">${STATUSES.map((item) => `
       <button class="schip ${item.cls} ${state.status === item.key ? 'on' : ''}" data-action="set-status" data-status="${item.key}">
-        ${item.label}${st[item.key] ? `<i>${st[item.key]}</i>` : ''}
+        ${item.label}${!creatorMode && st[item.key] ? `<i>${st[item.key]}</i>` : ''}
       </button>`).join('')}</div>`;
   }
 
   function toolbarHTML() {
     const s = state.stats || {};
-    const done = s.episodes_done || 0;
-    const total = s.episodes_total || 0;
+    const creatorMode = state.route.name === 'creator' && !!state.creatorFocus;
+    const done = creatorMode ? (Number(state.creatorFocus.done) || 0) : (s.episodes_done || 0);
+    const total = creatorMode ? (Number(state.creatorFocus.videos) || 0) : (s.episodes_total || 0);
     const progress = pct(done, total);
     const sorts = [
       ['updated', '最近更新'], ['added', '最近入库'], ['score', '评分最高'],
@@ -1482,7 +1522,7 @@
       <button class="toggle ${state.status === 'none' ? 'on' : ''}" data-action="toggle-unwatched"><span class="sw"></span>只看未下载</button>
       <button class="toggle ${pageAllSelected() ? 'on' : ''}" data-action="select-page"><span class="sw"></span>全选当前</button>
       <button class="btn sm ${state.filteredIds.length && state.filteredIds.every((id) => state.selected.has(id)) ? 'on' : ''}" data-action="select-filtered">${state.filteredIds.length && state.filteredIds.every((id) => state.selected.has(id)) ? '已全选筛选结果' : '全选筛选结果'}</button>
-      <div class="progress"><span>已下载 <b>${done}</b> / ${total} 集</span><div class="pbar"><i style="width:${progress}%"></i></div></div>
+      <div class="progress"><span>已下载 <b>${done}</b> / ${total} ${creatorMode ? '部' : '集'}</span><div class="pbar"><i style="width:${progress}%"></i></div></div>
       <div class="toolbar-row toolbar-extra">
         ${statusChipsHTML()}
         <div class="density-switch" title="卡片密度">
@@ -1502,10 +1542,8 @@
     if (state.siteTag) chips.push(['siteTag', `题材：${state.siteTag}`]);
     if (state.scoreMin) chips.push(['score', `评分 ≥ ${state.scoreMin.toFixed(1)}`]);
     if (state.year) chips.push(['year', `年份：${state.year}`]);
-    if (state.actor) {
-      const opt = (state.actorOptions || []).find((o) => o.value === state.actor);
-      const name = (opt && opt.label) || state.actor.split(':').slice(1).join(':');
-      chips.push(['actor', `演员：${name}`]);
+    if (state.actor && state.route.name !== 'creator') {
+      chips.push(['actor', `演员：${actorFilterLabel(state.actor)}`]);
     }
     if (state.q) chips.push(['q', `搜索：${state.q}`]);
     if (!chips.length) return '';
@@ -1780,8 +1818,12 @@
     const epCoverMissing = Math.max(0, episodes.length - epCovered);
     const posterOk = !!(d.cover_path || d.cover);
     const moduleText = ((d.module_labels && d.module_labels.length) ? d.module_labels : [d.module_label || moduleLabel(d.module)]).join(' · ');
+    const backHref = state.detailFromCreator
+      ? `#/creator/${state.detailFromCreator}`
+      : `#/${state.module === 'all' ? 'library' : 'module/' + state.module}`;
+    const backLabel = state.detailFromCreator ? '← 返回博主影片' : '← 返回列表';
     $('#view').innerHTML = `
-      <a class="detail-back" href="#/${state.module === 'all' ? 'library' : 'module/' + state.module}">← 返回列表</a>
+      <a class="detail-back" href="${backHref}">${backLabel}</a>
       ${d.is_duplicate && d.duplicate_preferred ? `<div class="merge-banner">同名剧已保留集数更多的版本：
         <a href="#/drama/${d.duplicate_preferred.id}">${h(d.duplicate_preferred.title)}（${d.duplicate_preferred.total_ep} 集）</a>
         ，当前条目已从媒体库隐藏，文件不会删除。</div>` : ''}
@@ -3067,6 +3109,86 @@
   }
 
   // ----------------------------------------------------------------- creators
+  function creatorVideosHeaderHTML(creator) {
+    const name = creator.name || creator.creator_key || '博主';
+    const avatar = creator.avatar
+      ? `<img class="creator-avatar" src="${h(creator.avatar)}" alt="${h(name)}" loading="lazy" onerror="this.style.display='none'">`
+      : `<div class="creator-avatar creator-avatar-empty">${h(String(name).trim().charAt(0).toUpperCase() || '?')}</div>`;
+    const videos = Number(creator.videos) || 0;
+    const done = Number(creator.done) || 0;
+    const downloading = Number(creator.downloading) || 0;
+    const pending = Number(creator.translate_pending) || 0;
+    return `<div class="creator-videos-head" id="creator-videos-head">
+      <button class="btn sm ghost creator-back" data-action="open-creators">← 返回演员订阅</button>
+      <div class="creator-videos-id">
+        ${avatar}
+        <div class="creator-videos-meta">
+          <h1>${h(name)}</h1>
+          <p>共 ${videos} 部影片 · 已下载 ${done} 部${downloading ? ` · 下载中 ${downloading} 部` : ''}${pending ? ` · 待翻译 ${pending} 部` : ''}</p>
+        </div>
+      </div>
+      <div class="right">
+        <button class="btn sm" data-action="creator-scan" data-id="${creator.id}">立即采集</button>
+        <button class="btn sm" data-action="creator-translate" data-id="${creator.id}" ${pending ? '' : 'disabled title="该博主的标题都已是中文"'}>翻译标题${pending ? ` (${pending})` : ''}</button>
+      </div>
+    </div>`;
+  }
+
+  async function renderCreatorVideosView(creatorId) {
+    const token = ++renderToken;
+    const view = $('#view');
+    let creator = (state.creators || []).find((c) => Number(c.id) === Number(creatorId)) || null;
+    if (!creator) view.innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
+    try {
+      // 每次进入都刷新博主统计（影片/已下载/待译），列表数据走 /api/dramas?creator=creator:KEY
+      const res = await api(gurl('/creator-subs'));
+      if (token !== renderToken) return;
+      state.creators = res.items || [];
+      creator = state.creators.find((c) => Number(c.id) === Number(creatorId)) || null;
+    } catch (err) {
+      if (token !== renderToken) return;
+      if (!creator) {
+        view.innerHTML = emptyHTML('打不开博主影片', err.message, '返回演员订阅', 'open-creators');
+        return;
+      }
+    }
+    if (!creator) {
+      view.innerHTML = emptyHTML('找不到这个博主', '演员订阅可能已被删除。', '返回演员订阅', 'open-creators');
+      return;
+    }
+    const key = String(creator.creator_key || '').trim();
+    if (!key) {
+      view.innerHTML = emptyHTML('这位博主缺少 creator_key', '回到演员订阅页点「刷新资料」重新抓取后再试。', '返回演员订阅', 'open-creators');
+      return;
+    }
+    const prev = state.creatorFocus;
+    const switching = state.creatorFresh
+      || !prev
+      || Number(prev.id) !== Number(creator.id)
+      || state.actor !== `creator:${key}`;
+    state.creatorFocus = creator;
+    state.creatorFresh = false;
+    if (switching) {
+      // 只保留当前博主筛选；搜索/状态/标签/排序全部回到默认，打开就是该博主的完整影片列表
+      state.actor = `creator:${key}`;
+      state.module = 'all';
+      state.q = '';
+      state.status = 'all';
+      state.tag = '';
+      state.siteTag = '';
+      state.scoreMin = 0;
+      state.year = 0;
+      state.sort = 'updated';
+      state.page = 1;
+      state.selected.clear();
+      state.filteredIds = [];
+      if ($('#search-input')) $('#search-input').value = '';
+      if ($('#search-wrap')) $('#search-wrap').classList.remove('has');
+    }
+    updateDocumentTitle();
+    await loadLibrary();
+  }
+
   async function renderCreatorsView() {
     const token = ++renderToken;
     $('#view').innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
@@ -3108,9 +3230,11 @@
 
   function creatorCard(item) {
     const quality = item.quality || '';
-    const avatar = item.avatar
+    const cname = item.name || item.creator_key || '博主';
+    const avatarInner = item.avatar
       ? `<img class="creator-avatar" src="${h(item.avatar)}" alt="${h(item.name || '演员头像')}" loading="lazy" onerror="this.style.display='none'">`
       : `<div class="creator-avatar creator-avatar-empty">${h((item.name || '?').trim().charAt(0).toUpperCase())}</div>`;
+    const avatar = `<button type="button" class="creator-avatar-btn" data-action="creator-videos" data-id="${item.id}" title="查看 ${h(cname)} 的影片" aria-label="查看 ${h(cname)} 的影片">${avatarInner}<span class="creator-avatar-go" aria-hidden="true">▶</span></button>`;
     const lastScan = item.last_scan_at
       ? `上次采集 ${shortTime(item.last_scan_at)}${Number(item.last_new_count) ? ` · 新增 ${item.last_new_count} 部` : ''}`
       : '尚未采集';
@@ -3118,7 +3242,7 @@
       <div class="creator-head">
         ${avatar}
         <div class="creator-id">
-          <div class="creator-name">${h(item.name || item.creator_key || '博主')}
+          <div class="creator-name"><button type="button" class="creator-name-link" data-action="creator-videos" data-id="${item.id}" title="查看这位博主的影片">${h(cname)}</button>
             ${item.enabled ? '' : '<span class="badge">已停用</span>'}
             <span class="badge ${item.auto_download ? 'amber' : ''}">${item.auto_download ? '自动下载' : '仅采集'}</span>
             ${Number(item.translate_pending) ? `<span class="badge">待译 ${item.translate_pending}</span>` : ''}
@@ -6392,7 +6516,7 @@
     updateHeader();
     updateSidebarCounts();
     closeMobileSidebar();
-    if (!['library', 'module'].includes(state.route.name)) {
+    if (!['library', 'module', 'creator'].includes(state.route.name)) {
       navigate('/library');
     } else {
       loadLibrary();
@@ -6401,6 +6525,12 @@
 
   function clearFilter(kind) {
     if (kind === 'module') { state.module = 'all'; navigate('/library'); return; }
+    if (kind === 'actor' && state.route.name === 'creator') {
+      state.actor = '';
+      state.creatorFocus = null;
+      navigate('/library');
+      return;
+    }
     if (kind === 'status') state.status = 'all';
     if (kind === 'tag') state.tag = '';
     if (kind === 'siteTag') state.siteTag = '';
@@ -6412,9 +6542,12 @@
   }
 
   function clearAllFilters() {
-    state.module = 'all'; state.status = 'all'; state.tag = ''; state.siteTag = ''; state.scoreMin = 0; state.year = 0; state.q = ''; state.actor = '';
+    state.module = 'all'; state.status = 'all'; state.tag = ''; state.siteTag = ''; state.scoreMin = 0; state.year = 0; state.q = '';
     $('#search-input').value = '';
     $('#search-wrap').classList.remove('has');
+    // 博主影片页的「清除筛选」只清状态/搜索等，保留当前博主，留在本页
+    if (state.route.name === 'creator') { applyFilters(); return; }
+    state.actor = '';
     if (state.route.name !== 'library') navigate('/library');
     else applyFilters();
   }
@@ -6672,6 +6805,7 @@
       case 'open-hub': navigate('/hub'); break;
       case 'enter-group': enterGroup(el.dataset.group); break;
       case 'open-creators': navigate('/creators'); break;
+      case 'creator-videos': if (id) navigate(`/creator/${id}`); break;
       case 'cancel-scan': await api('/scan/cancel', { method: 'POST' }).catch(() => {}); refreshActivity(); break;
       case 'open-root': {
         try { const res = await api(gurl('/open-root'), { method: 'POST' }); toast(res.message || '已打开下载目录', 'ok'); }
@@ -6804,7 +6938,7 @@
       case 'select-page': selectPage(); break;
       case 'select-filtered': await selectFiltered(); break;
       case 'toggle-select': toggleSelect(id); break;
-      case 'open-detail': navigate(`/drama/${id}`); break;
+      case 'open-detail': openDrama(id); break;
       case 'quick-watch': openPlayer(id, 1); break;
       case 'toggle-fav': {
         try {
@@ -7993,7 +8127,7 @@
       return;
     }
     const card = event.target.closest('.card[data-id]');
-    if (card) { navigate(`/drama/${card.dataset.id}`); return; }
+    if (card) { openDrama(card.dataset.id); return; }
     const epTile = event.target.closest('.ep[data-ep]');
     if (epTile && state.route.name === 'drama') {
       const ep = Number(epTile.dataset.ep);
@@ -8193,13 +8327,27 @@
   updateScrollDock();
 
   window.addEventListener('hashchange', () => {
+    const prevName = state.route.name;
     state.route = parseHash();
+    if (state.route.name === 'creator') {
+      setGroup('film');
+      // 从别的页面点进来时重置筛选；从详情页返回 / 后台刷新时保留原来的状态筛选
+      if (prevName !== 'drama' && prevName !== 'creator') state.creatorFresh = true;
+    } else if (state.route.name !== 'drama' && state.creatorFocus
+        && String(state.actor || '').startsWith('creator:')) {
+      // 离开博主影片页（进详情除外）后不再保留该博主的筛选，回媒体库/演员订阅看到的是完整列表
+      state.actor = '';
+      state.creatorFocus = null;
+    }
     if (state.route.name === 'module') {
       const mod = MODULES.find((m) => m.key === state.route.module);
       if (mod) setGroup(mod.group);
       state.module = state.route.module;
     }
-    if (state.route.name === 'library') state.module = 'all';
+    if (state.route.name === 'library') {
+      state.module = 'all';
+      state.creatorFocus = null;
+    }
     state.selected.clear();
     updateBatchBar();
     closeMobileSidebar();
@@ -8238,6 +8386,10 @@
       }
       loadStats();
       await loadLibrary();
+    } else if (r.name === 'creator') {
+      if (state.group !== 'film') setGroup('film');
+      loadStats();
+      await renderCreatorVideosView(r.id);
     } else if (r.name === 'drama') {
       await loadDetail(r.id);
     } else if (r.name === 'updates') {
@@ -8296,10 +8448,14 @@
       if (mod) setGroup(mod.group);
       state.module = state.route.module;
     }
+    if (state.route.name === 'creator') {
+      setGroup('film');
+      state.creatorFresh = true;
+    }
     await Promise.all([loadTags(), loadHealth()]);
     const routeName = state.route.name;
     const skipBootStats = routeName === 'hub'
-      || routeName === 'library' || routeName === 'module'
+      || routeName === 'library' || routeName === 'module' || routeName === 'creator'
       || (state.group === 'photo' && (routeName === 'settings' || routeName === 'tasks'))
       || (state.group === 'comic' && (routeName === 'settings' || routeName === 'tasks'));
     if (!skipBootStats) loadStats();
