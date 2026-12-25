@@ -380,8 +380,9 @@ class Translator:
             "google": any(now >= self._cooldown.get(url, 0.0) for url in google_urls),
             "libre": bool(str(self.settings.get("translate_libre_url") or "").strip()),
             "llm": bool(
+                # 本地推理服务（vLLM / Ollama / Magnitude 等）通常不需要 Key；
+                # 只要求地址已配置，Key 是否填写不影响可用性。
                 str(self.settings.get("translate_llm_base") or "").strip()
-                and str(self.settings.get("translate_llm_key") or "").strip()
             ),
             "mymemory": str(self.settings.get("translate_mymemory") or "1") != "0",
         }
@@ -442,7 +443,7 @@ class Translator:
         base = str(self.settings.get("translate_llm_base") or "").strip().rstrip("/")
         key = str(self.settings.get("translate_llm_key") or "").strip()
         model = str(self.settings.get("translate_llm_model") or "").strip() or "gpt-4o-mini"
-        if not base or not key:
+        if not base:
             raise TranslateError("OpenAI 兼容接口未配置", "config")
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
         lang_l = str(lang or "").strip().lower()
@@ -465,25 +466,59 @@ class Translator:
                 {"role": "user", "content": source},
             ],
         }
-        try:
-            response = self._http().post(
-                url, json=payload,
-                headers={"Authorization": f"Bearer {key}"},
-                timeout=40, proxies=proxies,
-            )
-        except requests.RequestException as exc:
-            raise TranslateError(f"LLM 接口连接失败: {exc}", "rate_limit") from exc
-        if response.status_code >= 400:
-            raise TranslateError(f"LLM 接口 HTTP {response.status_code}", "rate_limit" if response.status_code == 429 else "other")
-        try:
-            data = response.json()
-            text = str(data["choices"][0]["message"]["content"])
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise TranslateError("LLM 接口返回格式异常", "other") from exc
-        text = text.strip().strip('"“”').strip()
-        if not text:
-            raise TranslateError("LLM 返回空译文", "other")
-        return text
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+
+        # 很多推理模型默认开启 reasoning（xhigh 等），会把 max_tokens
+        # 全部吃掉推理过程，最终 content 为 null、finish_reason=length，
+        # 表现为“接口返回原文 / 失败”。标题翻译不需要思考：
+        # 先试禁用 reasoning，服务端拒绝该参数时再退回无该参数的大 max_tokens。
+        attempts: list[tuple[dict, int]] = []
+        with_reasoning = dict(payload)
+        with_reasoning["reasoning"] = {"effort": "none"}
+        attempts.append((with_reasoning, 512))
+        attempts.append((dict(payload), 1000))
+
+        last_error: str = "LLM 接口返回空译文"
+        for attempt_idx, (attempt_payload, attempt_max_tokens) in enumerate(attempts):
+            attempt_payload["max_tokens"] = attempt_max_tokens
+            try:
+                response = self._http().post(
+                    url, json=attempt_payload, headers=headers,
+                    timeout=40, proxies=proxies,
+                )
+            except requests.RequestException as exc:
+                raise TranslateError(f"LLM 接口连接失败: {exc}", "rate_limit") from exc
+            if response.status_code >= 400:
+                body = str(response.text or "")[:300]
+                if attempt_idx == 0 and "reasoning" in body.lower():
+                    # 服务端不接受 reasoning 参数，下一轮无该参数重试
+                    logger.warning("LLM 接口拒绝 reasoning 参数 (%s)，改用无 reasoning 重试", response.status_code)
+                    continue
+                raise TranslateError(f"LLM 接口 HTTP {response.status_code}", "rate_limit" if response.status_code == 429 else "other")
+            try:
+                data = response.json()
+                choice = (data.get("choices") or [{}])[0]
+                message = choice.get("message") or {}
+                content = message.get("content")
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                raise TranslateError("LLM 接口返回格式异常", "other") from exc
+            # content 为 None（推理未完成 / 被截断）不等于“原文”，也不能
+            # 用 str(None) == "None" 冒充译文。此时扩大预算再试一次。
+            if not content:
+                last_error = "LLM 接口返回空译文（content 为空，finish_reason=%s）" % (
+                    str(choice.get("finish_reason") or "")
+                )
+                logger.warning("LLM 返回空 content：%s，扩大 max_tokens 重试", last_error)
+                continue
+            # 标题是一行：多行回复只保留第一行，避免把解释/拒答带入译名。
+            first_line = str(content).splitlines()[0].strip().strip('"“”').strip()
+            if not first_line:
+                last_error = "LLM 返回空译文"
+                continue
+            return first_line
+        raise TranslateError(last_error, "other")
 
     def _fallback_mymemory(self, source: str, lang: str, proxies) -> str:
         if str(self.settings.get("translate_mymemory") or "1") == "0":

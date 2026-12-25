@@ -1,3 +1,20 @@
+# CHANGELOG v2.3.20
+## 2.3.20 翻译 LLM 回退修复：Key 可留空 + 推理模型空 content 重试
+### 修复
+- **OpenAI 兼容源不再强制要求 Key**：只要求已填接口地址，Key 留空时不发送 `Authorization` 头，可直接接本地推理服务（vLLM / Ollama / Magnitude 等）；`source_status()` 的可达性判断同步放宽。
+- **推理模型返回空 content 不再冒充译文**：推理默认开启会把 `max_tokens` 全部消耗在推理过程上，`content` 为 null、`finish_reason=length`，旧逻辑会把它当作失败或原文。现在改为两轮尝试：先带 `reasoning={"effort":"none"}` + `max_tokens=512`；若 `content` 为空则去掉该参数、放宽到 `max_tokens=1000` 重试。
+- **服务端拒绝 `reasoning` 参数时自动降级**：首轮 HTTP 4xx 且响应体包含 `reasoning` 字样时，记录警告并改用无该参数的请求重试，不再直接报错。
+- **多行回复只取第一行**：避免模型把解释或拒答文字带进译名。
+
+### 界面
+- 翻译设置页帮助文案补充：本地推理服务 Key 可留空；服务只监听 `127.0.0.1` 时需端口转发或反向代理暴露给 NAS。
+
+### 测试
+- 新增 `test_llm_base_only_without_key_works`：仅填地址、Key 为空时源可用且不带 `Authorization`。
+- 新增 `test_llm_content_none_not_returned_as_none`：首轮 `content` 为 null，扩预算重试成功，共 2 次请求。
+- 新增 `test_llm_reasoning_rejected_falls_back`：首轮 400 拒绝 `reasoning`，次轮去掉该参数成功。
+- 本版按用户要求跳过本机测试，测试由 GitHub Actions 的 test job 执行。
+
 # 更新日志（CHANGELOG）
 
 ## 2.3.19（2026-12-19）—— 博主影片页：点击头像看该博主的影片

@@ -43,6 +43,14 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 2.3.20 翻译 LLM 回退修复
+
+- **OpenAI 兼容翻译源不再强制要求 Key**：只要填了接口地址即可用，Key 留空时不发 `Authorization` 头，可直接接本地推理服务（vLLM / Ollama / Magnitude 等）。
+- **推理模型返回空 content 不再当成译文或失败**：推理默认开启会把 `max_tokens` 全吃掉（`content=null`、`finish_reason=length`），现在先带 `reasoning={"effort":"none"}` + `max_tokens=512` 试，空则去掉该参数、放宽到 `max_tokens=1000` 重试。
+- **服务端拒绝 `reasoning` 参数时自动降级**：首轮 4xx 且响应体提到 `reasoning` 时改发无该参数的请求，不再直接报错。
+- 多行回复只取第一行，避免把解释/拒答带进译名；设置页帮助文案补充本地推理服务与端口转发说明。
+- 新增 3 项单元测试覆盖上述路径；本版按需跳过本机全量回归，由 GitHub Actions test job 执行。
+
 ## 2.3.19 博主影片页：点头像看该博主的影片
 
 - 欧美影视「演员订阅」页：点击博主的**头像**（或名字）即可打开该博主的专属影片列表 `#/creator/<id>`，不再需要先用演员下拉框筛选。
@@ -1508,12 +1516,12 @@ huangguo-collector/
 
 镜像已发布到 Docker Hub（`linux/amd64`，适配 Z4 Pro）：
 
-- **镜像**：`jokermelove/huangguo-collector:2.3.19`（另有 `latest`）
+- **镜像**：`jokermelove/huangguo-collector:2.3.20`（另有 `latest`）
 - **GitHub**：<https://github.com/king-joker-z/huangguo-collector>
 - **Actions**：推送到 `main` 自动构建并推送 Docker Hub，也可在 Actions 页手动 `Run workflow`
 
 ```sh
-docker pull jokermelove/huangguo-collector:2.3.19
+docker pull jokermelove/huangguo-collector:2.3.20
 ```
 
 ### 方式 A：极空间直接拉取镜像（推荐）
@@ -1539,7 +1547,7 @@ docker compose -f docker-compose.zspace.yml up -d
 本机有 Docker 时：
 
 ```sh
-docker build --platform linux/amd64 -t jokermelove/huangguo-collector:2.3.19 .
+docker build --platform linux/amd64 -t jokermelove/huangguo-collector:2.3.20 .
 # 或
 docker compose up -d --build
 ```

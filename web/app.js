@@ -5509,7 +5509,7 @@
                       <input type="text" data-setting="translate_llm_model" value="${h(s.translate_llm_model || '')}" placeholder="deepseek-chat">
                       <input type="password" data-setting="translate_llm_key" value="${h(s.translate_llm_key || '')}" placeholder="Key">
                     </div>
-                    <div class="help">顺序：Google → LibreTranslate → OpenAI 兼容 → MyMemory。填任意一个即可绕开封锁。</div>
+                    <div class="help">顺序：Google → LibreTranslate → OpenAI 兼容 → MyMemory。填任意一个即可绕开封锁。本地推理服务（如 vLLM / Magnitude）Key 可留空；若服务只监听 127.0.0.1，需用端口转发或反向代理暴露给 NAS。</div>
                   </div>
                   <div class="cfg-actions">
                     <button class="btn sm" data-action="translate-test">测试翻译源</button>
