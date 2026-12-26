@@ -1,3 +1,15 @@
+# CHANGELOG v2.3.21
+## 2.3.21 欧美影视：演员订阅可选「已上传 / 标记」视频
+### 新增
+- **演员订阅可选视频来源**：pornstar 主页有两条视频列表——「已上传的视频」（`/pornstar/<slug>/videos/upload`）和「标记的视频」（`/pornstar/<slug>/videos`）。添加博主时新增「采集哪些视频」两个复选框，可只选已上传、只选标记，或两个都选（默认都选）；博主卡片显示来源徽标（仅上传 / 仅标记 / 上传+标记），下拉可随时切换。
+- **`creator_subs.video_sources` 新列**（`tagged` / `upload` / `both`，默认 `tagged`）：老订阅行为不变，启动时自动迁移补列。
+- 上传列表沿用现有解析与翻页：upload tab 为 `sub:{id}:upload` → `.../videos/upload`；「立即采集」会把该订阅选中的列表全部扫到。
+- 粘贴 `.../videos/upload` 地址时自动识别为上传列表；`/api/creator-subs/{id}/probe` 支持 `?source=upload`。
+
+### 测试
+- 新增 5 项单元测试：上传 tab 与 URL、both 双 tab、URL 提示、来源推断、立即采集扫到上传 tab。
+- 全量 **559 条测试通过**，`node --check web/app.js` 通过。
+
 # CHANGELOG v2.3.20
 ## 2.3.20 翻译 LLM 回退修复：Key 可留空 + 推理模型空 content 重试
 ### 修复

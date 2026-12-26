@@ -413,7 +413,10 @@ class ScanManager:
         if callable(list_tabs):
             tabs = list_tabs(module) or []
         if scan_tab:
-            tabs = [(key, name) for key, name in tabs if key == scan_tab]
+            # 一个演员订阅可能展开成多个 tab（sub:1 标记 + sub:1:upload 上传），
+            # 「立即采集这位博主」要把该订阅选中的列表全扫到。
+            tabs = [(key, name) for key, name in tabs
+                    if key == scan_tab or key.startswith(scan_tab + ":")]
         if not tabs:
             hint = "，先到「演员订阅」添加博主" if source == "ph" else ""
             # 配置态（无订阅故无列表）：只记录错误，不计入失败模块，

@@ -541,6 +541,55 @@ class CreatorSubscriptionTests(PhBase):
         self.manager.update(int(item["id"]), enabled=False)
         self.assertEqual(len(self.scraper.list_tabs("ph_creator")), 1)
 
+    def test_creator_from_url_upload_hint(self):
+        info = self.scraper.creator_from_url(
+            "https://www.example-site.com/pornstar/janedoe/videos/upload"
+        )
+        self.assertEqual(info["key"], "pornstar/janedoe")
+        self.assertEqual(info["page_url"], "https://www.example-site.com/pornstar/janedoe/videos")
+        self.assertEqual(info["video_source"], "upload")
+        tagged = self.scraper.creator_from_url(
+            "https://www.example-site.com/pornstar/janedoe/videos"
+        )
+        self.assertEqual(tagged["video_source"], "tagged")
+
+    def test_video_sources_upload_tab_and_url(self):
+        item, _ = self.manager.add(
+            "https://www.example-site.com/pornstar/janedoe", video_sources="upload"
+        )
+        self.assertEqual(item["video_sources"], "upload")
+        self.assertEqual(self.scraper.list_tabs("ph_creator"), [("sub:1:upload", "Jane Doe · 上传")])
+        self.assertEqual(
+            self.scraper.list_url("sub:1:upload", 1),
+            "https://www.example-site.com/pornstar/janedoe/videos/upload",
+        )
+        self.assertEqual(
+            self.scraper.list_url("sub:1:upload", 2),
+            "https://www.example-site.com/pornstar/janedoe/videos/upload?page=2",
+        )
+        self.assertEqual(self.scraper.tab_video_source("sub:1:upload"), "upload")
+        self.assertEqual(self.scraper.tab_video_source("sub:1"), "tagged")
+
+    def test_video_sources_both_expands_two_tabs(self):
+        self.manager.add("https://www.example-site.com/pornstar/janedoe", video_sources="both")
+        self.assertEqual(
+            self.scraper.list_tabs("ph_creator"),
+            [("sub:1", "Jane Doe"), ("sub:1:upload", "Jane Doe · 上传")],
+        )
+        self.assertEqual(self.scraper.list_url("sub:1", 1),
+                         "https://www.example-site.com/pornstar/janedoe/videos")
+        updated = self.manager.update(1, video_sources=["upload", "tagged"])
+        self.assertEqual(updated["video_sources"], "both")
+        self.assertEqual(self.manager.update(1, video_sources="tagged")["video_sources"], "tagged")
+
+    def test_video_sources_inferred_from_upload_url(self):
+        """只粘贴 /videos/upload 地址时，默认按上传列表订阅。"""
+        item, _ = self.manager.add(
+            "https://www.example-site.com/pornstar/janedoe/videos/upload"
+        )
+        self.assertEqual(item["video_sources"], "upload")
+        self.assertEqual(self.scraper.list_tabs("ph_creator"), [("sub:1:upload", "Jane Doe · 上传")])
+
 
 class SegmentDownloadTests(PhBase):
     """分片断点续传：已下载分片跳过、失败刷新 token、本地播放列表生成。"""
@@ -866,6 +915,17 @@ class ScanFlowTests(PhBase):
         _, pages = self.scraper.fetch_listing_page("ph_creator", 1, "sub:1")
         self.assertEqual(pages, 1)
         self.settings.update({"ph_max_pages": "0"}, group="film")
+
+    def test_scan_creator_tab_with_both_sources_scans_upload_tab_too(self):
+        """「立即采集」传 tab=sub:1 时，该订阅选中的上传 tab 也要扫。"""
+        self.manager.update(1, video_sources="both")
+        self.scraper._creator_cache.clear()
+        started, _ = self.scan.start(["ph_creator"], details=True, tab="sub:1")
+        self.assertTrue(started)
+        self.scan.thread.join(15)
+        self.assertEqual(self.scan.status()["state"], "done")
+        # 标记 3 页 + 上传 3 页（同一 fixture，页数各为 3）→ 共 6 页
+        self.assertEqual(self.scan.status()["pages"], 6)
 
 
 class MovieScrapeTests(PhBase):

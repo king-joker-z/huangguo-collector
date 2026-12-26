@@ -99,6 +99,7 @@ def creator_sub_add(payload: dict = Body(...)):
             quality=str(payload.get("quality") or ""),
             max_pages=int(payload.get("max_pages") or 0),
             enabled=bool(payload.get("enabled", True)),
+            video_sources=payload.get("video_sources"),
         )
     except ScrapeError as exc:
         fail(str(exc), 502)
@@ -155,7 +156,7 @@ def creator_sub_scan(creator_id: int):
 
 
 @router.get("/creator-subs/{creator_id}/probe")
-def creator_sub_probe(creator_id: int, page: int = Query(1)):
+def creator_sub_probe(creator_id: int, page: int = Query(1), source: str = Query("")):
     """抓一页博主页并返回解析统计，用于排查「视频很多但只入库几条」。"""
     item = _db().get_creator_sub(creator_id)
     if not item:
@@ -164,6 +165,8 @@ def creator_sub_probe(creator_id: int, page: int = Query(1)):
     if adapter is None:
         fail("欧美影视采集器未就绪", 500)
     tab = f"sub:{int(creator_id)}"
+    if str(source or "").strip().lower() == "upload":
+        tab += ":upload"
     with group_scope("film"):
         return _creator_sub_probe_body(adapter, creator_id, page, tab)
 

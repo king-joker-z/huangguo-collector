@@ -236,6 +236,7 @@ CREATE TABLE IF NOT EXISTS creator_subs (
     auto_download INTEGER DEFAULT 1,
     quality TEXT DEFAULT '',
     max_pages INTEGER DEFAULT 0,
+    video_sources TEXT NOT NULL DEFAULT 'tagged',
     last_scan_at TEXT,
     last_new_count INTEGER DEFAULT 0,
     last_auto_at TEXT,
@@ -685,6 +686,12 @@ class Database:
                 self.conn.execute("ALTER TABLE creator_subs ADD COLUMN last_auto_at TEXT")
             if "last_auto_count" not in creator_columns:
                 self.conn.execute("ALTER TABLE creator_subs ADD COLUMN last_auto_count INTEGER DEFAULT 0")
+            if "video_sources" not in creator_columns:
+                # 演员订阅采集哪些视频列表：tagged（标记）/ upload（上传）/ both。
+                # 老订阅默认 tagged，与升级前只扫 /videos 的行为一致。
+                self.conn.execute(
+                    "ALTER TABLE creator_subs ADD COLUMN video_sources TEXT NOT NULL DEFAULT 'tagged'"
+                )
             episode_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(episodes)")}
             if "cover_url" not in episode_columns:
                 self.conn.execute("ALTER TABLE episodes ADD COLUMN cover_url TEXT DEFAULT ''")
@@ -2623,20 +2630,22 @@ class Database:
     def insert_creator_sub(self, source: str, creator_key: str, name: str, page_url: str,
                            avatar_url: str = "", avatar_path: str = "",
                            auto_download: bool = True, quality: str = "",
-                           max_pages: int = 0, enabled: bool = True) -> int:
+                           max_pages: int = 0, enabled: bool = True,
+                           video_sources: str = "tagged") -> int:
         ts = now_str()
         cur = self.execute(
             """INSERT INTO creator_subs(source,creator_key,name,page_url,avatar_url,avatar_path,
-               enabled,auto_download,quality,max_pages,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+               enabled,auto_download,quality,max_pages,video_sources,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(source,creator_key) DO UPDATE SET
                  name=excluded.name,page_url=excluded.page_url,
-                 avatar_url=excluded.avatar_url,updated_at=excluded.updated_at""",
+                 avatar_url=excluded.avatar_url,video_sources=excluded.video_sources,
+                 updated_at=excluded.updated_at""",
             (
                 str(source), str(creator_key), str(name or ""), str(page_url),
                 str(avatar_url or ""), str(avatar_path or ""),
                 1 if enabled else 0, 1 if auto_download else 0,
-                str(quality or ""), int(max_pages or 0), ts, ts,
+                str(quality or ""), int(max_pages or 0), str(video_sources or "tagged"), ts, ts,
             ),
         )
         return int(cur.lastrowid)
@@ -2644,7 +2653,7 @@ class Database:
     def update_creator_sub(self, creator_id: int, **fields: Any) -> None:
         allowed = {
             "name", "page_url", "avatar_url", "avatar_path", "creator_key",
-            "enabled", "auto_download", "quality", "max_pages",
+            "enabled", "auto_download", "quality", "max_pages", "video_sources",
         }
         parts, params = [], []
         for key, value in fields.items():

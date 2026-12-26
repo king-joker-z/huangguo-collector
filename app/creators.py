@@ -17,7 +17,7 @@ import re
 from urllib.parse import urljoin
 
 from .actors import download_avatar, ensure_avatars
-from .adapters.ph import VIEWKEY_RE, duration_to_seconds
+from .adapters.ph import VIEWKEY_RE, duration_to_seconds, normalize_video_sources
 from .db import Database
 from .scraper import ScrapeError
 from .settings import Settings
@@ -69,11 +69,20 @@ class CreatorManager:
 
     # ---------------------------------------------------------------------- add
     def add(self, url: str, auto_download: bool = True, quality: str = "",
-            max_pages: int = 0, enabled: bool = True) -> tuple[dict, str]:
-        """添加演员订阅：抓博主页取名称/头像，探测可用的视频列表地址。"""
+            max_pages: int = 0, enabled: bool = True,
+            video_sources: str | None = None) -> tuple[dict, str]:
+        """添加演员订阅：抓博主页取名称/头像，探测可用的视频列表地址。
+
+        video_sources 选择采集哪些视频列表：tagged（标记）/ upload（已上传）/
+        both（两个都要）。不传时按粘贴的 URL 推断（/videos/upload → upload，
+        其余默认 tagged，与升级前一致）。
+        """
         scraper = self._scraper()
         info = scraper.creator_from_url(url)
         page_url = info["page_url"]
+        if video_sources in (None, ""):
+            video_sources = str(info.get("video_source") or "tagged")
+        video_sources = normalize_video_sources(video_sources)
         profile_url = page_url.rsplit("/videos", 1)[0] or page_url
 
         name = ""
@@ -116,6 +125,7 @@ class CreatorManager:
             quality=self._clean_quality(quality),
             max_pages=max(0, int(max_pages or 0)),
             enabled=enabled,
+            video_sources=video_sources,
         )
         item = self.db.get_creator_sub(creator_id) or {}
         item.update(self.db.creator_video_stats(SOURCE_KEY, info["key"]))
@@ -218,6 +228,8 @@ class CreatorManager:
                 payload["max_pages"] = max(0, int(fields["max_pages"]))
             except (TypeError, ValueError):
                 payload["max_pages"] = 0
+        if "video_sources" in fields and fields["video_sources"] is not None:
+            payload["video_sources"] = normalize_video_sources(fields["video_sources"])
         if payload:
             self.db.update_creator_sub(creator_id, **payload)
         return self.db.get_creator_sub(creator_id) or {}

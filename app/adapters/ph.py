@@ -44,6 +44,41 @@ logger = logging.getLogger(__name__)
 
 # 视频 ID：Pornhub 风格 viewkey（view_video.php?viewkey=xxx）
 VIEWKEY_RE = re.compile(r"viewkey=([A-Za-z0-9_-]+)")
+
+# 演员订阅的视频来源：pornstar 主页有两份视频列表：
+#   tagged = /pornstar/<slug>/videos         （标记的视频）
+#   upload = /pornstar/<slug>/videos/upload  （已上传的视频）
+VIDEO_SOURCE_TAGGED = "tagged"
+VIDEO_SOURCE_UPLOAD = "upload"
+VIDEO_SOURCE_BOTH = "both"
+VIDEO_SOURCE_LABELS = {
+    VIDEO_SOURCE_TAGGED: "标记",
+    VIDEO_SOURCE_UPLOAD: "上传",
+    VIDEO_SOURCE_BOTH: "上传+标记",
+}
+
+
+def normalize_video_sources(value) -> str:
+    """把来源选择（字符串 / 数组 / both）归一化成 tagged | upload | both。"""
+    if isinstance(value, (list, tuple, set)):
+        parts = {str(x).strip().lower() for x in value}
+    else:
+        parts = {p for p in re.split(r"[,+\s]+", str(value or "").strip().lower()) if p}
+    if "both" in parts or "all" in parts or {"tagged", "upload"} <= parts:
+        return VIDEO_SOURCE_BOTH
+    if "upload" in parts and "tagged" not in parts:
+        return VIDEO_SOURCE_UPLOAD
+    return VIDEO_SOURCE_TAGGED
+
+
+def creator_video_sources(sub: dict | None) -> list[str]:
+    """该订阅选中的视频来源列表（默认 tagged，保持升级前的行为）。"""
+    normalized = normalize_video_sources((sub or {}).get("video_sources") or "tagged")
+    if normalized == VIDEO_SOURCE_BOTH:
+        return [VIDEO_SOURCE_TAGGED, VIDEO_SOURCE_UPLOAD]
+    return [normalized]
+
+
 # 博主路径：/model/xxx /channels/xxx /users/xxx /pornstar/xxx
 CREATOR_PATH_RE = re.compile(
     r"^/(model|channels|channel|users|user|pornstar|creator)s?/([A-Za-z0-9_.\-]+)/?", re.I
@@ -262,7 +297,13 @@ class PhScraper:
             raise ScrapeError("博主地址缺少路径：请粘贴 model / channels / users 页面链接")
         key = core.strip("/").lower()
         page_url = f"{parsed.scheme}://{parsed.netloc}{core.rstrip('/')}/videos"
-        return {"key": key, "page_url": page_url, "origin": f"{parsed.scheme}://{parsed.netloc}"}
+        # 用户直接粘贴 /videos/upload 时，提示他想采的是上传列表
+        source_hint = VIDEO_SOURCE_UPLOAD if "upload" in path.lower() else VIDEO_SOURCE_TAGGED
+        return {
+            "key": key, "page_url": page_url,
+            "origin": f"{parsed.scheme}://{parsed.netloc}",
+            "video_source": source_hint,
+        }
 
     def parse_creator_info(self, html: str) -> dict:
         """解析博主页：名称 + 头像（#getAvatar）。"""
@@ -322,20 +363,33 @@ class PhScraper:
 
     # ----------------------------------------------------------------- listing
     def list_tabs(self, module: str) -> list[tuple[str, str]]:
-        """演员订阅就是模块的列表：每个启用的博主一个 tab。"""
+        """演员订阅就是模块的列表：每个启用的博主一个 tab。
+
+        选了「上传」视频的订阅会多展开一个 ``sub:{id}:upload`` tab；
+        默认的「标记」列表仍用 ``sub:{id}``（与旧版 tab 名保持兼容）。
+        """
         subs = self.db.list_creator_subs(source=SOURCE_KEY, enabled_only=True)
         tabs: list[tuple[str, str]] = []
         for sub in subs:
             label = sub.get("name") or sub.get("creator_key") or "博主"
-            tabs.append((f"sub:{int(sub['id'])}", str(label)))
+            sources = creator_video_sources(sub)
+            if VIDEO_SOURCE_TAGGED in sources:
+                tabs.append((f"sub:{int(sub['id'])}", str(label)))
+            if VIDEO_SOURCE_UPLOAD in sources:
+                tabs.append((f"sub:{int(sub['id'])}:upload", f"{label} · 上传"))
         return tabs
+
+    @staticmethod
+    def tab_video_source(tab: str) -> str:
+        """tab 对应的视频来源：``sub:1:upload`` → upload，其余 → tagged。"""
+        return VIDEO_SOURCE_UPLOAD if str(tab).endswith(":upload") else VIDEO_SOURCE_TAGGED
 
     def creator_for_tab(self, tab: str) -> dict | None:
         if not tab.startswith("sub:"):
             return None
         try:
-            creator_id = int(tab.split(":", 1)[1])
-        except ValueError:
+            creator_id = int(tab.split(":")[1])
+        except (IndexError, ValueError):
             return None
         now = time.time()
         with self._creator_cache_lock:
@@ -354,6 +408,9 @@ class PhScraper:
         base_url = str(sub.get("page_url") or "")
         if not base_url:
             raise ScrapeError(f"演员订阅缺少主页地址: {tab}")
+        if self.tab_video_source(tab) == VIDEO_SOURCE_UPLOAD:
+            # 「已上传的视频」列表：/pornstar/<slug>/videos/upload
+            base_url = base_url.rstrip("/") + "/upload"
         if int(page) <= 1:
             return base_url
         sep = "&" if "?" in base_url else "?"

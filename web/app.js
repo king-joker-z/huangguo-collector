@@ -3228,8 +3228,16 @@
     }
   }
 
+  function videoSourceLabel(value) {
+    const key = String(value || 'tagged');
+    if (key === 'both') return '上传+标记';
+    if (key === 'upload') return '仅上传';
+    return '仅标记';
+  }
+
   function creatorCard(item) {
     const quality = item.quality || '';
+    const vsrc = item.video_sources || 'tagged';
     const cname = item.name || item.creator_key || '博主';
     const avatarInner = item.avatar
       ? `<img class="creator-avatar" src="${h(item.avatar)}" alt="${h(item.name || '演员头像')}" loading="lazy" onerror="this.style.display='none'">`
@@ -3245,6 +3253,7 @@
           <div class="creator-name"><button type="button" class="creator-name-link" data-action="creator-videos" data-id="${item.id}" title="查看这位博主的影片">${h(cname)}</button>
             ${item.enabled ? '' : '<span class="badge">已停用</span>'}
             <span class="badge ${item.auto_download ? 'amber' : ''}">${item.auto_download ? '自动下载' : '仅采集'}</span>
+            <span class="badge">${videoSourceLabel(vsrc)}</span>
             ${Number(item.translate_pending) ? `<span class="badge">待译 ${item.translate_pending}</span>` : ''}
           </div>
           <div class="creator-url" title="${h(item.page_url || '')}">${h(item.page_url || item.creator_key || '')}</div>
@@ -3258,6 +3267,11 @@
       </div>
       <div class="creator-meta"><span>${h(lastScan)}</span></div>
       <div class="creator-foot">
+        <select data-creator-sources data-id="${item.id}" title="采集哪些视频">
+          <option value="tagged" ${vsrc === 'tagged' ? 'selected' : ''}>仅标记</option>
+          <option value="upload" ${vsrc === 'upload' ? 'selected' : ''}>仅上传</option>
+          <option value="both" ${vsrc === 'both' ? 'selected' : ''}>上传 + 标记</option>
+        </select>
         <select data-creator-quality data-id="${item.id}">
           <option value="" ${!quality ? 'selected' : ''}>默认画质</option>
           <option value="hevc" ${quality === 'hevc' ? 'selected' : ''}>HEVC 原画</option>
@@ -3315,6 +3329,13 @@
           <input id="creator-url" type="text" placeholder="https://站点/model/用户名（或 /channels/…、/users/…）">
           <div class="help">粘贴博主主页或视频列表页链接，名称与头像（#getAvatar）会自动抓取。</div>
         </div>
+        <div class="field"><label>采集哪些视频</label>
+          <div style="display:flex;gap:16px;align-items:center">
+            <label class="checkbox-line"><input type="checkbox" id="creator-src-upload" checked> 已上传的视频</label>
+            <label class="checkbox-line"><input type="checkbox" id="creator-src-tagged" checked> 标记的视频</label>
+          </div>
+          <div class="help">pornstar 主页有两条列表：她上传的视频 / 打了她标记的视频。可单选，也可以两个都选。</div>
+        </div>
         <div class="field"><label>下载画质</label>
           <select id="creator-quality">
             <option value="">跟随分区默认</option>
@@ -3332,12 +3353,17 @@
     modal.q('#creator-save').addEventListener('click', async () => {
       const url = modal.q('#creator-url').value.trim();
       if (!url) { toast('请填写博主页地址', 'err'); return; }
+      const srcs = [];
+      if (modal.q('#creator-src-upload').checked) srcs.push('upload');
+      if (modal.q('#creator-src-tagged').checked) srcs.push('tagged');
+      if (!srcs.length) { toast('请至少选择一种视频来源（已上传 / 标记）', 'err'); return; }
       const payload = {
         url,
         quality: modal.q('#creator-quality').value,
         max_pages: Number(modal.q('#creator-pages').value) || 0,
         auto_download: modal.q('#creator-auto').checked,
         enabled: modal.q('#creator-enabled').checked,
+        video_sources: srcs.join(','),
       };
       modal.q('#creator-save').disabled = true;
       try {
@@ -8221,16 +8247,17 @@
           toast('订阅设置已保存', 'ok');
         })
         .catch((err) => toast(err.message, 'err'));
-    } else if (event.target.matches('[data-creator-quality], [data-creator-auto]')) {
+    } else if (event.target.matches('[data-creator-quality], [data-creator-auto], [data-creator-sources]')) {
       const row = event.target.closest('.creator-card');
       if (!row) return;
       const id = Number(event.target.dataset.id);
       const quality = row.querySelector('[data-creator-quality]').value;
       const auto = row.querySelector('[data-creator-auto]').checked;
-      api(gurl(`/creator-subs/${id}`), { method: 'PUT', body: { quality, auto_download: auto } })
+      const sources = row.querySelector('[data-creator-sources]').value;
+      api(gurl(`/creator-subs/${id}`), { method: 'PUT', body: { quality, auto_download: auto, video_sources: sources } })
         .then(() => {
           const item = state.creators.find((i) => Number(i.id) === id);
-          if (item) { item.quality = quality; item.auto_download = auto; }
+          if (item) { item.quality = quality; item.auto_download = auto; item.video_sources = sources; }
           toast('演员订阅设置已保存', 'ok');
         })
         .catch((err) => toast(err.message, 'err'));
