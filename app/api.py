@@ -63,8 +63,10 @@ from .api_routers.tasks import (  # noqa: F401  测试与 task_center 直接调�
     _inclusive_task_where,
     _list_tasks_inclusive,
     _task_state_counts_inclusive,
+    bulk_cancel_tasks,
     clear_tasks,
     history,
+    task_ids,
     tasks,
 )
 from .api_routers.title_sync import router as title_sync_router

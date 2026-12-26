@@ -2675,6 +2675,18 @@ class Database:
     def delete_creator_sub(self, creator_id: int) -> None:
         self.execute("DELETE FROM creator_subs WHERE id=?", (int(creator_id),))
 
+    def creator_active_task_ids(self, source: str, creator_key: str) -> list[int]:
+        """该博主名下还在队列里的任务 id（排队 / 下载中 / 暂停）。"""
+        if not creator_key:
+            return []
+        rows = self.query(
+            "SELECT t.id FROM tasks t JOIN dramas d ON d.id=t.drama_id "
+            "WHERE d.source=? AND d.creator_key=? "
+            "AND t.state IN ('queued','downloading','paused') ORDER BY t.id",
+            (str(source or "ph"), str(creator_key)),
+        )
+        return [int(r["id"]) for r in rows]
+
     def mark_creator_scanned(self, creator_id: int, new_count: int, video_count: int) -> None:
         self.execute(
             "UPDATE creator_subs SET last_scan_at=?,last_new_count=?,video_count=?,updated_at=? WHERE id=?",

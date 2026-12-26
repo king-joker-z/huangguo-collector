@@ -1648,6 +1648,7 @@
       <button class="btn sm pri" data-action="batch-download">下载整部</button>
       <button class="btn sm" data-action="batch-download-new">只下更新</button>
       <button class="btn sm" data-action="batch-redownload">重下整部</button>
+      <button class="btn sm ghost" data-action="batch-cancel-download">取消下载</button>
       <button class="btn sm ${allSubscribed ? 'sub-on' : ''}" data-action="batch-subscribe" data-mode="${allSubscribed ? 'unsubscribe' : 'subscribe'}">${allSubscribed ? '取消订阅' : '批量订阅'}</button>
       <button class="btn sm" data-action="batch-tag">加标签</button>
       <button class="btn sm" data-action="batch-scan">同步详情</button>
@@ -1990,7 +1991,7 @@
     if (!state.queue) {
       state.queue = {
         tab: 'active', q: '', sort: 'auto', page: 1, pageSize: 50,
-        total: 0, counts: {}, summary: {}, items: [], rendered: '',
+        total: 0, counts: {}, summary: {}, items: [], rendered: '', selected: new Set(),
       };
     }
     return state.queue;
@@ -2601,6 +2602,7 @@
     q.sort = 'auto';
     q.page = 1;
     q.rendered = '';
+    q.selected = new Set();
     $('#view').innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
     // 先探一次计数，再决定落在哪一页：有失败就直接开在失败页，绝不让它被排队埋掉
     try {
@@ -2715,15 +2717,25 @@
   function queueBulkHTML() {
     const q = queueState();
     const failed = Number((q.counts || {}).failed) || 0;
+    const sel = q.selected ? q.selected.size : 0;
+    const total = Number(q.total) || 0;
     if (q.tab === 'failed') {
       if (!failed) return '';
       return '<button class="btn sm pri" data-action="retry-all-failed">↻ 重试全部失败</button>'
         + '<button class="btn sm ghost" data-action="clear-failed">清理失败记录</button>';
     }
     if (q.tab === 'all') {
-      return '<button class="btn sm ghost" data-action="tasks-clear">清理已完成记录</button>';
+      return (sel ? `<button class="btn sm" data-action="queue-bulk-cancel" data-mode="selected">取消选中 ${sel} 条</button>` : '')
+        + '<button class="btn sm ghost" data-action="tasks-clear">清理已完成记录</button>';
     }
-    return '';
+    // active：可勾选后取消，也可按当前筛选（搜索词 + 状态）一次取消全部
+    const bits = [];
+    if (sel) bits.push(`<button class="btn sm" data-action="queue-bulk-cancel" data-mode="selected">取消选中 ${sel} 条</button>`);
+    if (total) {
+      if (sel < total) bits.push(`<button class="btn sm ghost" data-action="queue-select-filtered">全选筛选结果</button>`);
+      bits.push(`<button class="btn sm ghost" data-action="queue-bulk-cancel" data-mode="filtered">按当前筛选取消 ${total} 条</button>`);
+    }
+    return bits.join('');
   }
 
   function queueAlertHTML() {
@@ -2915,8 +2927,10 @@
     } else {
       bar = `<div class="q-bar ${st === 'done' ? 'done' : ''}"><span style="width:${pct}%"></span></div><b class="q-pct">${pct.toFixed(0)}%</b>`;
     }
-    return `<div class="qrow ${st}" data-task-id="${task.id}">
-      <span class="q-badge ${st}">${QUEUE_STATE_LABEL[st] || st}</span>
+    const selectable = st === 'queued' || st === 'downloading' || st === 'paused';
+    const checked = !!queueState().selected && queueState().selected.has(Number(task.id));
+    return `<div class="qrow ${st}${checked ? ' sel' : ''}" data-task-id="${task.id}">
+      <span class="q-lead">${selectable ? `<input type="checkbox" class="q-check" data-q-check="${task.id}" ${checked ? 'checked' : ''} aria-label="选中任务">` : ''}<span class="q-badge ${st}">${QUEUE_STATE_LABEL[st] || st}</span></span>
       <div class="q-main"><a class="q-title" href="#/drama/${task.drama_id}">${h(task.drama_title || '')}</a>${queueMetaHTML(task, st, index)}</div>
       <div class="q-prog">${bar}</div>
       <div class="q-size">${task.size ? fmtBytes(task.size) : '—'}</div>
@@ -7021,6 +7035,17 @@
       case 'batch-download': openDownloadDialog([...state.selected], 'all'); break;
       case 'batch-redownload': openDownloadDialog([...state.selected], 'all', [], true); break;
       case 'batch-download-new': openDownloadDialog([...state.selected], 'new'); break;
+      case 'batch-cancel-download': {
+        const ids = [...state.selected];
+        if (!ids.length) break;
+        if (!confirm(`取消选中 ${ids.length} 部影片在下载队列中的任务？\n下载中的会中断，已下载的文件不受影响。`)) break;
+        try {
+          const res = await api('/tasks/bulk-cancel', { method: 'POST', body: { drama_ids: ids } });
+          toast(res.message || '已取消下载任务', 'ok');
+          refreshActivity();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
       case 'batch-subscribe': openBatchSubscribeDialog([...state.selected], el.dataset.mode || 'subscribe'); break;
       case 'batch-tag': openTagDialog([...state.selected]); break;
       case 'batch-scan': {
@@ -7120,10 +7145,10 @@
       }
       case 'creator-delete': {
         const item = state.creators.find((c) => Number(c.id) === id);
-        if (!confirm(`删除「${(item && item.name) || '该博主'}」的订阅？已采集的影片不受影响。`)) break;
+        if (!confirm(`删除「${(item && item.name) || '该博主'}」的订阅？\n该博主还没下完的排队任务会一起取消；已下载的影片不受影响。`)) break;
         try {
-          await api(gurl(`/creator-subs/${id}`), { method: 'DELETE' });
-          toast('已删除演员订阅', 'ok');
+          const res = await api(gurl(`/creator-subs/${id}`), { method: 'DELETE' });
+          toast(res.message || '已删除演员订阅', 'ok');
           renderCreatorsView();
         } catch (err) { toast(err.message, 'err'); }
         break;
@@ -7938,6 +7963,7 @@
         if (q.tab === tab) break;
         q.tab = tab;
         q.page = 1;
+        q.selected = new Set();
         // 先切选中态和列表骨架，再等接口；不整页重绘，避免切「进行中/失败」时闪一下。
         updateQueueTiles();
         const list = $('#queue-list');
@@ -8009,6 +8035,40 @@
           await refreshActivity();
           queueLiveAt = 0;
           await loadQueuePage();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'queue-select-filtered': {
+        const q = queueState();
+        try {
+          const res = await api(`/tasks/ids?${queueParams(q.tab)}`);
+          q.selected = new Set((res.ids || []).map(Number));
+          renderQueueList();
+          updateQueueTiles();
+          toast(`已选中当前筛选 ${q.selected.size} 条`, 'ok');
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'queue-bulk-cancel': {
+        const q = queueState();
+        const mode = el.dataset.mode || 'selected';
+        const ids = mode === 'selected' ? Array.from(q.selected || []).map(Number) : [];
+        if (mode === 'selected' && !ids.length) break;
+        if (mode === 'filtered' && !Number(q.total)) break;
+        const n = mode === 'selected' ? ids.length : Number(q.total);
+        const tip = mode === 'selected' ? `选中的 ${n} 个任务` : `当前筛选的 ${n} 个任务`;
+        if (!confirm(`取消${tip}并从下载队列移除？\n下载中的会中断，已下载的文件不受影响，之后可重新下载。`)) break;
+        try {
+          const body = mode === 'selected'
+            ? { ids }
+            : { group: state.group || '', q: q.q || '', states: QUEUE_TAB_STATE[q.tab] || QUEUE_TAB_STATE.active };
+          const res = await api('/tasks/bulk-cancel', { method: 'POST', body });
+          toast(res.message || '已取消', 'ok');
+          q.selected = new Set();
+          q.page = 1;
+          queueLiveAt = 0;
+          await loadQueuePage(true);
+          refreshActivity();
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
@@ -8217,6 +8277,13 @@
       p.page = 1;
       p.selected.clear();
       loadComicList();
+    } else if (event.target.matches('[data-q-check]')) {
+      const q = queueState();
+      const id = Number(event.target.dataset.qCheck);
+      if (event.target.checked) q.selected.add(id); else q.selected.delete(id);
+      const row = event.target.closest('.qrow');
+      if (row) row.classList.toggle('sel', event.target.checked);
+      updateQueueTiles();
     } else if (event.target.id === 'q-sort') {
       queueState().sort = event.target.value;
       queueState().page = 1;

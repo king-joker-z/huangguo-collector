@@ -124,11 +124,25 @@ def creator_sub_update(creator_id: int, payload: dict = Body(...)):
 
 @router.delete("/creator-subs/{creator_id}")
 def creator_sub_delete(creator_id: int):
+    item = _db().get_creator_sub(creator_id) or {}
     try:
-        _creators().delete(creator_id)
+        result = _creators().delete(creator_id)
     except KeyError:
         fail("演员订阅不存在", 404)
-    return ok(message="已删除演员订阅")
+    cancelled = int((result or {}).get("cancelled") or 0) if isinstance(result, dict) else 0
+    if item:
+        try:
+            rows = _db().query(
+                "SELECT id FROM dramas WHERE source=? AND creator_key=?",
+                (str(item.get("source") or "ph"), str(item.get("creator_key") or "")),
+            )
+            _api().scan.drop_pending_auto([r["id"] for r in rows])
+        except Exception:
+            pass
+    message = "已删除演员订阅"
+    if cancelled:
+        message += f"，并取消该博主 {cancelled} 个待下载任务"
+    return ok(message=message, cancelled=cancelled)
 
 
 @router.post("/creator-subs/{creator_id}/refresh")

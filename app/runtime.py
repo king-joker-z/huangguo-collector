@@ -64,7 +64,7 @@ covers = CoverBackfillManager(db, settings)
 images = ImageRepairManager(db, settings, scrapers)
 title_translate = TitleTranslateManager(db, settings, translator)
 hls = HlsProxy(db, settings, scrapers)
-creators = CreatorManager(db, settings, scrapers)
+creators = CreatorManager(db, settings, scrapers, downloads)
 jobs = JobManager(db, settings, scrapers, mark_interrupted=False)
 
 

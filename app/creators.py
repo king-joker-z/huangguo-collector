@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 from urllib.parse import urljoin
 
@@ -42,10 +43,13 @@ def skip_short_video(settings: Settings, duration_seconds: int) -> bool:
 
 
 class CreatorManager:
-    def __init__(self, db: Database, settings: Settings, scrapers: dict) -> None:
+    def __init__(self, db: Database, settings: Settings, scrapers: dict,
+                 downloads=None) -> None:
         self.db = db
         self.settings = settings
         self.scrapers = scrapers if isinstance(scrapers, dict) else {}
+        # 可选：删除演员订阅时用它取消该博主还在排队的下载任务。
+        self.downloads = downloads
 
     # ------------------------------------------------------------------ helpers
     def _scraper(self):
@@ -234,10 +238,48 @@ class CreatorManager:
             self.db.update_creator_sub(creator_id, **payload)
         return self.db.get_creator_sub(creator_id) or {}
 
-    def delete(self, creator_id: int) -> None:
-        if not self.db.get_creator_sub(creator_id):
+    def delete(self, creator_id: int) -> dict:
+        item = self.db.get_creator_sub(creator_id)
+        if not item:
             raise KeyError("演员订阅不存在")
+        cancelled = 0
+        if self.downloads is not None:
+            for task_id in self.db.creator_active_task_ids(
+                str(item.get("source") or SOURCE_KEY), str(item.get("creator_key") or "")
+            ):
+                try:
+                    if self.downloads.cancel(task_id):
+                        cancelled += 1
+                except Exception:
+                    pass
+        self._drop_creator_pending_auto(item)
         self.db.delete_creator_sub(creator_id)
+        return {"cancelled": cancelled}
+
+    def _drop_creator_pending_auto(self, item: dict) -> None:
+        """清掉该博主留在「待自动下载」里的条目，避免删订阅后旧待处理又带回来。"""
+        try:
+            raw = (self.db.get_settings() or {}).get("scan_pending_auto_download") or ""
+            pending = json.loads(raw) if raw else []
+            if not isinstance(pending, list) or not pending:
+                return
+            rows = self.db.query(
+                "SELECT id FROM dramas WHERE source=? AND creator_key=?",
+                (str(item.get("source") or SOURCE_KEY), str(item.get("creator_key") or "")),
+            )
+            ids = {int(r["id"]) for r in rows}
+            kept = []
+            for value in pending:
+                try:
+                    number = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if number not in ids:
+                    kept.append(number)
+            if len(kept) != len(pending):
+                self.db.set_setting("scan_pending_auto_download", json.dumps(kept))
+        except Exception:
+            pass
 
     def refresh(self, creator_id: int) -> tuple[dict, str]:
         """重新抓取博主名称与头像（页面改版后使用）。"""

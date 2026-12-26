@@ -281,6 +281,92 @@ def clear_tasks(payload: dict | None = Body(None)):
     return ok(message="已清理任务记录", cleared=None)
 
 
+@router.get("/tasks/ids")
+def task_ids(state: str = "all", group: str = "", q: str = ""):
+    """当前筛选条件下的全部任务 id（前端「全选筛选结果」用）。"""
+    db = _db()
+    states = None if state == "all" else [s for s in state.split(",") if s]
+    clause_params = _inclusive_task_where(states, group, q)
+    if clause_params[0] is None:
+        return ok(ids=[], total=0)
+    clause, params = clause_params
+    rows = db.query(
+        f"SELECT t.id FROM tasks t JOIN dramas d ON d.id=t.drama_id {clause} ORDER BY t.id",
+        params,
+    )
+    ids = [int(r["id"]) for r in rows]
+    return ok(ids=ids, total=len(ids))
+
+
+@router.post("/tasks/bulk-cancel")
+def bulk_cancel_tasks(payload: dict | None = Body(None)):
+    """按勾选 ids / drama_ids / 当前筛选条件，批量取消 queued/downloading/paused 任务。
+
+    走的是和单条「取消」相同的 downloads.cancel：下载中的会杀进程，
+    状态置 canceled，分集回到 pending（已下载的文件不受影响）。
+    """
+    db = _db()
+    downloads = _downloads()
+    payload = payload or {}
+    active_states = ("queued", "downloading", "paused")
+
+    def _ints(raw) -> list[int]:
+        out: list[int] = []
+        for item in raw or []:
+            try:
+                out.append(int(item))
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    ids = _ints(payload.get("ids"))
+    drama_ids = _ints(payload.get("drama_ids"))
+    if ids:
+        placeholders = ",".join("?" for _ in ids)
+        rows = db.query(f"SELECT id, state FROM tasks WHERE id IN ({placeholders})", ids)
+        targets = [int(r["id"]) for r in rows if str(r["state"] or "") in active_states]
+        skipped = len(ids) - len(targets)
+    elif drama_ids:
+        placeholders = ",".join("?" for _ in drama_ids)
+        rows = db.query(
+            f"SELECT id FROM tasks WHERE drama_id IN ({placeholders}) "
+            f"AND state IN ('queued','downloading','paused') ORDER BY id",
+            drama_ids,
+        )
+        targets = [int(r["id"]) for r in rows]
+        skipped = 0
+    else:
+        raw_states = payload.get("states")
+        if isinstance(raw_states, str):
+            raw_states = [s for s in raw_states.split(",") if s]
+        states = [s for s in (raw_states or list(active_states)) if s in active_states]
+        if not states:
+            states = list(active_states)
+        clause_params = _inclusive_task_where(
+            states, str(payload.get("group") or ""), str(payload.get("q") or "")
+        )
+        if clause_params[0] is None:
+            return ok(cancelled=0, skipped=0, message="没有可取消的任务")
+        clause, params = clause_params
+        rows = db.query(
+            f"SELECT t.id FROM tasks t JOIN dramas d ON d.id=t.drama_id {clause} ORDER BY t.id",
+            params,
+        )
+        targets = [int(r["id"]) for r in rows]
+        skipped = 0
+
+    cancelled = 0
+    for task_id in targets:
+        if downloads.cancel(task_id):
+            cancelled += 1
+    if cancelled:
+        _invalidate_stats()
+    message = f"已取消 {cancelled} 个下载任务"
+    if skipped:
+        message += f"，跳过 {skipped} 个（非进行中任务）"
+    return ok(cancelled=cancelled, skipped=skipped, message=message)
+
+
 @router.get("/history")
 def history(group: str = "", limit: int = 40, offset: int = 0, q: str = ""):
     """下载/操作历史（原本和任务路由在同一段，一起搬过来）。"""

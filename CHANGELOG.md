@@ -1,3 +1,18 @@
+# CHANGELOG v2.3.22
+## 2.3.22 下载队列批量取消 + 删除演员订阅时连带取消任务
+### 新增
+- **下载队列支持批量取消**：活动任务行可勾选，工具条新增「全选筛选结果」「取消选中 N 条」「按当前筛选取消 N 条」（当前分区 + 搜索词 + 状态一起生效）；媒体库批量条也新增「取消下载」。
+- 新接口 `POST /api/tasks/bulk-cancel` 支持 `ids` / `drama_ids` / `group+q+states` 三种方式；`GET /api/tasks/ids` 供全选筛选结果使用。批量走与单条取消相同的 `downloads.cancel`（下载中杀进程、状态置 canceled、分集回 pending）。
+- **删除演员订阅会连带取消该博主还在排队 / 下载中 / 暂停的任务**：同时清掉 `scan_pending_auto_download` 和扫描内存中的待自动下载，接口返回 `cancelled` 数量。
+
+### 修复
+- 修复删除演员订阅后，之前自动下载入队的任务仍在队列里继续下载的问题（原来删除只删 `creator_subs` 行，不碰 tasks）。
+- 队列页原来没有批量入口，`/api/tasks/clear` 又禁止清 queued/downloading/paused，导致已入队任务没法按筛选批量移除。
+
+### 测试
+- 新增 `tests/test_queue_bulk.py` 6 项：按筛选取消、ids 跳过非活动、drama_ids、task_ids 筛选、drop_pending_auto、删订阅取消任务 + 清 pending。
+- 全量 **565 条测试通过**，`node --check web/app.js` 通过。
+
 # CHANGELOG v2.3.21
 ## 2.3.21 欧美影视：演员订阅可选「已上传 / 标记」视频
 ### 新增

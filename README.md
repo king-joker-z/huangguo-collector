@@ -43,6 +43,13 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 2.3.22 下载队列批量取消 + 删除演员订阅连带取消
+
+- **下载队列批量取消**：活动任务行可勾选，工具条新增「全选筛选结果」「取消选中 N 条」「按当前筛选取消 N 条」（当前分区 + 搜索词 + 状态一起生效）；媒体库批量条也新增「取消下载」。
+- 新接口 `POST /api/tasks/bulk-cancel` 支持 `ids` / `drama_ids` / `group+q+states`；`GET /api/tasks/ids` 用于「全选筛选结果」。
+- **删除演员订阅会连带取消该博主排队 / 下载中 / 暂停的任务**，并清掉待自动下载队列（`scan_pending_auto_download`）；已下载文件不受影响。
+- 全量 **565 条测试通过**；新增 6 项批量取消 / 删订阅测试。
+
 ## 2.3.21 欧美影视：演员订阅可选「已上传 / 标记」视频
 
 - **演员订阅可选视频来源**：pornstar 主页有两条视频列表——「已上传的视频」（`/pornstar/<slug>/videos/upload`）和「标记的视频」（`/pornstar/<slug>/videos`，之前只采这条，上传的视频丢失）。添加博主时新增「采集哪些视频」两个复选框，可只选已上传、只选标记，或两个都选（默认都选）。
@@ -1368,6 +1375,8 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8766
 - 每集一个任务，SQLite 持久化；程序重启后未完成任务会自动重新排队。
 - 并发数默认 2，可在设置里改（**重启程序生效**）。
 - 下载中可以直接取消；失败任务会在队列页显示原因，可重试。
+- 队列页支持勾选多条「取消选中」，或「全选筛选结果」后批量取消、「按当前筛选取消 N 条」（搜索词 + 状态范围一起生效，`POST /api/tasks/bulk-cancel`，`GET /api/tasks/ids` 供全选用）；媒体库批量条也新增「取消下载」。
+- 删除演员订阅时会同时取消该博主还在排队 / 下载中的任务，并清掉它的待自动下载队列（已下载文件不受影响）。
 - 临时文件位于 `data/tmp/`，成功/取消/失败都会清理。
 - 下载完成后：落盘 → 更新数据库 → 写 NFO/海报 → 刷新完成度 → 自动打标签。
 
@@ -1494,6 +1503,8 @@ huangguo-collector/
 | GET | `/api/site-check` | 测试站点连通性；`?source=huangguo|yeguo|ph` |
 | GET | `/api/tasks` | 队列与历史任务 |
 | POST | `/api/tasks/retry-failed` | 重试全部失败任务 |
+| POST | `/api/tasks/bulk-cancel` | 批量取消 `{ids}` / `{drama_ids}` / `{group,q,states}` 的排队/下载中/暂停任务 |
+| GET | `/api/tasks/ids` | 当前筛选的全部任务 ID（队列页「全选筛选结果」） |
 | POST | `/api/tasks/clear` | `{states}` 清理完成/取消/失败记录 |
 | GET | `/api/watch/{id}/{ep}` | 重写后的 m3u8（站内观看） |
 | GET | `/api/stream?u=&t=` | 分片/密钥代理（HMAC + 域名白名单） |
@@ -1523,12 +1534,12 @@ huangguo-collector/
 
 镜像已发布到 Docker Hub（`linux/amd64`，适配 Z4 Pro）：
 
-- **镜像**：`jokermelove/huangguo-collector:2.3.21`（另有 `latest`）
+- **镜像**：`jokermelove/huangguo-collector:2.3.22`（另有 `latest`）
 - **GitHub**：<https://github.com/king-joker-z/huangguo-collector>
 - **Actions**：推送到 `main` 自动构建并推送 Docker Hub，也可在 Actions 页手动 `Run workflow`
 
 ```sh
-docker pull jokermelove/huangguo-collector:2.3.21
+docker pull jokermelove/huangguo-collector:2.3.22
 ```
 
 ### 方式 A：极空间直接拉取镜像（推荐）
@@ -1554,7 +1565,7 @@ docker compose -f docker-compose.zspace.yml up -d
 本机有 Docker 时：
 
 ```sh
-docker build --platform linux/amd64 -t jokermelove/huangguo-collector:2.3.21 .
+docker build --platform linux/amd64 -t jokermelove/huangguo-collector:2.3.22 .
 # 或
 docker compose up -d --build
 ```

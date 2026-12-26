@@ -265,6 +265,24 @@ class ScanManager:
         return not _row_value(row, "detail_scraped_at", "")
 
     # ------------------------------------------------------------ B03：待处理自动下载
+    def drop_pending_auto(self, drama_ids) -> int:
+        """把指定影片从「待自动下载」里摘掉（删演员订阅时用）。"""
+        ids = set()
+        for value in drama_ids or []:
+            try:
+                ids.add(int(value))
+            except (TypeError, ValueError):
+                continue
+        if not ids:
+            return 0
+        with self.lock:
+            before = len(self._pending_auto)
+            self._pending_auto.difference_update(ids)
+            removed = before - len(self._pending_auto)
+        if removed:
+            self._save_pending_auto(self._pending_auto)
+        return removed
+
     def _note_new_episodes(self, drama_id: int) -> None:
         """列表或详情发现新集/新条目时记入待处理，不依赖详情是否成功。"""
         with self.lock:
