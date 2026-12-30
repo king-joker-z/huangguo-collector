@@ -12,7 +12,7 @@ from fastapi import APIRouter, Body, Query
 
 from ..api_common import fail, ok
 from ..config import CREATOR_SOURCES, creator_module_for_source
-from ..creators import skip_short_video
+from ..creators import CreatorNameConflict, skip_short_video
 from ..groupctx import group_scope
 from ..scraper import ScrapeError
 
@@ -104,6 +104,8 @@ def creator_sub_add(payload: dict = Body(...)):
             enabled=bool(payload.get("enabled", True)),
             video_sources=payload.get("video_sources"),
         )
+    except CreatorNameConflict as exc:
+        fail(str(exc), 409)
     except ScrapeError as exc:
         fail(str(exc), 502)
     except Exception as exc:

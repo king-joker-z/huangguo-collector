@@ -43,6 +43,13 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 2.3.25 xHamster 支持用户视频页订阅 + 跨站同名博主去重
+
+- **xHamster `/users/<名字>/videos` 订阅**：普通用户视频页也支持订阅，`creator_key=users/<名字>`，`page_url=.../users/<名字>/videos`。分页 `.../videos/{n}`，页数读 `window.initials.maxVideoPages`（实测 mynewlygoing 30 页）。
+- 用户页 DOM 只渲染前 10 张完整卡片，后 20 个 `video-thumb` 是懒加载空壳；列表改从 `window.initials.videoListComponent.videoThumbProps` 解析整页 30 条（title/URL/封面/时长/views），用户名取 `.user-name`。
+- **跨站按博主同名去重**：添加博主时，若同名博主已在另一个站点订阅（比较忽略大小写/多余空白），**不添加、不下载头像、不落库**，直接返回 409 并提示「同名博主已在该站点订阅；如要换站点，请先删除原订阅」；同站同名不拦。
+- 全量 **588 条测试通过**；`tests/test_xhamster.py` 扩到 18 条。
+
 ## 2.3.24 xHamster 支持频道 / 色情明星订阅 + 单个影片添加
 
 - **xHamster 订阅支持三类主页**：`/creators/<名字>`、`/channels/<名字>`（频道）、`/pornstars/<名字>`（色情明星）。粘贴 `https://xhamster.com/channels/nu-cosplay` 或 `https://xhamster.com/pornstars/myra-moans` 自动识别，`creator_key` 为 `channels/<slug>` / `pornstars/<slug>`。
@@ -1550,12 +1557,12 @@ huangguo-collector/
 
 镜像已发布到 Docker Hub（`linux/amd64`，适配 Z4 Pro）：
 
-- **镜像**：`jokermelove/huangguo-collector:2.3.24`（另有 `latest`）
+- **镜像**：`jokermelove/huangguo-collector:2.3.25`（另有 `latest`）
 - **GitHub**：<https://github.com/king-joker-z/huangguo-collector>
 - **Actions**：推送到 `main` 自动构建并推送 Docker Hub，也可在 Actions 页手动 `Run workflow`
 
 ```sh
-docker pull jokermelove/huangguo-collector:2.3.24
+docker pull jokermelove/huangguo-collector:2.3.25
 ```
 
 ### 方式 A：极空间直接拉取镜像（推荐）
@@ -1581,7 +1588,7 @@ docker compose -f docker-compose.zspace.yml up -d
 本机有 Docker 时：
 
 ```sh
-docker build --platform linux/amd64 -t jokermelove/huangguo-collector:2.3.24 .
+docker build --platform linux/amd64 -t jokermelove/huangguo-collector:2.3.25 .
 # 或
 docker compose up -d --build
 ```

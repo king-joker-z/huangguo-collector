@@ -1,3 +1,15 @@
+# CHANGELOG v2.3.25
+## 2.3.25 xHamster 支持用户视频页订阅 + 跨站同名博主去重
+### 新增
+- **xHamster `/users/<名字>/videos` 订阅**：贴 `https://xhamster.com/users/mynewlygoing/videos`（或 `/users/<名字>`）自动识别，`creator_key=users/<名字>`，`page_url=.../users/<名字>/videos`；分页 `.../videos/{n}`，页数读 `window.initials.maxVideoPages`
+  - 用户页 DOM 只渲染前 10 张完整卡片、后 20 个 `video-thumb` 是懒加载空壳；列表改从 `window.initials.videoListComponent.videoThumbProps` 解析（整页 30 条 title/URL/封面/时长/views）
+  - 用户名从 `.user-name` 解析；详情 `creator_key` 也支持 `users/<名字>` 类型
+- **跨站按博主同名去重**：添加博主时若同名博主已在另一个站点订阅（比较忽略大小写/多余空白），先不添加、不下载头像、不落库，返回 409 并提示「同名博主已在该站点订阅；如要换站点，请先删除原订阅」；同站同名不拦
+
+### 测试
+- `tests/test_xhamster.py` 扩到 18 条（用户页 URL/列表/分页/名称、跨站同名冲突与删除后重试）
+- 全量 **588 条测试通过**，`node --check web/app.js` 通过
+
 # CHANGELOG v2.3.24
 ## 2.3.24 xHamster 支持频道 / 色情明星订阅 + 单个影片添加
 ### 新增

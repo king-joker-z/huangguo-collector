@@ -26,6 +26,20 @@ from .settings import Settings
 
 SOURCE_KEY = "ph"
 QUALITIES = ("", "hevc", "h264", "720p")
+CREATOR_SITE_LABELS = {"ph": "Pornhub", "xh": "xHamster"}
+
+
+class CreatorNameConflict(ValueError):
+    """同名博主已在另一个站点订阅（跨站按博主去重，不自动照搬）。"""
+
+    def __init__(self, message: str, existing: dict | None = None):
+        super().__init__(message)
+        self.existing = existing or {}
+
+
+def _creator_name_key(name: str) -> str:
+    """同名比较口径：去首尾、合并空白、忽略大小写。"""
+    return " ".join(str(name or "").split()).casefold()
 
 
 def creator_source_for_url(url: str) -> str:
@@ -125,11 +139,31 @@ class CreatorManager:
         if not found_cards:
             warning = "未在页面中找到影片列表，请确认地址是否为博主主页/视频列表页"
 
+        if not name:
+            name = info["key"].rsplit("/", 1)[-1].replace("-", " ").replace("_", " ")
+        # 跨站按博主同名去重：别处已订阅同名博主时不自动添加第二个站点，
+        # 直接提示已有站点，用户确认（先删旧订阅）后再添加。
+        name_key = _creator_name_key(name)
+        if name_key:
+            for row in self.db.query(
+                "SELECT * FROM creator_subs WHERE source<>? ORDER BY id", (source,)
+            ):
+                if _creator_name_key(str(row["name"] or "")) != name_key:
+                    continue
+                other = dict(row)
+                other_label = CREATOR_SITE_LABELS.get(
+                    str(other.get("source") or ""), str(other.get("source") or "")
+                )
+                this_label = CREATOR_SITE_LABELS.get(source, source)
+                raise CreatorNameConflict(
+                    f"同名博主「{name}」已在 {other_label} 订阅，本次不添加 {this_label} 订阅；"
+                    "如要换站点，请先删除原订阅",
+                    other,
+                )
+
         avatar_path = ""
         if avatar_url:
             avatar_path = download_avatar(scraper, name or info["key"], avatar_url)
-        if not name:
-            name = info["key"].rsplit("/", 1)[-1].replace("-", " ").replace("_", " ")
 
         creator_id = self.db.insert_creator_sub(
             source=source,

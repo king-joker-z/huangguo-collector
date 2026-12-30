@@ -8,7 +8,7 @@ from unittest import mock
 
 from app.adapters.xhamster import XhamsterScraper
 from app.config import creator_module_for_source, modules_in_group
-from app.creators import CreatorManager, creator_source_for_url
+from app.creators import CreatorManager, CreatorNameConflict, creator_source_for_url
 from app.db import Database
 from app.settings import Settings
 
@@ -358,6 +358,77 @@ class XhamsterAdapterTests(unittest.TestCase):
         self.assertEqual(row["title"], "A cute and tender young girl, she has soft skin.")
         self.assertEqual(len(self.db.get_episodes(drama_id)), 1)
         self.assertEqual(self.db.list_dramas(group="film")["total"], 1)
+
+    def test_creator_from_url_users_videos(self):
+        for url in [
+            "https://xhamster.com/users/mynewlygoing/videos",
+            "https://xhamster.com/users/mynewlygoing/videos/2",
+            "https://xhamster.com/users/mynewlygoing",
+        ]:
+            info = self.scraper.creator_from_url(url)
+            self.assertEqual(info["key"], "users/mynewlygoing")
+            self.assertEqual(info["page_url"], "https://xhamster.com/users/mynewlygoing/videos")
+            self.assertEqual(
+                self.scraper.canonical_creator_url("https://xhamster.com/users/mynewlygoing/videos/30"),
+                "https://xhamster.com/users/mynewlygoing/videos",
+            )
+        with self.assertRaises(Exception):
+            self.scraper.creator_from_url("https://xhamster.com/users/mynewlygoing/friends")
+
+    def test_parse_user_listing_from_video_list_component(self):
+        data = {"maxVideoPages": 30, "page": 1, "videoListComponent": {"videoThumbProps": [
+            {"id": 31969023, "duration": 732, "title": "Sushi Bang – Best of 2026 Faphouse",
+             "pageURL": "https://xhamster.com/videos/sushi-bang-xTEST1",
+             "imageURL": "https://ic-vt-nss.xhcdn.com/a/img.webp", "views": 116828},
+            {"id": 31893876, "duration": 332, "title": "Nurse Harem",
+             "pageURL": "https://xhamster.com/videos/nurse-harem-xhpUCZs",
+             "imageURL": "https://ic-vt-nss.xhcdn.com/a/img2.webp", "views": 16097},
+        ]}}
+        html = ('<html><body><div class="user-name"><a class="value">mynewlygoing</a></div>'
+                '<script>window.initials=' + json.dumps(data) + ';</script></body></html>')
+        page = "https://xhamster.com/users/mynewlygoing/videos"
+        cards = self.scraper.parse_listing(html, "xh_creator", page_url=page)
+        self.assertEqual([c["site_id"] for c in cards], ["xh_31969023", "xh_31893876"])
+        self.assertEqual(cards[0]["title"], "Sushi Bang – Best of 2026 Faphouse")
+        self.assertEqual(cards[0]["duration"], 732)
+        self.assertEqual(cards[0]["duration_text"], "12:12")
+        self.assertEqual(cards[1]["duration_text"], "05:32")
+        self.assertEqual(cards[0]["views"], "116828")
+        self.assertEqual(cards[0]["url"],
+                         "https://xhamster.com/videos/sushi-bang-xTEST1")
+        self.assertEqual(cards[0]["source"], "xh")
+        self.assertEqual(self.scraper.parse_pages(html), 30)
+        self.assertEqual(self.scraper.parse_creator_info(html)["name"], "mynewlygoing")
+
+    def test_add_same_name_other_site_is_rejected(self):
+        ph_id = self.db.insert_creator_sub(
+            source="ph", creator_key="model/kairix", name="Kairix",
+            page_url="https://cn.pornhub.com/model/kairix/videos", enabled=1,
+        )
+        manager = CreatorManager(self.db, self.settings, {"xh": self.scraper})
+        original = self.scraper._get_text
+        listing_body = LISTING_HTML.split("<body>", 1)[1].rsplit("</body>", 1)[0]
+        page = CREATOR_HTML.replace("</body></html>", listing_body + "</body></html>")
+        self.scraper._get_text = lambda u: page
+        try:
+            with mock.patch("app.creators.download_avatar") as avatar:
+                with self.assertRaises(CreatorNameConflict) as ctx:
+                    manager.add("https://xhamster.com/creators/kairix")
+                avatar.assert_not_called()
+            msg = str(ctx.exception)
+            self.assertIn("Pornhub", msg)
+            self.assertIn("xHamster", msg)
+            self.assertIn("kairix", msg.lower())
+            self.assertEqual([r["id"] for r in self.db.list_creator_subs()], [ph_id])
+            # 删除旧站订阅后即可在 xHamster 添加
+            self.db.execute("DELETE FROM creator_subs WHERE id=?", (ph_id,))
+            with mock.patch("app.creators.download_avatar", return_value=""):
+                item, warning = manager.add("https://xhamster.com/creators/kairix")
+            self.assertEqual(item["source"], "xh")
+            self.assertEqual(item["creator_key"], "creators/kairix")
+            self.assertEqual(warning, "")
+        finally:
+            self.scraper._get_text = original
 
     def test_source_detection_and_module_map(self):
         self.assertEqual(creator_source_for_url("https://xhamster.com/creators/kairix"), "xh")

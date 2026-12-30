@@ -35,11 +35,14 @@ SITE_PREFIX = "xh_"
 SOURCE_KEY = "xh"
 GROUP_KEY = "film"
 
-# 博主订阅支持三种主页：/creators/<slug>、/channels/<slug>、/pornstars/<slug>
+# 博主订阅支持：/creators/<slug>、/channels/<slug>、/pornstars/<slug>、
+# 普通用户 /users/<name>/videos（也接受 /users/<name> 自动补 /videos）
 CREATOR_PATH_RE = re.compile(r"^/(creators|channels|pornstars)/([A-Za-z0-9_.\-]+)(?:/.*)?$", re.I)
+USER_PATH_RE = re.compile(r"^/users/([A-Za-z0-9_.\-]+)(?:/videos(?:/\d+)?)?/?$", re.I)
 VIDEO_PATH_RE = re.compile(r"^/videos/([A-Za-z0-9_.\-]+)/?$", re.I)
 NEWEST_SECTION = 'section[data-role="thumb-list-block"][data-block="newest"]'
 MAX_PAGE_NUMBER_RE = re.compile(r'"lastPageNumber"\s*:\s*(\d+)')
+MAX_VIDEO_PAGES_RE = re.compile(r'"maxVideoPages"\s*:\s*(\d+)')
 HLS_MASTER_RE = re.compile(r'<link[^>]+href="([^"]+\.m3u8[^"]*)"[^>]*as="fetch"', re.I)
 HLS_MASTER_FALLBACK_RE = re.compile(r'https?[^"\'\s<>]+\.m3u8[^"\'\s<>]*', re.I)
 
@@ -122,14 +125,20 @@ class XhamsterScraper(PhScraper):
         if not parsed.netloc:
             raise ScrapeError(f"无法解析博主地址: {url}")
         self.assert_user_url(text)
-        match = CREATOR_PATH_RE.match(parsed.path or "")
-        if not match:
-            raise ScrapeError(
-                "无法识别 xHamster 博主地址：应为 https://xhamster.com/creators/<名字>、"
-                "/channels/<名字> 或 /pornstars/<名字>"
+        path = parsed.path or ""
+        match = CREATOR_PATH_RE.match(path)
+        if match:
+            return XhamsterScraper._creator_identity(
+                parsed.scheme, parsed.netloc, match.group(1), match.group(2)
             )
-        return XhamsterScraper._creator_identity(
-            parsed.scheme, parsed.netloc, match.group(1), match.group(2)
+        user_match = USER_PATH_RE.match(path)
+        if user_match:
+            return XhamsterScraper._creator_identity(
+                parsed.scheme, parsed.netloc, "users", user_match.group(1)
+            )
+        raise ScrapeError(
+            "无法识别 xHamster 博主地址：应为 https://xhamster.com/creators/<名字>、"
+            "/channels/<名字>、/pornstars/<名字> 或 /users/<名字>/videos"
         )
 
     @staticmethod
@@ -140,6 +149,8 @@ class XhamsterScraper(PhScraper):
         key = f"{kind}/{slug}"
         if kind == "creators":
             page_url = f"{scheme}://{netloc}/creators/{slug}/newest"
+        elif kind == "users":
+            page_url = f"{scheme}://{netloc}/users/{slug}/videos"
         else:
             # channels / pornstars 的主页面本身就是视频列表（data-block=best）
             # 分页是 /channels/<slug>/<n>、/pornstars/<slug>/<n>
@@ -159,14 +170,23 @@ class XhamsterScraper(PhScraper):
             return XhamsterScraper._creator_identity(
                 parsed.scheme, parsed.netloc, match.group(1), match.group(2)
             )["page_url"]
+        user_match = USER_PATH_RE.match(parsed.path or "")
+        if user_match:
+            return XhamsterScraper._creator_identity(
+                parsed.scheme, parsed.netloc, "users", user_match.group(1)
+            )["page_url"]
         return raw
 
     # ------------------------------------------------------------- creator info
     def parse_creator_info(self, html: str) -> dict:
         soup = BeautifulSoup(html, "lxml")
         name = ""
-        node = soup.select_one('[class*="userTitle"]')
+        # 普通用户主页（/users/<name>/videos）：没有 userTitle，名称在 .user-name
+        node = soup.select_one(".user-name a.value") or soup.select_one(".user-name")
         if node is not None:
+            name = node.get_text(" ", strip=True)
+        node = soup.select_one('[class*="userTitle"]')
+        if not name and node is not None:
             name = node.get_text(" ", strip=True)
         if not name:
             h1 = soup.select_one("h1")
@@ -216,11 +236,73 @@ class XhamsterScraper(PhScraper):
         match = MAX_PAGE_NUMBER_RE.search(html or "")
         if match:
             return max(1, int(match.group(1)))
+        match = MAX_VIDEO_PAGES_RE.search(html or "")
+        if match:
+            return max(1, int(match.group(1)))
         pages = [int(m.group(1)) for m in re.finditer(r"/newest/(\d+)", html or "")]
         return max(pages) if pages else 1
 
     # --------------------------------------------------------------- listing
+    def _listing_from_user_initials(self, html: str, module: str,
+                                    page_url: str = "") -> list[dict]:
+        """用户页（/users/<name>/videos）的完整列表在 window.initials。
+
+        该页 DOM 只渲染前 10 张完整卡片，其余 20 个 .video-thumb 只有
+        data-video-id 空壳（懒加载）；videoListComponent.videoThumbProps
+        有整页 30 条 title / pageURL / imageURL / duration / views，优先用它。
+        """
+        data = self._read_initials(html)
+        comp = data.get("videoListComponent")
+        props = comp.get("videoThumbProps") if isinstance(comp, dict) else None
+        if not isinstance(props, list):
+            return []
+        base = page_url or self.site_base
+        out: list[dict] = []
+        seen: set[str] = set()
+        for item in props:
+            if not isinstance(item, dict):
+                continue
+            vid = str(item.get("id") or "").strip()
+            url = str(item.get("pageURL") or "").strip()
+            if not vid or not url or vid in seen:
+                continue
+            seen.add(vid)
+            try:
+                duration = int(item.get("duration") or 0)
+            except (TypeError, ValueError):
+                duration = 0
+            if duration >= 3600:
+                duration_text = f"{duration // 3600}:{duration % 3600 // 60:02d}:{duration % 60:02d}"
+            elif duration > 0:
+                duration_text = f"{duration // 60:02d}:{duration % 60:02d}"
+            else:
+                duration_text = ""
+            title = str(item.get("title") or "").strip() or f"xhamster {vid}"
+            cover = _clean_url(
+                str(item.get("imageURL") or item.get("thumbURL") or ""), base
+            )
+            out.append({
+                "site_id": self._sid(vid),
+                "module": module,
+                "title": title,
+                "url": _clean_url(url, base),
+                "cover_url": cover,
+                "score": None,
+                "total_ep": 1,
+                "tags": [],
+                "views": str(item.get("views") or ""),
+                "badges": [],
+                "duration_text": duration_text,
+                "duration": duration,
+                "source": SOURCE_KEY,
+            })
+        return out
+
     def parse_listing(self, html: str, module: str, page_url: str = "") -> list[dict]:
+        if "/users/" in (page_url or ""):
+            from_initials = self._listing_from_user_initials(html, module, page_url)
+            if from_initials:
+                return from_initials
         soup = BeautifulSoup(html, "lxml")
         scope = soup.select_one(NEWEST_SECTION)
         if scope is None:
@@ -377,7 +459,7 @@ class XhamsterScraper(PhScraper):
 
         landing = vm.get("landing") if isinstance(vm.get("landing"), dict) else {}
         creator_link = str(landing.get("link") or "")
-        cm = re.search(r"/(creators|channels|pornstars)/([^/?#]+)", creator_link)
+        cm = re.search(r"/(creators|channels|pornstars|users)/([^/?#]+)", creator_link)
         creator_key = f"{cm.group(1).lower()}/{cm.group(2).lower()}" if cm else ""
         creator_name = str(landing.get("name") or "")
         avatar_url = str(landing.get("logo") or "")

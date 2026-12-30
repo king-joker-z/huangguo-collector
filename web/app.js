@@ -3353,8 +3353,8 @@
       ${modalHead('添加演员订阅')}
       <div class="mbody">
         <div class="field"><label>博主页地址</label>
-          <input id="creator-url" type="text" placeholder="Pornhub: /model/用户名 或 xHamster: /creators/… /channels/… /pornstars/…">
-          <div class="help">粘贴博主主页或视频列表页链接，名称与头像会自动抓取。支持 Pornhub 的 model / channels / users / pornstar 页面与 xHamster 的 creators / channels / pornstars 页面。</div>
+          <input id="creator-url" type="text" placeholder="Pornhub: /model/用户名 或 xHamster: /creators/… /channels/… /pornstars/… /users/…/videos">
+          <div class="help">粘贴博主主页或视频列表页链接，名称与头像会自动抓取。支持 Pornhub 的 model / channels / users / pornstar 页面与 xHamster 的 creators / channels / pornstars / users/…/videos 页面。同名博主已在其它站点订阅时不会重复添加，会提示已有站点。</div>
         </div>
         <div class="field"><label>采集哪些视频</label>
           <div style="display:flex;gap:16px;align-items:center">
@@ -5411,7 +5411,7 @@
                 <input type="text" data-setting="xh_base" value="${h(s.xh_base || '')}" placeholder="https://xhamster.com">
                 <button class="btn" data-action="site-check" data-source="xh">测试连接</button>
               </div>
-              <div class="help">xHamster 订阅（/creators/名字、/channels/名字、/pornstars/名字）使用此地址。</div>
+              <div class="help">xHamster 订阅（/creators/名字、/channels/名字、/pornstars/名字、/users/名字/videos）使用此地址。</div>
             </div>
             <div class="field"><label>每位博主页数上限（0 = 全部）</label>
               <input type="number" min="0" data-setting="ph_max_pages" value="${h(s.ph_max_pages || '0')}">
