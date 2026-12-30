@@ -1,3 +1,15 @@
+# CHANGELOG v2.3.24
+## 2.3.24 xHamster 支持频道 / 色情明星订阅 + 单个影片添加
+### 新增
+- **xHamster 订阅支持三类主页**：`/creators/<名字>`、`/channels/<名字>`、`/pornstars/<名字>`。贴 `https://xhamster.com/channels/nu-cosplay` 或 `https://xhamster.com/pornstars/myra-moans` 自动识别，`creator_key` 为 `channels/nu-cosplay`、`pornstars/myra-moans`。
+  - channels / pornstars 主页本身就是视频列表，主区块是 `section[data-role="thumb-list-block"][data-block="best"]`；分页路径 `/<kind>/<slug>/{n}`（读 `lastPageNumber`）
+  - 频道名从 `h1`（去掉「Porn Videos…」后缀）解析、头像取 `landing-info__logo-image`；详情 `creator_key` 也支持 channels/pornstars 类型
+- **xHamster 单个影片添加**：「演员订阅 → ＋ 单个影片」现在支持粘贴 `https://xhamster.com/videos/<slug>-<idHash>`；抓页面 `videoModel.id` 以 `xh_<数字ID>` 入库（与演员订阅列表 ID 一致，不会重复），`source=xh`、`module=xh_creator`；重复添加会提示已在媒体库
+
+### 测试
+- `tests/test_xhamster.py` 扩到 15 条：单影片添加（含重复）、channels/pornstars URL 规范化、频道名称/头像、best 主列表、详情 creator_key 三种类型
+- 全量 **585 条测试通过**，`node --check web/app.js` 通过
+
 # CHANGELOG v2.3.23
 ## 2.3.23 新增 xHamster 站点订阅 + 1080 最高画质 + 演员订阅按站点筛选
 ### 新增

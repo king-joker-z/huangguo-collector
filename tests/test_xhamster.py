@@ -131,10 +131,42 @@ class XhamsterAdapterTests(unittest.TestCase):
         with self.assertRaises(Exception):
             self.scraper.creator_from_url("https://xhamster.com/videos/xxx")
 
+    def test_creator_from_url_channels_and_pornstars(self):
+        for url, key, page in [
+            ("https://xhamster.com/channels/nu-cosplay", "channels/nu-cosplay",
+             "https://xhamster.com/channels/nu-cosplay"),
+            ("https://xhamster.com/channels/nu-cosplay/2", "channels/nu-cosplay",
+             "https://xhamster.com/channels/nu-cosplay"),
+            ("https://xhamster.com/pornstars/myra-moans", "pornstars/myra-moans",
+             "https://xhamster.com/pornstars/myra-moans"),
+            ("https://xhamster.com/pornstars/myra-moans/2", "pornstars/myra-moans",
+             "https://xhamster.com/pornstars/myra-moans"),
+        ]:
+            info = self.scraper.creator_from_url(url)
+            self.assertEqual(info["key"], key)
+            self.assertEqual(info["page_url"], page)
+            self.assertEqual(self.scraper.canonical_creator_url(page), page)
+
     def test_parse_creator_info(self):
         info = self.scraper.parse_creator_info(CREATOR_HTML)
         self.assertEqual(info["name"], "kairix")
         self.assertIn("avatar1.jpg", info["avatar_url"])
+        channel_html = (
+            '<html><head><title>Nu Cosplay Porn Videos: nucosplay.com | xHamster</title></head>'
+            '<body><h1>Nu Cosplay Porn Videos: nucosplay.com</h1>'
+            '<div class="landing-info__logo-image" '
+            'style="background-image: url(\'https://thumb-v-nss.xhcdn.com/site/142/345/897/logo.jpg\');"></div>'
+            '</body></html>'
+        )
+        info = self.scraper.parse_creator_info(channel_html)
+        self.assertEqual(info["name"], "Nu Cosplay")
+        self.assertIn("logo.jpg", info["avatar_url"])
+
+    def test_parse_listing_accepts_best_block(self):
+        html = LISTING_HTML.replace('data-block="newest"', 'data-block="best"')
+        cards = self.scraper.parse_listing(html, "xh_creator")
+        self.assertEqual([c["site_id"] for c in cards], ["xh_32113140", "xh_31670686"])
+        self.assertEqual(self.scraper.parse_pages(LISTING_HTML), 6)
 
     def test_parse_listing_only_newest_block(self):
         cards = self.scraper.parse_listing(LISTING_HTML, "xh_creator")
@@ -168,6 +200,15 @@ class XhamsterAdapterTests(unittest.TestCase):
         self.assertEqual(detail["year"], datetime.fromtimestamp(1798290075).year)
         self.assertEqual(detail["total_ep"], 1)
         self.assertEqual(detail["episodes"][0]["ep"], 1)
+        for link, key in [
+            ("https://xhamster.com/channels/nu-cosplay", "channels/nu-cosplay"),
+            ("https://xhamster.com/pornstars/myra-moans", "pornstars/myra-moans"),
+        ]:
+            part = self.scraper.parse_detail(
+                detail_html().replace("https://xhamster.com/creators/kairix", link),
+                "xh_32113140",
+            )
+            self.assertEqual(part["creator_key"], key)
 
     def test_load_segments_accepts_media_playlist(self):
         media = ('#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4.0,\nseg-1.m4s\n'
@@ -277,6 +318,46 @@ class XhamsterAdapterTests(unittest.TestCase):
         self.assertEqual(self.scraper.list_tabs("xh_creator"), [(f"sub:{cid}", "kairix")])
         self.assertEqual(self.scraper.list_url(f"sub:{cid}", 1), "https://xhamster.com/creators/kairix/newest")
         self.assertEqual(self.scraper.list_url(f"sub:{cid}", 2), "https://xhamster.com/creators/kairix/newest/2")
+
+    def test_parse_video_url_uses_numeric_video_id(self):
+        url = "https://xhamster.com/videos/fit18-halloween-cosplay-special-xh8v26E"
+        original = self.scraper._get_text
+        self.scraper._get_text = lambda u: detail_html()
+        try:
+            info = self.scraper.parse_video_url(url)
+        finally:
+            self.scraper._get_text = original
+        self.assertEqual(info["site_id"], "xh_32113140")
+        self.assertEqual(info["url"], url)
+        self.assertIn("window.initials", info["html"])
+        with self.assertRaises(Exception):
+            self.scraper.parse_video_url("https://xhamster.com/creators/kairix")
+
+    def test_manager_add_video_xhamster(self):
+        url = "https://xhamster.com/videos/fit18-halloween-cosplay-special-i-creampie-amber-kawaii-as-android-2b-xh8v26E"
+        manager = CreatorManager(self.db, self.settings, {"xh": self.scraper})
+        original = self.scraper._get_text
+        self.scraper._get_text = lambda u: detail_html()
+        try:
+            with mock.patch.object(self.scraper, "save_cover", return_value=""), \
+                 mock.patch("app.actors.download_avatar", return_value=""):
+                drama_id, created, message = manager.add_video(url)
+                again_id, created_again, _ = manager.add_video(url)
+        finally:
+            self.scraper._get_text = original
+        self.assertTrue(created)
+        self.assertIn("已添加影片", message)
+        self.assertEqual((again_id, created_again), (drama_id, False))
+        row = self.db.get_drama(drama_id)
+        self.assertEqual(row["source"], "xh")
+        self.assertEqual(row["module"], "xh_creator")
+        self.assertEqual(row["site_id"], "xh_32113140")
+        self.assertEqual(row["url"], url)
+        self.assertEqual(row["creator_key"], "creators/kairix")
+        self.assertEqual(int(row["duration"]), 573)
+        self.assertEqual(row["title"], "A cute and tender young girl, she has soft skin.")
+        self.assertEqual(len(self.db.get_episodes(drama_id)), 1)
+        self.assertEqual(self.db.list_dramas(group="film")["total"], 1)
 
     def test_source_detection_and_module_map(self):
         self.assertEqual(creator_source_for_url("https://xhamster.com/creators/kairix"), "xh")

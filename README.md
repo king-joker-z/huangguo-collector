@@ -6,7 +6,7 @@
 - 分区导航：短剧 / 欧美影视 / 写真采集 / 漫画采集 四入口，媒体库、模块与采集入口互相独立，后续可继续加分区
 - **漫画采集（Wnacg / 漢化）**：只采同人誌・漢化、單行本・漢化、雜誌&短篇・漢化；首次全量扫分类分页，之后定时只扫前三页拿新增；采集时读详情标签与阅读器页表，按话顺序合并为独立目录下的 CBZ；支持按分类批量采集整个分类的未打包漫画；源站单页坏图可按「允许缺页上限 + 缺页比例」跳过并标「部分完成」，重试只补缺页；最终目录可单独设为 `/漫画`，容器里挂载了 `/漫画` 时即使全局下载根是 `/downloads` 也会自动写 `/漫画`；扫描按全局限速（默认 1.5 秒/页，约 40 页/分钟；实测 0.65 秒第 56 页触发 429，1.5 秒连续 450+ 页稳定），403/429 统一冷却 60 秒并自适应降速，断点保留可续扫；每 20 秒打印心跳，不再出现“没日志、像卡死”
 - **写真采集（秀人网 / Danryoku / 绅士漫画 Cosplay）**：解析站点导航与二级分类，按分类筛选列表；抓标题、发布时间、详情标签与全部图片；每本合并 CBZ 后删除原图；支持全部分页、批量采集、标签筛选和写真定时任务。扫描勾选「同步详情与标签」时，每页新增套图会立刻进入详情队列，和后续列表页并发抓取，不再等所有分类扫完再跑第二遍；绅士漫画只取顶部导航的 Cosplay 一个分类，列表和详情走 wnacg 的限速器，阅读器取图（不用详情页下载按钮），落盘到写真根目录下的 `Cosplay/`，不会写进漫画目录。
-- **演员订阅（欧美影视）**：粘贴博主页地址即可订阅，头像 / 名称自动抓取，扫描遍历全部翻页，新影片自动下载；可选择采集博主的「已上传的视频」或「标记的视频」（可两者都选）；点击博主头像 / 名字可打开该博主的影片列表，支持按未下载 / 下载中 / 已完成等状态筛选。除 Pornhub 外还支持 **xHamster** 创作者主页（`https://xhamster.com/creators/<名字>` → `xh_creator` 模块，站址 `xh_base`，默认 `https://xhamster.com`）
+- **演员订阅（欧美影视）**：粘贴博主页地址即可订阅，头像 / 名称自动抓取，扫描遍历全部翻页，新影片自动下载；可选择采集博主的「已上传的视频」或「标记的视频」（可两者都选）；点击博主头像 / 名字可打开该博主的影片列表，支持按未下载 / 下载中 / 已完成等状态筛选。除 Pornhub 外还支持 **xHamster** 的 `/creators/<名字>`、`/channels/<名字>`、`/pornstars/<名字>` 主页（→ `xh_creator` 模块，站址 `xh_base`，默认 `https://xhamster.com`）
 - **单个影片下载（欧美影视）**：粘贴一个视频详情页地址即可只入库并下载这一部，不必订阅整个博主；自动下载可按最短时长过滤（默认 1 分钟，可调）
 - 标题翻译开关（免费 Google 翻译），并按 Emby 规范写入译名 / 原文 / 演员头像
 - 一键下载整部剧 / 只下载新增分集 / 分批下载
@@ -43,9 +43,16 @@
 
 > 仅用于个人媒体库整理。内容为成人向 AI 短剧（18+），请遵守站点条款与当地法律法规，不要公开传播。
 
+## 2.3.24 xHamster 支持频道 / 色情明星订阅 + 单个影片添加
+
+- **xHamster 订阅支持三类主页**：`/creators/<名字>`、`/channels/<名字>`（频道）、`/pornstars/<名字>`（色情明星）。粘贴 `https://xhamster.com/channels/nu-cosplay` 或 `https://xhamster.com/pornstars/myra-moans` 自动识别，`creator_key` 为 `channels/<slug>` / `pornstars/<slug>`。
+- channels / pornstars 主页本身就是视频列表，主区块为 `data-block="best"`；分页路径 `/<kind>/<slug>/{n}`；频道名称取 `h1`、头像取 logo、详情归属支持三种类型。
+- **单个影片**：「＋ 单个影片」支持 `https://xhamster.com/videos/<slug>-<idHash>`；抓 `videoModel.id` 以 `xh_<数字ID>` 入库（和列表 ID 一致，不重复），`source=xh`、`module=xh_creator`。
+- 全量 **585 条测试通过**；`tests/test_xhamster.py` 扩到 15 条。
+
 ## 2.3.23 新增 xHamster 站点订阅 + 1080 最高画质 + 演员订阅按站点筛选
 
-- **新增 xHamster 站点订阅**：`xh` 来源 + `xh_creator`（xHamster 博主）模块；在「演员订阅 → 添加博主」粘贴 `https://xhamster.com/creators/<名字>` 即可（自动识别）。`xh_base` 默认 `https://xhamster.com`，设置页可改。
+- **新增 xHamster 站点订阅**：`xh` 来源 + `xh_creator`（xHamster 博主）模块；在「演员订阅 → 添加博主」粘贴 `https://xhamster.com/creators/<名字>`、`/channels/<名字>` 或 `/pornstars/<名字>` 即可（自动识别，频道/色情明星主页本身是列表，分页为 `/<slug>/{n}`）。`xh_base` 默认 `https://xhamster.com`，设置页可改。
 - 列表只取 newest 主区块（排除推荐区）；分页 `.../newest/<n>`（`paginationComponent.lastPageNumber`）。详情取 h1 标题、`videoTagsComponent.tags`、duration/views/rating；播放取 HLS 变体 + h264 mp4 直链。
 - **最高 1080 画质**：合并 h264 mp4 直链（144–720）与 HLS 1080 变体（AV1），`hevc` 档取 1080；修复 xHamster HLS 媒体播放列表被当 master 解析导致的「播放列表反复拉取失败」。
 - **演员订阅按站点筛选**：全部站点 / Pornhub / xHamster；每张博主卡有站点徽标。
@@ -1543,12 +1550,12 @@ huangguo-collector/
 
 镜像已发布到 Docker Hub（`linux/amd64`，适配 Z4 Pro）：
 
-- **镜像**：`jokermelove/huangguo-collector:2.3.23`（另有 `latest`）
+- **镜像**：`jokermelove/huangguo-collector:2.3.24`（另有 `latest`）
 - **GitHub**：<https://github.com/king-joker-z/huangguo-collector>
 - **Actions**：推送到 `main` 自动构建并推送 Docker Hub，也可在 Actions 页手动 `Run workflow`
 
 ```sh
-docker pull jokermelove/huangguo-collector:2.3.23
+docker pull jokermelove/huangguo-collector:2.3.24
 ```
 
 ### 方式 A：极空间直接拉取镜像（推荐）
@@ -1574,7 +1581,7 @@ docker compose -f docker-compose.zspace.yml up -d
 本机有 Docker 时：
 
 ```sh
-docker build --platform linux/amd64 -t jokermelove/huangguo-collector:2.3.23 .
+docker build --platform linux/amd64 -t jokermelove/huangguo-collector:2.3.24 .
 # 或
 docker compose up -d --build
 ```

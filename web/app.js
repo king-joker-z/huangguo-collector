@@ -3323,8 +3323,8 @@
       ${modalHead('添加单个影片')}
       <div class="mbody">
         <div class="field"><label>影片详情页地址</label>
-          <input id="video-url" type="text" placeholder="https://站点/view_video.php?viewkey=…">
-          <div class="help">粘贴视频页链接（链接里需含 viewkey=）。只入库这一部影片，不需要订阅整个博主；添加后可直接选画质下载。</div>
+          <input id="video-url" type="text" placeholder="Pornhub: https://…/view_video.php?viewkey=…　xHamster: https://xhamster.com/videos/…">
+          <div class="help">粘贴视频页链接：Pornhub 链接里需含 viewkey=；xHamster 支持 https://xhamster.com/videos/&lt;slug&gt;-&lt;id&gt;。只入库这一部影片，不需要订阅整个博主；添加后可直接选画质下载。</div>
         </div>
         <div class="scan-note" style="margin-top:12px">「自动下载最短时长」只拦截后台自动下载，手动添加/下载不受限制。</div>
       </div>
@@ -3353,8 +3353,8 @@
       ${modalHead('添加演员订阅')}
       <div class="mbody">
         <div class="field"><label>博主页地址</label>
-          <input id="creator-url" type="text" placeholder="Pornhub: /model/用户名 或 xHamster: https://xhamster.com/creators/名字">
-          <div class="help">粘贴博主主页或视频列表页链接，名称与头像会自动抓取。支持 Pornhub 的 model / channels / users / pornstar 页面与 xHamster 的 creators 页面。</div>
+          <input id="creator-url" type="text" placeholder="Pornhub: /model/用户名 或 xHamster: /creators/… /channels/… /pornstars/…">
+          <div class="help">粘贴博主主页或视频列表页链接，名称与头像会自动抓取。支持 Pornhub 的 model / channels / users / pornstar 页面与 xHamster 的 creators / channels / pornstars 页面。</div>
         </div>
         <div class="field"><label>采集哪些视频</label>
           <div style="display:flex;gap:16px;align-items:center">
@@ -5411,7 +5411,7 @@
                 <input type="text" data-setting="xh_base" value="${h(s.xh_base || '')}" placeholder="https://xhamster.com">
                 <button class="btn" data-action="site-check" data-source="xh">测试连接</button>
               </div>
-              <div class="help">xHamster 创作者订阅（https://xhamster.com/creators/名字）使用此地址。</div>
+              <div class="help">xHamster 订阅（/creators/名字、/channels/名字、/pornstars/名字）使用此地址。</div>
             </div>
             <div class="field"><label>每位博主页数上限（0 = 全部）</label>
               <input type="number" min="0" data-setting="ph_max_pages" value="${h(s.ph_max_pages || '0')}">

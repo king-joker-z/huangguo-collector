@@ -154,24 +154,38 @@ class CreatorManager:
 
         返回 ``(drama_id, created, message)``；已在库里时直接返回现有条目，
         created=False。添加后由前端调用下载接口选择画质下载。
+
+        - Pornhub：``/view_video.php?viewkey=...`` 或裸 viewkey
+        - xHamster：``https://xhamster.com/videos/<slug>-<idHash>``（抓页面取
+          ``videoModel.id`` 作为 site_id，与演员订阅列表的 ID 口径一致）
         """
-        scraper = self._scraper()
         text = str(url or "").strip()
         if not text:
             raise ScrapeError("影片地址不能为空")
-        match = VIEWKEY_RE.search(text)
-        if match:
-            viewkey = match.group(1)
-            if not text.startswith(("http://", "https://")):
-                text = urljoin(scraper.site_base + "/", text.lstrip("/"))
-            video_url = text
-        elif re.fullmatch(r"[A-Za-z0-9_-]{4,}", text):
-            viewkey = text
-            video_url = ""
+        source = creator_source_for_url(text)
+        scraper = self._scraper(source)
+        page_html = ""
+        if source == "xh":
+            info = scraper.parse_video_url(text)
+            site_id = info["site_id"]
+            video_url = info["url"]
+            page_html = str(info.get("html") or "")
         else:
-            raise ScrapeError("无法识别视频地址：请粘贴视频详情页链接（链接里需包含 viewkey=）")
+            match = VIEWKEY_RE.search(text)
+            if match:
+                viewkey = match.group(1)
+                if not text.startswith(("http://", "https://")):
+                    text = urljoin(scraper.site_base + "/", text.lstrip("/"))
+                video_url = text
+            elif re.fullmatch(r"[A-Za-z0-9_-]{4,}", text):
+                viewkey = text
+                video_url = ""
+            else:
+                raise ScrapeError(
+                    "无法识别视频地址：Pornhub 链接需包含 viewkey=；xHamster 请粘贴 /videos/<slug>-<id> 详情页链接"
+                )
+            site_id = scraper._sid(viewkey)
 
-        site_id = scraper._sid(viewkey)
         existing = self.db.get_drama_by_site_id(site_id)
         if existing is not None:
             return int(existing["id"]), False, "影片已在媒体库中"
@@ -183,7 +197,10 @@ class CreatorManager:
         if callable(assert_url):
             assert_url(video_url)
 
-        detail = scraper.fetch_detail(site_id, url=video_url)
+        if page_html and hasattr(scraper, "parse_detail"):
+            detail = scraper.parse_detail(page_html, site_id)
+        else:
+            detail = scraper.fetch_detail(site_id, url=video_url)
         try:
             ensure_avatars(scraper, detail)
         except Exception:
@@ -191,11 +208,12 @@ class CreatorManager:
         duration = int(detail.get("duration") or 0) or duration_to_seconds(
             detail.get("duration_text") or ""
         )
-        title = str(detail.get("title") or "").strip() or f"viewkey {scraper.raw_id(site_id)}"
+        fallback = f"{'xhamster' if source == 'xh' else 'viewkey'} {scraper.raw_id(site_id)}"
+        title = str(detail.get("title") or "").strip() or fallback
         card = {
             "site_id": site_id,
-            "source": SOURCE_KEY,
-            "module": "ph_creator",
+            "source": source,
+            "module": creator_module_for_source(source),
             "title": title,
             "url": video_url,
             "cover_url": detail.get("cover_url") or "",
