@@ -15,16 +15,25 @@ from __future__ import annotations
 
 import json
 import re
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from .actors import download_avatar, ensure_avatars
 from .adapters.ph import VIEWKEY_RE, duration_to_seconds, normalize_video_sources
+from .config import creator_module_for_source
 from .db import Database
 from .scraper import ScrapeError
 from .settings import Settings
 
 SOURCE_KEY = "ph"
 QUALITIES = ("", "hevc", "h264", "720p")
+
+
+def creator_source_for_url(url: str) -> str:
+    """按 URL host 判断博主来源：xhamster.com → xh，其余走 ph。"""
+    host = (urlparse(str(url or "")).hostname or "").lower()
+    if host == "xhamster.com" or host.endswith(".xhamster.com"):
+        return "xh"
+    return SOURCE_KEY
 
 
 def skip_short_video(settings: Settings, duration_seconds: int) -> bool:
@@ -52,23 +61,22 @@ class CreatorManager:
         self.downloads = downloads
 
     # ------------------------------------------------------------------ helpers
-    def _scraper(self):
-        scraper = self.scrapers.get(SOURCE_KEY)
+    def _scraper(self, source: str = SOURCE_KEY):
+        scraper = self.scrapers.get(source or SOURCE_KEY)
         if scraper is None:
             raise ScrapeError("欧美影视采集器未注册")
         if not scraper.site_base:
             raise ScrapeError("欧美站点地址未配置：请到「欧美影视 → 设置」填写站点根地址")
         return scraper
 
-    def list(self, source: str = SOURCE_KEY) -> list[dict]:
+    def list(self, source: str = "") -> list[dict]:
         items = self.db.list_creator_subs(source=source)
         stats = self.db.creator_video_stats_map(source)
         for item in items:
             item.update(stats.get(str(item.get("creator_key") or ""), {"videos": 0, "done": 0, "downloading": 0}))
-            item["avatar"] = (
-                f"/avatars/{str(item.get('avatar_path') or '').rsplit('/', 1)[-1]}"
-                if item.get("avatar_path") else ""
-            )
+            avatar_path = str(item.get("avatar_path") or "")
+            avatar_name = avatar_path.replace("\\", "/").rsplit("/", 1)[-1] if avatar_path else ""
+            item["avatar"] = f"/avatars/{avatar_name}" if avatar_name else ""
         return items
 
     # ---------------------------------------------------------------------- add
@@ -81,19 +89,21 @@ class CreatorManager:
         both（两个都要）。不传时按粘贴的 URL 推断（/videos/upload → upload，
         其余默认 tagged，与升级前一致）。
         """
-        scraper = self._scraper()
+        source = creator_source_for_url(url)
+        scraper = self._scraper(source)
         info = scraper.creator_from_url(url)
         page_url = info["page_url"]
         if video_sources in (None, ""):
             video_sources = str(info.get("video_source") or "tagged")
         video_sources = normalize_video_sources(video_sources)
         profile_url = page_url.rsplit("/videos", 1)[0] or page_url
+        candidates = (page_url,) if source == "xh" else (page_url, profile_url)
 
         name = ""
         avatar_url = ""
         warning = ""
         found_cards = 0
-        for candidate in (page_url, profile_url):
+        for candidate in candidates:
             try:
                 html = scraper._get_text(candidate)
             except ScrapeError:
@@ -104,10 +114,13 @@ class CreatorManager:
                 parsed_info = scraper.parse_creator_info(html)
                 name = parsed_info["name"]
                 avatar_url = parsed_info["avatar_url"]
-            cards = scraper.parse_listing(html, "ph_creator")
+            cards = scraper.parse_listing(html, creator_module_for_source(source))
             if cards:
                 found_cards = len(cards)
-                page_url = candidate
+                # 注意：不能把 page_url 改成 candidate。候选里的 profile_url
+                # （/pornstar/<slug>，无 /videos）页面改版后被 parse_listing 误命中
+                # 推荐位只有 2 条；一旦把 page_url 存成它，upload tab 会拼成
+                # .../pornstar/<slug>/upload → 404（sub:xxx:upload 第 1 页失败）。
                 break
         if not found_cards:
             warning = "未在页面中找到影片列表，请确认地址是否为博主主页/视频列表页"
@@ -119,7 +132,7 @@ class CreatorManager:
             name = info["key"].rsplit("/", 1)[-1].replace("-", " ").replace("_", " ")
 
         creator_id = self.db.insert_creator_sub(
-            source=SOURCE_KEY,
+            source=source,
             creator_key=info["key"],
             name=name,
             page_url=page_url,
@@ -132,7 +145,7 @@ class CreatorManager:
             video_sources=video_sources,
         )
         item = self.db.get_creator_sub(creator_id) or {}
-        item.update(self.db.creator_video_stats(SOURCE_KEY, info["key"]))
+        item.update(self.db.creator_video_stats(source, info["key"]))
         return item, warning
 
     # ---------------------------------------------------------------- add video
@@ -217,7 +230,7 @@ class CreatorManager:
                 if value:
                     payload[key] = value
         if "page_url" in fields and fields["page_url"]:
-            scraper = self._scraper()
+            scraper = self._scraper(str(item.get("source") or SOURCE_KEY))
             info = scraper.creator_from_url(str(fields["page_url"]))
             payload["page_url"] = info["page_url"]
             payload["creator_key"] = info["key"]
@@ -286,8 +299,13 @@ class CreatorManager:
         item = self.db.get_creator_sub(creator_id)
         if not item:
             raise KeyError("演员订阅不存在")
-        scraper = self._scraper()
+        source = str(item.get("source") or SOURCE_KEY)
+        scraper = self._scraper(source)
         url = str(item.get("page_url") or "")
+        # 旧数据可能把 page_url 存成没有 /videos 的主页 URL：刷新时顺手纠正
+        canonical = scraper.canonical_creator_url(url)
+        if canonical:
+            url = canonical
         html = scraper._get_text(url)
         if scraper._blocked(html):
             raise ScrapeError("博主主页可能被 Cloudflare 拦截")
@@ -298,10 +316,11 @@ class CreatorManager:
         if avatar_url:
             avatar_path = download_avatar(scraper, name, avatar_url) or avatar_path
         self.db.update_creator_sub(
-            creator_id, name=name, avatar_url=avatar_url, avatar_path=avatar_path
+            creator_id, name=name, avatar_url=avatar_url, avatar_path=avatar_path,
+            page_url=url,
         )
         fresh = self.db.get_creator_sub(creator_id) or {}
-        fresh.update(self.db.creator_video_stats(SOURCE_KEY, str(fresh.get("creator_key") or "")))
+        fresh.update(self.db.creator_video_stats(source, str(fresh.get("creator_key") or "")))
         return fresh, "已刷新博主信息"
 
     # ------------------------------------------------------------------ quality

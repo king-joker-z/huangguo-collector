@@ -232,7 +232,25 @@ class PhScraper:
     # ------------------------------------------------------------------ http
     def _get_text(self, url: str) -> str:
         self.http.base = self.site_base
-        return self.http.get_text(url, headers=self._page_headers())
+        last_exc: ScrapeError | None = None
+        html = ""
+        for attempt in range(3):
+            try:
+                html = self.http.get_text(url, headers=self._page_headers())
+            except ScrapeError as exc:
+                last_exc = exc
+                # 站点偶发 403（Down for Maintenance / 反爬）时短暂冷却后重试
+                if "HTTP 403" in str(exc) and attempt < 2:
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                raise
+            if self._blocked(html) and attempt < 2:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            return html
+        if last_exc is not None:
+            raise last_exc
+        return html
 
     def _get_bytes(self, url: str, referer: str = "") -> tuple[bytes, str]:
         self.http.base = self.site_base
@@ -249,7 +267,12 @@ class PhScraper:
     @staticmethod
     def _blocked(html: str) -> bool:
         head = html[:60000]
-        return "Just a moment" in head or "cf-browser-verification" in head
+        if "Just a moment" in head or "cf-browser-verification" in head:
+            return True
+        # Pornhub 偶发的 JS 挑战页 / 维护页
+        low = head.lower()
+        return ("leastfactor(" in low or "down for maintenance 403" in low
+                or "is undergoing maintenance" in low)
 
     # --------------------------------------------------------------- creators
     def _host_allowed(self, host: str) -> bool:
@@ -405,7 +428,7 @@ class PhScraper:
         sub = self.creator_for_tab(tab)
         if not sub:
             raise ScrapeError(f"演员订阅不存在或已删除: {tab}")
-        base_url = str(sub.get("page_url") or "")
+        base_url = self.canonical_creator_url(str(sub.get("page_url") or ""))
         if not base_url:
             raise ScrapeError(f"演员订阅缺少主页地址: {tab}")
         if self.tab_video_source(tab) == VIDEO_SOURCE_UPLOAD:
@@ -415,6 +438,26 @@ class PhScraper:
             return base_url
         sep = "&" if "?" in base_url else "?"
         return f"{base_url}{sep}page={int(page)}"
+
+    @staticmethod
+    def canonical_creator_url(page_url: str) -> str:
+        """把订阅 page_url 规整成 .../<creator>/videos。
+
+        兼容旧数据：添加时若 /videos 页抓取失败，曾会把博主主页 URL（无 /videos）
+        存成 page_url；这会让 upload tab 拼出 .../<creator>/upload（404）。
+        """
+        raw = str(page_url or "").strip()
+        if not raw:
+            return ""
+        parsed = urlparse(raw)
+        path = (parsed.path or "").rstrip("/")
+        if path.endswith("/videos/upload"):
+            path = path[: -len("/upload")]
+        elif not path.endswith("/videos"):
+            path = path + "/videos"
+        if not parsed.scheme or not parsed.netloc:
+            return raw
+        return f"{parsed.scheme}://{parsed.netloc}{path}"
 
     def _page_cap(self, sub: dict | None) -> int:
         caps = []
@@ -487,6 +530,9 @@ class PhScraper:
     # 不属于该博主的影片。
     MAIN_LIST_SELECTORS = (
         "#mostRecentVideosSection",
+        # 博主主页（无 /videos）改版后的两个区块：最近（标记）/ 已上传
+        "#claimedRecentVideoSection",
+        "#claimedUploadedVideoSection",
         "ul.mostRecentVideoSection",
         "#videosSection",
         ".videoUList",
@@ -1554,16 +1600,23 @@ class PhScraper:
         """
         try:
             resp = requests.get(master_url, headers=headers, proxies=proxies, timeout=10)
-            if resp.status_code != 200 or "#EXTM3U" not in (resp.text or ""):
+            body = resp.text or ""
+            if resp.status_code != 200 or "#EXTM3U" not in body:
                 return None
-            media_lines = [l.strip() for l in resp.text.splitlines()
-                           if l.strip() and not l.strip().startswith("#")]
-            if not media_lines:
-                return None
-            media_url = urljoin(master_url, media_lines[0])
-            resp2 = requests.get(media_url, headers=headers, proxies=proxies, timeout=10)
-            if resp2.status_code != 200 or "#EXTM3U" not in (resp2.text or ""):
-                return None
+            if "#EXT-X-STREAM-INF" in body:
+                media_lines = [l.strip() for l in body.splitlines()
+                               if l.strip() and not l.strip().startswith("#")]
+                if not media_lines:
+                    return None
+                media_url = urljoin(master_url, media_lines[0])
+                resp2 = requests.get(media_url, headers=headers, proxies=proxies, timeout=10)
+                if resp2.status_code != 200 or "#EXTM3U" not in (resp2.text or ""):
+                    return None
+            else:
+                # 已经是「媒体播放列表」（xHamster 的变体 m3u8 直接列出分片，没有
+                # master 这一层）——直接拿它解析，别再当 master 去取第一条。
+                media_url = master_url
+                resp2 = resp
             segments: list[dict] = []
             current_duration = 0.0
             map_url = ""

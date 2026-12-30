@@ -2720,8 +2720,16 @@ class Database:
             "downloading": int((row and row["downloading"]) or 0),
         }
 
-    def creator_video_stats_map(self, source: str) -> dict[str, dict]:
-        """一次聚合所有博主的影片/已下载/下载中数量，避免逐博主 N+1。"""
+    def creator_video_stats_map(self, source: str = "") -> dict[str, dict]:
+        """一次聚合所有博主的影片/已下载/下载中数量，避免逐博主 N+1。
+
+        source 为空时汇总全部来源（ph + xh）；单来源传具体 source。
+        """
+        where = "WHERE COALESCE(d.creator_key,'')<>''"
+        params: list[Any] = []
+        if source:
+            where += " AND d.source=?"
+            params.append(str(source))
         rows = self.query(
             """SELECT d.creator_key AS creator_key,
                       COUNT(*) AS videos,
@@ -2736,9 +2744,9 @@ class Database:
                  SELECT drama_id, COUNT(*) AS active_tasks FROM tasks
                  WHERE state IN ('queued','downloading') GROUP BY drama_id
                ) t ON t.drama_id=d.id
-               WHERE d.source=? AND COALESCE(d.creator_key,'')<>''
+               """ + where + """
                GROUP BY d.creator_key""",
-            (str(source),),
+            params,
         )
         return {
             str(row["creator_key"]): {

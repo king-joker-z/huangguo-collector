@@ -27,6 +27,7 @@ def build_providers(db: Database, settings: Settings) -> dict[str, SiteProvider]
     from .scraper import Scraper
     from .yeguo import YeguoScraper
     from .adapters.ph import PhScraper
+    from .adapters.xhamster import XhamsterScraper
     from .adapters.youzi import YouziScraper
 
     return {
@@ -34,6 +35,7 @@ def build_providers(db: Database, settings: Settings) -> dict[str, SiteProvider]
         "yeguo": YeguoScraper(db, settings),
         "youzi": YouziScraper(db, settings),
         "ph": PhScraper(db, settings),
+        "xh": XhamsterScraper(db, settings),
     }
 
 

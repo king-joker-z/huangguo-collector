@@ -1,3 +1,22 @@
+# CHANGELOG v2.3.23
+## 2.3.23 新增 xHamster 站点订阅 + 1080 最高画质 + 演员订阅按站点筛选
+### 新增
+- **xHamster 站点订阅**：新增 `xh` 来源与 `xh_creator`（xHamster 博主）模块，归欧美影视。`演员订阅 → 添加博主` 贴 `https://xhamster.com/creators/<名字>` 自动识别（`creator_key=creators/<名字>`，列表 `.../newest`）；`xh_base` 默认 `https://xhamster.com`，设置页可改。
+  - 列表只取 `section[data-role="thumb-list-block"][data-block="newest"]` 的 `div.video-thumb[data-video-id]`，排除「Porn Videos of Other Creators」推荐区；分页为路径式 `.../newest/<n>`（读 `window.initials.paginationComponent.lastPageNumber`）
+  - 详情：h1 标题、`videoTagsComponent.tags` 标签、duration/views/rating/created；播放：HLS master 变体 + `downloadDropdownComponent.sources.mp4` h264 直链
+- **演员订阅面板可按站点筛选**：全部站点 / Pornhub / xHamster 三个按钮（数量），每张博主卡显示站点徽标（Pornhub/xHamster）
+- **最高画质 1080**：xHamster `get_playback` 合并 h264 mp4 直链（144–720）与 HLS master 的 1080 变体（AV1），`stream_url('hevc')` 取 1080
+
+### 修复
+- **演员订阅 page_url 被改成主页 URL**：`add()` 在 `/videos` 页临时 403 退到 profile 页时，旧 `parse_listing` 误命中「最热」2 条导致 `page_url` 写成无 `/videos` 的地址，upload tab 变 `.../upload` 404、头像也抓不到。现在 page_url 永远用规范 `.../videos`；`list_url` 兼容旧坏数据；`refresh` 自动纠正并补头像
+- **xHamster 下载「播放列表反复拉取失败」**：其 HLS 变体是直接列分片的媒体播放列表（无 #EXT-X-STREAM-INF），`_load_segments` 以前当 master 解析返回 None。现在支持媒体播放列表；并优先 h264 mp4 直链（之前只到 720p 太糊）、合并 HLS 1080
+- **下载失败清理崩溃**：`_cleanup_tmp` 把 sqlite3.Row 传 `nfo.is_movie` 触发 AttributeError；`_process` 的 drama 改 dict
+- **ph 适配器稳健性**：`_blocked` 识别 leastFactor 挑战页/维护页，`_get_text` 对 HTTP 403/挑战页重试；补 `#claimedRecentVideoSection`/`#claimedUploadedVideoSection` 主列表选择器；头像路径兼容 Windows 反斜杠
+
+### 测试
+- 新增 `tests/test_xhamster.py` 11 项 + `test_ph.py` 4 项 + 前端站点筛选 1 项
+- 全量 **581 条测试通过**，`node --check web/app.js` 通过
+
 # CHANGELOG v2.3.22
 ## 2.3.22 下载队列批量取消 + 删除演员订阅时连带取消任务
 ### 新增

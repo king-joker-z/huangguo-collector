@@ -49,6 +49,7 @@
     { key: 'manju', label: '漫剧', icon: '✦', group: 'duanju', desc: 'AI 漫剧', media_type: 'tv' },
     { key: 'yeguo', label: '野果短剧', icon: '🍑', group: 'duanju', desc: 'yeguodj.com', media_type: 'tv' },
     { key: 'ph_creator', label: '博主影片', icon: '▷', group: 'film', desc: '按演员订阅采集博主影片', media_type: 'movie' },
+    { key: 'xh_creator', label: 'xHamster 博主', icon: '◈', group: 'film', desc: 'xHamster 创作者主页影片（演员订阅）', media_type: 'movie' },
     { key: 'xr', label: '写真套图', icon: '◫', group: 'photo', desc: '秀人网 / Danryoku 套图', media_type: 'photo' },
     { key: 'wnacg', label: '绅士漫画', icon: '▤', group: 'comic', desc: '三个汉化入口', media_type: 'comic' },
   ];
@@ -112,6 +113,7 @@
     creators: [],
     creatorFocus: null,
     creatorFresh: true,
+    creatorSite: localStorage.getItem('hg_creator_site') || 'all',
     detailFromCreator: 0,
     schedules: [],
     duplicates: [],
@@ -3214,6 +3216,10 @@
       const auto = state.creators.filter((c) => c.auto_download).length;
       const videos = state.creators.reduce((sum, c) => sum + (c.videos || 0), 0);
       const done = state.creators.reduce((sum, c) => sum + (c.done || 0), 0);
+      const phCount = state.creators.filter((c) => String(c.source || 'ph') === 'ph').length;
+      const xhCount = state.creators.filter((c) => String(c.source || 'ph') === 'xh').length;
+      const site = state.creatorSite || 'all';
+      const visible = site === 'all' ? state.creators : state.creators.filter((c) => String(c.source || 'ph') === site);
       const baseOk = !!res.base;
       $('#view').innerHTML = `
         <div class="page-head"><h1>演员订阅</h1><p>订阅博主主页，扫描遍历全部翻页；新影片自动下载并刮削为 Emby 电影。也可以只粘贴一个视频地址，下载单部影片。</p>
@@ -3228,14 +3234,20 @@
           <div class="glyph">▷</div>
           <div class="info">
             <b>欧美影视站点 ${baseOk ? '已配置' : '未配置'} <span class="site-pill ${baseOk ? 'ok' : 'warn'}" style="margin-left:6px">${baseOk ? h(res.base) : '去设置页填写'}</span></b>
-            <span>订阅 <b style="display:inline;color:var(--text)">${state.creators.length}</b> 位博主（启用 ${enabled} · 自动下载 ${auto}） · 影片 <b style="display:inline;color:var(--text)">${videos}</b> 部 · 已下载 <b style="display:inline;color:var(--text)">${done}</b> 部</span>
+            <span>订阅 <b style="display:inline;color:var(--text)">${state.creators.length}</b> 位博主（启用 ${enabled} · 自动下载 ${auto}） · 影片 <b style="display:inline;color:var(--text)">${videos}</b> 部 · 已下载 <b style="display:inline;color:var(--text)">${done}</b> 部 · Pornhub ${phCount} / xHamster ${xhCount}</span>
           </div>
           <div class="right">
             <button class="btn sm" data-action="site-check" data-source="ph">测试连接</button>
             <a class="btn sm ghost" href="#/settings">站点设置</a>
           </div>
         </div>
-        ${state.creators.length ? `<div class="creator-grid">${state.creators.map(creatorCard).join('')}</div>`
+        <div class="creator-site-filter" style="display:flex;gap:8px;align-items:center;margin:8px 0 10px">
+          <span class="hint">按站点：</span>
+          ${[['all', '全部站点', state.creators.length], ['ph', 'Pornhub', phCount], ['xh', 'xHamster', xhCount]].map(([key, label, n]) => `<button class="btn sm ${site === key ? 'pri' : 'ghost'}" data-action="creator-site-filter" data-site="${key}">${label} <b>${n}</b></button>`).join('')}
+        </div>
+        ${state.creators.length
+          ? (visible.length ? `<div class="creator-grid">${visible.map(creatorCard).join('')}</div>`
+            : emptyHTML('这个站点还没有订阅', '换一个站点筛选，或点「全部站点」查看全部。', '', ''))
           : emptyHTML('还没有演员订阅', '粘贴博主页地址（model / channels / users 页面链接）订阅博主，头像与名称会自动抓取。', '添加博主', 'creator-add')}`;
     } catch (err) {
       if (token === renderToken) $('#view').innerHTML = emptyHTML('演员订阅加载失败', err.message, '重试', 'reload');
@@ -3267,6 +3279,7 @@
           <div class="creator-name"><button type="button" class="creator-name-link" data-action="creator-videos" data-id="${item.id}" title="查看这位博主的影片">${h(cname)}</button>
             ${item.enabled ? '' : '<span class="badge">已停用</span>'}
             <span class="badge ${item.auto_download ? 'amber' : ''}">${item.auto_download ? '自动下载' : '仅采集'}</span>
+            <span class="badge">${item.source === 'xh' ? 'xHamster' : 'Pornhub'}</span>
             <span class="badge">${videoSourceLabel(vsrc)}</span>
             ${Number(item.translate_pending) ? `<span class="badge">待译 ${item.translate_pending}</span>` : ''}
           </div>
@@ -3340,8 +3353,8 @@
       ${modalHead('添加演员订阅')}
       <div class="mbody">
         <div class="field"><label>博主页地址</label>
-          <input id="creator-url" type="text" placeholder="https://站点/model/用户名（或 /channels/…、/users/…）">
-          <div class="help">粘贴博主主页或视频列表页链接，名称与头像（#getAvatar）会自动抓取。</div>
+          <input id="creator-url" type="text" placeholder="Pornhub: /model/用户名 或 xHamster: https://xhamster.com/creators/名字">
+          <div class="help">粘贴博主主页或视频列表页链接，名称与头像会自动抓取。支持 Pornhub 的 model / channels / users / pornstar 页面与 xHamster 的 creators 页面。</div>
         </div>
         <div class="field"><label>采集哪些视频</label>
           <div style="display:flex;gap:16px;align-items:center">
@@ -3367,17 +3380,20 @@
     modal.q('#creator-save').addEventListener('click', async () => {
       const url = modal.q('#creator-url').value.trim();
       if (!url) { toast('请填写博主页地址', 'err'); return; }
+      const isXh = /xhamster\./i.test(url);
       const srcs = [];
-      if (modal.q('#creator-src-upload').checked) srcs.push('upload');
-      if (modal.q('#creator-src-tagged').checked) srcs.push('tagged');
-      if (!srcs.length) { toast('请至少选择一种视频来源（已上传 / 标记）', 'err'); return; }
+      if (!isXh) {
+        if (modal.q('#creator-src-upload').checked) srcs.push('upload');
+        if (modal.q('#creator-src-tagged').checked) srcs.push('tagged');
+        if (!srcs.length) { toast('请至少选择一种视频来源（已上传 / 标记）', 'err'); return; }
+      }
       const payload = {
         url,
         quality: modal.q('#creator-quality').value,
         max_pages: Number(modal.q('#creator-pages').value) || 0,
         auto_download: modal.q('#creator-auto').checked,
         enabled: modal.q('#creator-enabled').checked,
-        video_sources: srcs.join(','),
+        video_sources: isXh ? 'tagged' : srcs.join(','),
       };
       modal.q('#creator-save').disabled = true;
       try {
@@ -5390,6 +5406,13 @@
               </div>
               <div class="help">保存后点「测试连接」确认能打开博主页与详情页。</div>
             </div>
+            <div class="field span2"><label>xHamster 站点根地址</label>
+              <div class="field-row">
+                <input type="text" data-setting="xh_base" value="${h(s.xh_base || '')}" placeholder="https://xhamster.com">
+                <button class="btn" data-action="site-check" data-source="xh">测试连接</button>
+              </div>
+              <div class="help">xHamster 创作者订阅（https://xhamster.com/creators/名字）使用此地址。</div>
+            </div>
             <div class="field"><label>每位博主页数上限（0 = 全部）</label>
               <input type="number" min="0" data-setting="ph_max_pages" value="${h(s.ph_max_pages || '0')}">
             </div>
@@ -7060,6 +7083,12 @@
           refreshActivity();
           renderScansView();
         } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'creator-site-filter': {
+        state.creatorSite = String(el.dataset.site || 'all');
+        try { localStorage.setItem('hg_creator_site', state.creatorSite); } catch (_) {}
+        await renderCreatorsView();
         break;
       }
       case 'creator-add':

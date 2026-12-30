@@ -37,6 +37,12 @@ class FrontendCreatorVideosTest(unittest.TestCase):
         self.assertIn(".creator-avatar-btn", self.css)
         self.assertIn(".creator-videos-head", self.css)
 
+    def test_creator_site_filter(self):
+        # 演员订阅面板可按站点过滤（全部 / Pornhub / xHamster）
+        self.assertIn("creator-site-filter", self.js)
+        self.assertIn("state.creatorSite", self.js)
+        self.assertIn("['all', '全部站点', state.creators.length]", self.js)
+
     def test_detail_remembers_creator_origin(self):
         self.assertIn("function openDrama(id)", self.js)
         self.assertIn("← 返回博主影片", self.js)

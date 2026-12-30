@@ -7,7 +7,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 WEB_DIR = ROOT_DIR / "web"
-VERSION = "2.3.22"
+VERSION = "2.3.23"
 DATA_DIR = Path(os.environ.get("HUANGGUO_DATA_DIR") or (ROOT_DIR / "data")).expanduser()
 COVERS_DIR = DATA_DIR / "covers"
 EPISODE_COVERS_DIR = COVERS_DIR / "episodes"
@@ -27,6 +27,7 @@ YOUZI_BASE = "https://youzidj.com"
 # ul/li 视频卡 + viewkey 详情页 + mediaDefinitions 下载链接）。
 # 真实地址在设置页填写（film/ph_base），默认为空表示「未配置」。
 PH_DEFAULT_BASE = ""
+XH_DEFAULT_BASE = "https://xhamster.com"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -37,6 +38,7 @@ SOURCES = {
     "yeguo": {"label": "野果", "base": YEGUO_BASE},
     "youzi": {"label": "柚子", "base": YOUZI_BASE},
     "ph": {"label": "欧美站", "base": PH_DEFAULT_BASE},
+    "xh": {"label": "xHamster", "base": XH_DEFAULT_BASE},
     "xiuren": {"label": "秀人网", "base": "https://www.xiurenai.com"},
 }
 
@@ -152,6 +154,15 @@ MODULES = {
         "group": "film",
         "media_type": "movie",  # 每部影片独立成电影目录
     },
+    "xh_creator": {
+        "label": "xHamster 博主",
+        "icon": "◈",
+        "base": "/",
+        "desc": "xHamster 创作者主页影片（演员订阅）",
+        "source": "xh",
+        "group": "film",
+        "media_type": "movie",
+    },
     "xr": {
         "label": "写真套图",
         "icon": "◫",
@@ -191,6 +202,15 @@ def module_media_type(module: str) -> str:
     return "movie" if value == "movie" else "tv"
 
 
+# 欧美影视的「演员订阅」来源 → 对应扫描模块
+CREATOR_SOURCES = ("ph", "xh")
+CREATOR_MODULE_BY_SOURCE = {"ph": "ph_creator", "xh": "xh_creator"}
+
+
+def creator_module_for_source(source: str) -> str:
+    return CREATOR_MODULE_BY_SOURCE.get(str(source or "ph").strip().lower(), "ph_creator")
+
+
 DEFAULT_DOWNLOAD_ROOT = os.environ.get("HUANGGUO_DOWNLOAD_ROOT") or str(
     ROOT_DIR / "huangguo-downloads"
 )
@@ -228,6 +248,7 @@ DEFAULT_SETTINGS = {
     "translate_llm_model": "",    # 模型名，如 deepseek-chat
     "translate_mymemory": "1",    # 无需 key 的 MyMemory 兜底（配额很小）
     "ph_base": "",                # 欧美影视站点根地址，如 https://www.pornhub.com
+    "xh_base": XH_DEFAULT_BASE,  # xHamster 站点根地址（默认 https://xhamster.com）
     "ph_max_pages": "0",          # 每个博主单次采集的翻页上限，0 = 全部
     "ph_min_duration": "1",       # 欧美影视自动下载最短时长（分钟），0 = 不过滤
     # ---- 漫画：独立下载根（分区级 download_root）+ 独立子目录与并发 ----
@@ -310,7 +331,6 @@ def env_flag(name: str, default: bool = False) -> bool:
     if v is None:
         return default
     return v.strip().lower() in {"1", "true", "yes", "on"}
-
 
 
 

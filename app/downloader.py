@@ -725,6 +725,9 @@ class DownloadManager:
         if not drama:
             self.db.update_task(task_id, state="failed", error="剧集或分集不存在")
             return
+        # get_drama 返回 sqlite3.Row；下面有些分支（失败清理 / nfo 路径）用 .get()
+        # 读字段，统一转 dict，避免失败时清理阶段再抛 AttributeError。
+        drama = dict(drama)
         token = set_group(module_group(str(drama["module"] or "")))
         try:
             self._process_drama(task_id, task, drama, generation)
@@ -836,7 +839,7 @@ class DownloadManager:
             if self._ensure_metadata(dict(drama)):
                 fresh = self.db.get_drama(int(drama["id"]))
                 if fresh:
-                    drama = fresh
+                    drama = dict(fresh)
         except Exception as exc:
             logger.warning("下载前数据检查异常 id=%s：%s", drama.get("id"), exc)
 

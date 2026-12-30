@@ -44,8 +44,8 @@ class ModuleGroupTests(unittest.TestCase):
             modules_in_group("duanju"),
             ["original", "duanju", "manju", "yeguo", "yz_drama", "yz_swap", "yz_adult"],
         )
-        # 欧美影视分区已接入博主影片模块（ph 源）。
-        self.assertEqual(modules_in_group("film"), ["ph_creator"])
+        # 欧美影视分区已接入博主影片模块（ph 源）+ xHamster 博主模块（xh 源）。
+        self.assertEqual(modules_in_group("film"), ["ph_creator", "xh_creator"])
 
     def test_group_filter_isolates_modules(self):
         self.db.upsert_card(make_card("1", "duanju", "短剧A"))

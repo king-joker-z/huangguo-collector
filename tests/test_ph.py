@@ -254,6 +254,11 @@ class ParsingTests(PhBase):
     def test_parse_pages(self):
         self.assertEqual(self.scraper.parse_pages(CREATOR_PAGE), 3)
 
+    def test_blocked_detects_pornhub_challenge_pages(self):
+        self.assertTrue(PhScraper._blocked("<script>function leastFactor(n) {}</script>"))
+        self.assertTrue(PhScraper._blocked("<title>Down for Maintenance 403</title>"))
+        self.assertFalse(PhScraper._blocked(CREATOR_PAGE))
+
     def test_scope_main_list_prefers_biggest_ul(self):
         """没有标准 id 时：翻页之前的列表是主列表，翻页后的推荐位被排除。"""
         html = CREATOR_PAGE.replace('id="mostRecentVideosSection"', 'id="whatever"')
@@ -589,6 +594,60 @@ class CreatorSubscriptionTests(PhBase):
         )
         self.assertEqual(item["video_sources"], "upload")
         self.assertEqual(self.scraper.list_tabs("ph_creator"), [("sub:1:upload", "Jane Doe · 上传")])
+
+    def test_add_keeps_videos_page_url_when_videos_page_fails(self):
+        """`/videos` 页临时 403 时 add 会退到 profile 页取名字，但不能把 page_url 存成
+        profile URL（会让 upload tab 变成 .../pornstar/xxx/upload → 404）。"""
+        from unittest import mock
+
+        from app.scraper import ScrapeError
+
+        def fake_get(url):
+            if url.rstrip("/").endswith("/videos"):
+                raise ScrapeError("HTTP 403: https://www.example-site.com/pornstar/janedoe/videos")
+            return CREATOR_PAGE
+
+        with mock.patch.object(self.scraper, "_get_text", side_effect=fake_get):
+            item, _ = self.manager.add(
+                "https://www.example-site.com/pornstar/janedoe", video_sources="both"
+            )
+        self.assertEqual(item["page_url"], "https://www.example-site.com/pornstar/janedoe/videos")
+        self.assertEqual(
+            self.scraper.list_url("sub:1:upload", 1),
+            "https://www.example-site.com/pornstar/janedoe/videos/upload",
+        )
+
+    def test_list_url_normalizes_legacy_profile_page_url(self):
+        """旧数据 page_url 被存成没 /videos 的主页 URL 时，list_url 也要能拼对。"""
+        self.db.insert_creator_sub(
+            source="ph", creator_key="pornstar/janedoe", name="Jane Doe",
+            page_url="https://www.example-site.com/pornstar/janedoe", video_sources="both",
+        )
+        self.assertEqual(
+            self.scraper.list_url("sub:1", 1),
+            "https://www.example-site.com/pornstar/janedoe/videos",
+        )
+        self.assertEqual(
+            self.scraper.list_url("sub:1:upload", 1),
+            "https://www.example-site.com/pornstar/janedoe/videos/upload",
+        )
+        self.assertEqual(
+            self.scraper.canonical_creator_url("https://www.example-site.com/pornstar/janedoe/videos/upload"),
+            "https://www.example-site.com/pornstar/janedoe/videos",
+        )
+        self.assertEqual(
+            self.scraper.canonical_creator_url("https://www.example-site.com/pornstar/janedoe/"),
+            "https://www.example-site.com/pornstar/janedoe/videos",
+        )
+
+    def test_refresh_repairs_legacy_page_url(self):
+        self.db.insert_creator_sub(
+            source="ph", creator_key="pornstar/janedoe", name="Jane Doe",
+            page_url="https://www.example-site.com/pornstar/janedoe", video_sources="both",
+        )
+        fresh, message = self.manager.refresh(1)
+        self.assertEqual(message, "已刷新博主信息")
+        self.assertEqual(fresh["page_url"], "https://www.example-site.com/pornstar/janedoe/videos")
 
 
 class SegmentDownloadTests(PhBase):

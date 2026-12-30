@@ -436,7 +436,7 @@ class ScanManager:
             tabs = [(key, name) for key, name in tabs
                     if key == scan_tab or key.startswith(scan_tab + ":")]
         if not tabs:
-            hint = "，先到「演员订阅」添加博主" if source == "ph" else ""
+            hint = "，先到「演员订阅」添加博主" if source in ("ph", "xh") else ""
             # 配置态（无订阅故无列表）：只记录错误，不计入失败模块，
             # 最终状态仍为 done（test_ph.py 现有用例要求该行为）。
             self._error(f"{label} 没有可采集的列表{hint}")

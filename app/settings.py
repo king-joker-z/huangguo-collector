@@ -239,7 +239,7 @@ _ENUMS: dict[str, set[str]] = {
 
 _URL_KEYS = {
     "proxy", "translate_libre_url", "translate_llm_base", "sub_llm_base",
-    "sub_asr_base", "ph_base", "sub_asr_hf_mirror",
+    "sub_asr_base", "ph_base", "xh_base", "sub_asr_hf_mirror",
 }
 
 

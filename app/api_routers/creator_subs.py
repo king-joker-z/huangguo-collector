@@ -11,6 +11,7 @@ import logging
 from fastapi import APIRouter, Body, Query
 
 from ..api_common import fail, ok
+from ..config import CREATOR_SOURCES, creator_module_for_source
 from ..creators import skip_short_video
 from ..groupctx import group_scope
 from ..scraper import ScrapeError
@@ -67,8 +68,10 @@ def creator_subs(group: str = ""):
     # 一次取全部待译候选再按 creator_key 汇总，避免 74 次逐演员查询。
     lang = translator.target_for("film")
     pending: dict[str, int] = {}
+    src_marks = ",".join("?" for _ in CREATOR_SOURCES)
     for row in db.query(
-        "SELECT creator_key, title FROM dramas WHERE source='ph' AND COALESCE(title_zh,'')=''"
+        f"SELECT creator_key, title FROM dramas WHERE source IN ({src_marks}) AND COALESCE(title_zh,'')=''",
+        list(CREATOR_SOURCES),
     ):
         title = str(row["title"] or "")
         if translator.title_needs_translation(title, lang):
@@ -162,7 +165,8 @@ def creator_sub_scan(creator_id: int):
     if not item:
         fail("演员订阅不存在", 404)
     started, message = _scan().start(
-        ["ph_creator"], details=True, tab=f"sub:{int(creator_id)}"
+        [creator_module_for_source(str(item.get("source") or "ph"))],
+        details=True, tab=f"sub:{int(creator_id)}"
     )
     if not started:
         fail(message, 409)
@@ -175,17 +179,21 @@ def creator_sub_probe(creator_id: int, page: int = Query(1), source: str = Query
     item = _db().get_creator_sub(creator_id)
     if not item:
         fail("演员订阅不存在", 404)
-    adapter = _scrapers().get("ph")
+    sub_source = str(item.get("source") or "ph")
+    adapter = _scrapers().get(sub_source)
     if adapter is None:
         fail("欧美影视采集器未就绪", 500)
     tab = f"sub:{int(creator_id)}"
     if str(source or "").strip().lower() == "upload":
         tab += ":upload"
     with group_scope("film"):
-        return _creator_sub_probe_body(adapter, creator_id, page, tab)
+        return _creator_sub_probe_body(
+            adapter, creator_id, page, tab, module=creator_module_for_source(sub_source)
+        )
 
 
-def _creator_sub_probe_body(adapter, creator_id: int, page: int, tab: str):
+def _creator_sub_probe_body(adapter, creator_id: int, page: int, tab: str,
+                            module: str = "ph_creator"):
     try:
         import re
 
@@ -200,15 +208,15 @@ def _creator_sub_probe_body(adapter, creator_id: int, page: int, tab: str):
         }
         scope = adapter._scope_main_list(soup)  # noqa: SLF001
         scope_viewkeys = adapter._viewkey_count(scope)
-        cards = adapter.parse_listing(html, "ph_creator", page_url=url)
+        cards = adapter.parse_listing(html, module, page_url=url)
         pages = adapter.parse_pages(html)
     except ScrapeError as exc:
         fail(str(exc), 502)
     return ok(
         url=url,
         html_bytes=len(html),
-        page_viewkeys=len(all_viewkeys),
-        main_list_viewkeys=scope_viewkeys,
+        page_viewkeys=len(all_viewkeys) or len(cards),
+        main_list_viewkeys=scope_viewkeys or len(cards),
         parsed=len(cards),
         pages=pages,
         titles=[str(card.get("title") or "")[:40] for card in cards[:12]],
@@ -232,9 +240,10 @@ def creator_subs_download(payload: dict = None):
         if not item.get("enabled"):
             continue
         creator_key = str(item.get("creator_key") or "")
+        item_source = str(item.get("source") or "ph")
         rows = db.query(
-            "SELECT id,duration FROM dramas WHERE source='ph' AND creator_key=? AND is_duplicate=0",
-            (creator_key,),
+            "SELECT id,duration FROM dramas WHERE source=? AND creator_key=? AND is_duplicate=0",
+            (item_source, creator_key),
         )
         quality = str(item.get("quality") or "") or settings.get("quality", group="film")
         for row in rows:
